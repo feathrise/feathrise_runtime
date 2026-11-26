@@ -5,6 +5,7 @@ use feathrise_scene_core::residency::SceneResidencyAppExt;
 
 mod application;
 pub mod animation_retarget; // SDK作者预览与游戏共享跨GLB骨架映射和骨长保护，不依赖应用角色类型。
+pub mod character_animation; // 角色控制器的作者数据、规则求值和实际骨骼播放共用一套接口。
 pub mod author_view;
 pub mod paint_surface; // 模型与地形的只读种植表面；索引和密度编译由调用方后台任务拥有。
 pub use application::{SceneViewLayers, ScenePhysicsPolicy, SceneApplicationHooks, SceneApplicationStartupStatus, SceneApplicationSet, SceneCollisionParticipant, SceneRuntimeObserver, VegetationInteractionSource, WaterInteractionSource};
@@ -185,6 +186,9 @@ impl Plugin for GameScenePlugin {
         shared::mesh_lod::install(app); // 全图静态网格LOD持有全局信用，不随单个地形上下文重复注册。
         #[cfg(any(feature = "test_panel", feature = "author_view"))]
         shared::large_scene::terrain_backfaces::install(app); // 全局覆盖不随任何父/子场景实例资源切换。
+        if !app.is_plugin_added::<character_animation::AnimationControllerPlugin>() {
+            app.add_plugins(character_animation::AnimationControllerPlugin);
+        }
         app.add_plugins((
             shared::portal_data::ScenePortalDataPlugin, // 先加载场景目录并为所有玩法场景安装JSON传送图热更新。
             shared::placement_data::ScenePlacementDataPlugin, // 复用同一目录加载每图显式GLB/GLTF实例。
@@ -196,6 +200,7 @@ impl Plugin for GameScenePlugin {
             shared::vegetation_weather::VegetationWeatherPlugin, // 天气解析后统一派生植被风向、摆幅和动画速度。
             shared::rain_shelter::RainShelterPlugin, // 无碰撞屋檐通过显式小代理接入所有雨效。
         )); // 完成场景公共插件与私有内容的稳定注册顺序。
+        app.add_observer(shared::placement_data::animation_controller::bind_ready_model);
         app.add_resident_systems(
             Update,
             shared::scene_runtime::complete_scene_startup

@@ -121,7 +121,7 @@ fn seed_assets() -> Dir {
         let placements = if child.is_none() {
             [COMBINED, GROUPED].into_iter().map(|asset_path| ScenePlacementRecord {
                 id: asset_path.rsplit('/').next().unwrap().trim_end_matches(".glb").into(),
-                asset_path: asset_path.into(), asset_target: ScenePlacementAssetTarget::Scene { collision: true },
+                asset_path: asset_path.into(), asset_target: ScenePlacementAssetTarget::Scene { collision: true, animation_controller: None },
                 translation: [0.; 3], yaw_degrees: 0., scale: [1.; 3], height_mode: ScenePlacementHeightMode::FixedHeight,
                 terrain_offset: 0., building_preset_id: None, courtyard: None, terrain_patch: None,
                 terrain_binding: None, mesh_lod: None, editor: Default::default(), water_surfaces: Vec::new(),

@@ -822,6 +822,9 @@ pub enum ScenePlacementAssetTarget {
         /// 旧场景默认仅显示模型。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         collision: bool,
+        /// 控制器只属于这份完整模型实例，场景保存时跟随同一摆放身份。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        animation_controller: Option<String>,
     },
     /// 只实例化一个真实`MeshN/PrimitiveN`及其原关联标准材质。
     Primitive {
@@ -874,7 +877,7 @@ impl Default for ScenePlacementAssetTarget {
 impl ScenePlacementAssetTarget {
     /// 兼容原完整场景的值写法，沿用默认关闭碰撞。
     #[allow(non_upper_case_globals)]
-    pub const Scene0: Self = Self::Scene { collision: false };
+    pub const Scene0: Self = Self::Scene { collision: false, animation_controller: None };
 
     /// 与Blender默认尺寸一致的两米灰色白模，默认带静态盒碰撞。
     pub const DEFAULT_CUBOID: Self = Self::Cuboid {
@@ -901,7 +904,7 @@ impl ScenePlacementAssetTarget {
 
     /// 完整GLB实例可独立启用真实网格碰撞，保留源模型的节点变换。
     pub const fn has_scene_collision(&self) -> bool {
-        matches!(self, Self::Scene { collision: true })
+        matches!(self, Self::Scene { collision: true, .. })
     }
 
     /// 完整模型和子网格共用有界后台碰撞准备。
@@ -911,6 +914,13 @@ impl ScenePlacementAssetTarget {
 
     /// 固定大小参数在作者预览、保存及正式采用前共用同一合法范围。
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(path) = self.animation_controller()
+            && (!path.ends_with(".animation_controller.json")
+                || path.contains(['\\', ':', '#'])
+                || path.split('/').any(|part| matches!(part, "" | "." | "..")))
+        {
+            return Err(format!("动画控制器必须引用工程资产根下的控制器文件：{path}"));
+        }
         if let Self::Cuboid { size_mm, roughness_milli, .. } = self {
             if size_mm.iter().any(|size| !(1..=10_000_000).contains(size)) {
                 return Err("立方体各轴尺寸必须在0.001～10000米之间".into());
@@ -937,9 +947,23 @@ impl ScenePlacementAssetTarget {
         matches!(self, Self::Scene { .. })
     }
 
-    /// 只有历史默认值可省略，已开启的碰撞必须随摆放保存。
+    /// 只有历史默认值可省略，碰撞和控制器引用须跟随摆放保存。
     pub(crate) const fn is_default_scene0(&self) -> bool {
-        matches!(self, Self::Scene { collision: false })
+        matches!(self, Self::Scene { collision: false, animation_controller: None })
+    }
+
+    pub fn animation_controller(&self) -> Option<&str> {
+        match self {
+            Self::Scene { animation_controller, .. } => animation_controller.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// 改动画绑定时保留同一完整模型及碰撞设置。
+    pub fn set_animation_controller(&mut self, path: Option<String>) -> bool {
+        let Self::Scene { animation_controller, .. } = self else { return false; };
+        *animation_controller = path;
+        true
     }
 
     /// 返回当前子资产的精确Bevy Mesh引用；完整场景没有单一网格引用。
