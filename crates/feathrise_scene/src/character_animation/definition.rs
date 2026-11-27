@@ -90,10 +90,32 @@ pub enum Value {
 pub struct Transition {
     pub id: String,
     pub from: String,
-    pub to: String,
+    /// 指定目标可以匹配任意一项。自动切换使用首项，顺序随存档保留。
+    #[serde(rename = "to", serialize_with = "serialize_targets", deserialize_with = "deserialize_targets")]
+    pub targets: Vec<String>,
     pub conditions: Vec<Condition>,
     pub blend_seconds: f32,
     pub exit_on_finish: bool,
+}
+
+// 旧文件的空字符串和单目标字符串保持原样，只有多目标才需要数组。
+fn serialize_targets<S: serde::Serializer>(targets: &[String], serializer: S) -> Result<S::Ok, S::Error> {
+    match targets {
+        [] => serializer.serialize_str(""),
+        [target] => serializer.serialize_str(target),
+        _ => targets.serialize(serializer),
+    }
+}
+
+fn deserialize_targets<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredTargets { Single(String), Multiple(Vec<String>) }
+    Ok(match StoredTargets::deserialize(deserializer)? {
+        StoredTargets::Single(target) if target.is_empty() => Vec::new(),
+        StoredTargets::Single(target) => vec![target],
+        StoredTargets::Multiple(targets) => targets,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -192,7 +214,7 @@ impl ControllerDefinition {
         let edge = |from: &str, to: &str, conditions, exit_on_finish| Transition {
             id: format!("{from}-{to}"),
             from: from.into(),
-            to: to.into(),
+            targets: vec![to.into()],
             conditions,
             blend_seconds: 0.15,
             exit_on_finish,
@@ -305,11 +327,13 @@ impl Layer {
         let states = &states_by_layer[&self.kind];
         let mut edges = HashSet::new();
         for edge in &self.transitions {
+            let mut targets = HashSet::new();
             if edge.id.trim().is_empty()
                 || !edges.insert(edge.id.as_str())
                 || !states.contains(edge.from.as_str())
-                || !edge.to.is_empty() && !states.contains(edge.to.as_str())
-                || edge.from == edge.to
+                || edge.targets.iter().any(|target| {
+                    *target == edge.from || !states.contains(target.as_str()) || !targets.insert(target)
+                })
                 || !edge.blend_seconds.is_finite()
                 || edge.blend_seconds < 0.0
             {

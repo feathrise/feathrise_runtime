@@ -122,6 +122,7 @@ pub(super) struct Computed {
     graph: AnimationGraph,
     states: Vec<Vec<Nodes>>,
     durations: Vec<Vec<f32>>,
+    preview_masked: bool,
 }
 
 pub(super) fn compute(
@@ -129,6 +130,7 @@ pub(super) fn compute(
     rig: Arc<Rig>,
     sources: Vec<SourceClip>,
     base_graph: Option<AnimationGraph>,
+    preview_overlays: bool,
 ) -> Result<Computed, String> {
     let wants_upper = compiled.source.layers.iter().any(|layer| {
         layer
@@ -136,10 +138,13 @@ pub(super) fn compute(
             .iter()
             .any(|state| state.mask == Mask::UpperBody && state.clip.is_some())
     });
-    let uses_masks = wants_upper || base_graph.is_some();
+    let needs_masks = wants_upper || base_graph.is_some();
     let mut graph = base_graph.unwrap_or_default();
-    let masks = if uses_masks {
+    let masks = if needs_masks {
         install_masks(&mut graph, &rig, compiled.source.upper_body_root.as_deref())?
+    } else if preview_overlays {
+        // 预览专用遮罩缺失时仍可按权重看全身混合，普通单状态预览也能继续使用。
+        install_masks(&mut graph, &rig, compiled.source.upper_body_root.as_deref()).unwrap_or(None)
     } else {
         None
     };
@@ -187,13 +192,14 @@ pub(super) fn compute(
             Ok((source.reference, (handle, duration)))
         })
         .collect::<Result<HashMap<_, _>, String>>()?;
-    let (states, durations) = assemble(&mut graph, &compiled, masks, &handles);
+    let (states, durations) = assemble(&mut graph, &compiled, masks, &handles, preview_overlays);
     Ok(Computed {
         compiled,
         clips,
         graph,
         states,
         durations,
+        preview_masked: preview_overlays && masks.is_some(),
     })
 }
 
@@ -244,12 +250,14 @@ pub(super) struct Prepared {
     pub graph: Handle<AnimationGraph>,
     pub states: Vec<Vec<Nodes>>,
     pub durations: Vec<Vec<f32>>,
+    pub preview_masked: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Nodes {
     pub normal: Option<AnimationNodeIndex>,
     pub lower: Option<AnimationNodeIndex>,
+    pub preview: Option<AnimationNodeIndex>,
 }
 
 impl Computed {
@@ -269,6 +277,7 @@ impl Computed {
             compiled: self.compiled,
             states: self.states,
             durations: self.durations,
+            preview_masked: self.preview_masked,
         }
     }
 }
@@ -278,6 +287,7 @@ fn assemble(
     compiled: &Compiled,
     masks: Option<(u64, u64)>,
     handles: &HashMap<ClipRef, (Handle<AnimationClip>, f32)>,
+    preview_overlays: bool,
 ) -> (Vec<Vec<Nodes>>, Vec<Vec<f32>>) {
     let mut durations = Vec::with_capacity(compiled.layers.len());
     let mut states = Vec::with_capacity(compiled.layers.len());
@@ -314,6 +324,9 @@ fn assemble(
                     normal: Some(graph.add_clip_with_mask(clip.clone(), mask, 1.0, root)),
                     lower: (layer.kind.is_primary() && upper_mask != 0)
                         .then(|| graph.add_clip_with_mask(clip.clone(), upper_mask, 1.0, root)),
+                    // 和普通节点分开，切换混合期间同一片段也可以有两条独立时钟。
+                    preview: preview_overlays
+                        .then(|| graph.add_clip_with_mask(clip.clone(), lower_mask, 1.0, root)),
                 });
                 layer_durations.push(*duration);
             } else {
@@ -372,7 +385,7 @@ mod tests {
             clip,
         };
         let mut graphs = Assets::<AnimationGraph>::default();
-        let computed = compute(compiled, rig, vec![source], None).unwrap();
+        let computed = compute(compiled, rig, vec![source], None, true).unwrap();
         let prepared = computed.publish(&mut graphs, &mut clips);
         let graph = graphs.get(&prepared.graph).unwrap();
         let lower = &graph[prepared.states[0][0].lower.unwrap()];
@@ -381,6 +394,9 @@ mod tests {
         assert_eq!(lower.mask & graph.mask_groups[&leg], 0);
         assert_ne!(upper.mask & graph.mask_groups[&leg], 0);
         assert_eq!(upper.mask & graph.mask_groups[&spine], 0);
+        let preview = prepared.states[0][0].preview.unwrap();
+        assert!(prepared.preview_masked);
+        assert_eq!(graph[preview].mask, upper.mask);
         let AnimationNodeType::Clip(handle) = &upper.node_type else {
             panic!("应登记剪辑节点")
         };

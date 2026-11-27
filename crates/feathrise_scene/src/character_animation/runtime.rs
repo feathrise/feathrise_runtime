@@ -28,16 +28,25 @@ pub struct ControllerAsset {
     compiled: Arc<Compiled>,
     references: std::collections::HashSet<ClipRef>,
     revision: u64,
+    preview_overlays: bool,
 }
 
 impl ControllerAsset {
     pub fn new(definition: ControllerDefinition) -> Result<Self, String> {
+        Self::compile(definition, false)
+    }
+    /// 为作者视口预编译叠加节点，点播时可继续沿用当前图和播放器。
+    pub fn new_for_preview(definition: ControllerDefinition) -> Result<Self, String> {
+        Self::compile(definition, true)
+    }
+    fn compile(definition: ControllerDefinition, preview_overlays: bool) -> Result<Self, String> {
         let compiled = Arc::new(Compiled::new(definition)?);
         let references = prepare::wanted(&compiled);
         Ok(Self {
             compiled,
             references,
             revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
+            preview_overlays,
         })
     }
     pub fn definition(&self) -> &ControllerDefinition {
@@ -251,6 +260,7 @@ struct Active {
     key: GraphKey,
     clocks: Vec<LayerClock>,
     action: ActionClock,
+    preview: PreviewMix,
     output: NodeOutput,
 }
 
@@ -539,11 +549,12 @@ fn prepare_actors(
                     let key = key.clone();
                     let rig = Arc::clone(&key.rig);
                     let compiled = Arc::clone(&asset.compiled);
+                    let preview_overlays = asset.preview_overlays;
                     let base_graph = base_graph.cloned();
                     preparation.task = Some((
                         key,
                         AsyncComputeTaskPool::get().spawn(async move {
-                            prepare::compute(compiled, rig, clips, base_graph)
+                            prepare::compute(compiled, rig, clips, base_graph, preview_overlays)
                         }),
                     ));
                 }
@@ -646,6 +657,7 @@ impl Active {
             key,
             clocks,
             action: ActionClock::default(),
+            preview: PreviewMix::default(),
             output: NodeOutput::default(),
         }
     }
@@ -705,10 +717,12 @@ fn play_controllers(
             prepared,
             clocks,
             action: action_clock,
+            preview,
             output,
             ..
         } = &mut *active;
-        if let Some(delta) = inputs.advance(time.delta_secs(), real.delta_secs()) {
+        let delta = inputs.advance(time.delta_secs(), real.delta_secs());
+        if let Some(delta) = delta {
             for (index, clock) in clocks.iter_mut().enumerate() {
                 let layer = &prepared.compiled.source.layers[index];
                 if action.is_none() || layer.kind.is_primary() {
@@ -734,7 +748,9 @@ fn play_controllers(
             action_clock.output(output, graphs.get(&prepared.graph), &clips)
         } else {
             status.external_action = None;
-            output_authored_action(prepared, clocks, output)
+            preview.tick(prepared, inputs.preview_overlays(), delta.unwrap_or_default());
+            preview.output(prepared, clocks, output)
+                .unwrap_or_else(|| output_authored_action(prepared, clocks, output))
         };
         for (index, layer) in prepared
             .compiled
@@ -757,6 +773,55 @@ fn play_controllers(
             }
         }
         output.apply(&mut player);
+    }
+}
+
+type OverlaySelection = Arc<[(LayerKind, String)]>;
+
+#[derive(Default)]
+struct PreviewMix {
+    selection: Option<OverlaySelection>,
+    samples: Vec<((usize, usize), f32)>,
+}
+
+impl PreviewMix {
+    fn tick(&mut self, prepared: &Prepared, selection: Option<&OverlaySelection>, delta: f32) {
+        for (_, time) in &mut self.samples { *time += delta; }
+        let unchanged = match (&self.selection, selection) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged { return; }
+        // 只在勾选变化时解析状态索引。保留仍选中的动作时钟，新增的动作从头播放。
+        let compiled = &prepared.compiled;
+        let old = std::mem::take(&mut self.samples);
+        self.samples = selection.iter().flat_map(|states| states.iter()).filter_map(|(kind, id)| {
+            let layer = compiled.source.layers.iter().position(|layer| layer.kind == *kind)?;
+            let state = compiled.layers[layer].state_index(id)?;
+            prepared.states[layer][state].preview?;
+            let key = (layer, state);
+            let time = old.iter().find(|(index, _)| *index == key).map_or(0.0, |(_, time)| *time);
+            Some((key, time))
+        }).collect();
+        self.selection = selection.cloned();
+    }
+
+    fn output(&self, prepared: &Prepared, clocks: &[LayerClock], output: &mut NodeOutput) -> Option<(f32, f32)> {
+        let layers = &prepared.compiled.source.layers;
+        let samples = self.samples.iter().filter(|&&((layer, state), _)| {
+            !layers[layer].kind.is_primary() || clocks[layer].state != state
+        });
+        let count = samples.clone().count();
+        if count == 0 { return None; }
+        // 人形以互补遮罩保留底层腿部。无可用脊柱时，底层与叠加一起等权混合。
+        let weight = if prepared.preview_masked { 1.0 / count as f32 } else { 1.0 / (count + 1) as f32 };
+        for &((layer, state), time) in samples {
+            let duration = prepared.durations[layer][state];
+            output.add(prepared.states[layer][state].preview,
+                sample_time(time, duration, layers[layer].states[state].looping), weight);
+        }
+        Some(if prepared.preview_masked { (1.0, 0.0) } else { (0.0, weight * count as f32) })
     }
 }
 
@@ -961,7 +1026,7 @@ mod tests {
             looping: true, position: [0., 0.], mask: Mask::FullBody };
         let mut definition = ControllerDefinition::empty();
         definition.layers.push(Layer { kind: LayerKind::Base, initial: "idle".into(), states: vec![state("idle"), state("walk")],
-            transitions: vec![Transition { id: "idle-walk".into(), from: "idle".into(), to: "walk".into(), conditions: Vec::new(), blend_seconds: 1., exit_on_finish: false }] });
+            transitions: vec![Transition { id: "idle-walk".into(), from: "idle".into(), targets: vec!["walk".into()], conditions: Vec::new(), blend_seconds: 1., exit_on_finish: false }] });
         // 准备阶段使用内存图夹具，采用后的取样仍走正式 play_controllers、AnimationPlayer 和骨骼动画系统。
         let prepare = |world: &mut World, definition: ControllerDefinition, previous: Option<&Active>| {
             let asset = ControllerAsset::new(definition).unwrap();
@@ -970,11 +1035,11 @@ mod tests {
             let states = compiled.source.layers.iter().map(|layer| layer.states.iter().map(|state| {
                 prepare::Nodes { normal: state.clip.as_ref().map(|clip| {
                     graph.add_clip(clips[usize::from(clip.name != "idle")].clone(), 1., graph.root)
-                }), lower: None }
+                }), ..Default::default() }
             }).collect()).collect();
             let durations = compiled.source.layers.iter().map(|layer| layer.states.iter().map(|_| 1.).collect()).collect();
             let graph = world.resource_mut::<Assets<AnimationGraph>>().add(graph);
-            let prepared = Arc::new(Prepared { compiled, graph, states, durations });
+            let prepared = Arc::new(Prepared { compiled, graph, states, durations, preview_masked: false });
             let key = GraphKey { revision: asset.revision, rig: Arc::clone(&rig), base: None, sources: Vec::new() };
             let controller = world.resource_mut::<Assets<ControllerAsset>>().add(asset);
             (controller, Active::new(player, key, prepared, previous))
@@ -999,7 +1064,7 @@ mod tests {
         definition.layers[0].states.swap(0, 1);
         let mut extra = state("extra"); extra.clip = None;
         definition.layers[0].states.push(extra);
-        definition.layers[0].transitions.insert(0, Transition { id: "unlinked".into(), from: "idle".into(), to: String::new(),
+        definition.layers[0].transitions.insert(0, Transition { id: "unlinked".into(), from: "idle".into(), targets: Vec::new(),
             conditions: Vec::new(), blend_seconds: 0., exit_on_finish: false });
         let (controller, mut active) = prepare(app.world_mut(), definition.clone(), Some(&previous));
         assert_eq!(active.clocks[0].weights.progress(), progress);

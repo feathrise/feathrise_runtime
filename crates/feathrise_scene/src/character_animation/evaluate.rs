@@ -25,6 +25,7 @@ pub struct ControllerInputs {
     triggers_pending: bool,
     preview_clock: bool,
     preview_selection: Option<Arc<PreviewSelection>>,
+    preview_overlays: Option<Arc<[(LayerKind, String)]>>,
 }
 
 impl ControllerInputs {
@@ -105,6 +106,15 @@ impl ControllerInputs {
     }
     pub(super) fn manual_preview(&self) -> bool {
         self.preview_clock && self.preview_selection.is_some()
+    }
+    /// 叠加是作者视口输入，独立于移动目标、自动出边和各状态的正常播放时钟。
+    pub fn set_preview_overlays(&mut self, states: &[(LayerKind, String)]) {
+        if self.preview_overlays.as_deref().unwrap_or_default() != states {
+            self.preview_overlays = (!states.is_empty()).then(|| Arc::from(states));
+        }
+    }
+    pub(super) fn preview_overlays(&self) -> Option<&Arc<[(LayerKind, String)]>> {
+        self.preview_overlays.as_ref().filter(|_| self.preview_clock)
     }
     pub fn step(&mut self, seconds: f32) {
         if seconds.is_finite() && seconds > 0.0 {
@@ -303,11 +313,15 @@ const NO_STATE: usize = usize::MAX;
 
 impl CompiledLayer {
     pub(super) fn contains_state(&self, id: &str) -> bool {
-        self.states.contains_key(id)
+        self.state_index(id).is_some()
+    }
+
+    pub(super) fn state_index(&self, id: &str) -> Option<usize> {
+        self.states.get(id).copied()
     }
 
     fn target(&self, state: &str) -> Result<usize, RequestBlocker> {
-        if let Some(&target) = self.states.get(state) {
+        if let Some(target) = self.state_index(state) {
             return Ok(target);
         }
         match self.names.get(state) {
@@ -320,7 +334,7 @@ impl CompiledLayer {
 
 struct Edge {
     rule: usize,
-    to: usize,
+    targets: Vec<usize>,
     conditions: Vec<CompiledCondition>,
 }
 
@@ -387,7 +401,7 @@ impl Compiled {
             let mut outgoing: Vec<Vec<Edge>> = (0..states.len()).map(|_| Vec::new()).collect();
             for (rule, edge) in layer.transitions.iter().enumerate() {
                 // 作者可以先保存规则、随后再关联目标；未关联规则不进入运行索引。
-                if edge.to.is_empty() { continue; }
+                if edge.targets.is_empty() { continue; }
                 let conditions = edge.conditions.iter().map(|condition| match condition {
                     Condition::Parameter { parameter, test } => CompiledCondition::Parameter {
                         index: parameters[parameter.as_str()],
@@ -401,7 +415,7 @@ impl Compiled {
                 }).collect();
                 outgoing[states[edge.from.as_str()]].push(Edge {
                     rule,
-                    to: states[edge.to.as_str()],
+                    targets: edge.targets.iter().map(|target| states[target.as_str()]).collect(),
                     conditions,
                 });
             }
@@ -520,7 +534,7 @@ impl LayerClock {
                     && edge.conditions.iter().all(|condition| condition.satisfied(compiled, inputs))
             })
         {
-            self.begin_transition(layer, edge);
+            self.begin_transition(layer, edge.rule, edge.targets[0]);
         } else {
             self.weights.advance(delta);
         }
@@ -556,14 +570,14 @@ impl LayerClock {
 
         // 用同一次判断执行切换或回报等待原因。旧参数只用于自动选边。
         let mut first_blocker = None;
-        for edge in compiled_layer.outgoing[self.state].iter().filter(|edge| edge.to == target) {
+        for edge in compiled_layer.outgoing[self.state].iter().filter(|edge| edge.targets.contains(&target)) {
             let rule = &layer.transitions[edge.rule];
             let blocker = (rule.exit_on_finish && !finished).then_some(RequestBlocker::WaitForFinish)
                 .or_else(|| edge.conditions.iter().find_map(|condition| condition.request_blocker(compiled, inputs)));
             if let Some(blocker) = blocker {
                 first_blocker.get_or_insert(blocker);
             } else {
-                self.begin_transition(layer, edge);
+                self.begin_transition(layer, edge.rule, target);
                 self.requested_transition = true;
                 return None;
             }
@@ -580,23 +594,23 @@ impl LayerClock {
         if self.state == NO_STATE { self.restore(target, 0.0); return; }
         if let Some(edge) = compiled_layer.outgoing[self.state]
             .iter()
-            .find(|edge| edge.to == target)
+            .find(|edge| edge.targets.contains(&target))
         {
-            self.begin_transition(layer, edge);
+            self.begin_transition(layer, edge.rule, target);
         } else {
             self.restore(target, 0.0);
         }
     }
 
-    fn begin_transition(&mut self, layer: &Layer, edge: &Edge) {
+    fn begin_transition(&mut self, layer: &Layer, rule: usize, target: usize) {
         // 新状态从零开始。反向切回尚有权重的状态时，保留该动作相位及当前混合权重。
-        if !self.weights.weights().iter().any(|(state, weight)| *state == edge.to && *weight > 0.0) {
-            self.times[edge.to] = 0.0;
+        if !self.weights.weights().iter().any(|(state, weight)| *state == target && *weight > 0.0) {
+            self.times[target] = 0.0;
         }
-        self.state = edge.to;
-        self.transition = Some(edge.rule);
+        self.state = target;
+        self.transition = Some(rule);
         self.requested_transition = false;
-        self.weights.redirect(Some(edge.to), layer.transitions[edge.rule].blend_seconds);
+        self.weights.redirect(Some(target), layer.transitions[rule].blend_seconds);
     }
 
     pub fn status(&mut self, layer: &Layer, durations: &[f32], status: &mut LayerStatus) {
@@ -621,11 +635,11 @@ impl LayerClock {
             status.transition = transition.map(|edge| edge.id.clone());
             status.last_reason = transition.map(|edge| {
                 if manual {
-                    format!("{} → {}，手动预览", edge.from, edge.to)
+                    format!("{} → {}，手动预览", edge.from, state.id)
                 } else if self.requested_transition {
-                    format!("{} → {}，玩法指定", edge.from, edge.to)
+                    format!("{} → {}，玩法指定", edge.from, state.id)
                 } else {
-                    format!("{} → {}，{} 个条件满足", edge.from, edge.to, edge.conditions.len())
+                    format!("{} → {}，{} 个条件满足", edge.from, state.id, edge.conditions.len())
                 }
             });
         }
@@ -699,7 +713,7 @@ mod tests {
             clock.tick(&compiled, 0, &[1., 1.], &inputs, 0.1);
             assert_eq!(clock.state, 1);
             definition.layers[0].initial = "first".into();
-            definition.layers[0].transitions.push(Transition { id: "unlinked".into(), from: "first".into(), to: String::new(),
+            definition.layers[0].transitions.push(Transition { id: "unlinked".into(), from: "first".into(), targets: Vec::new(),
                 conditions: Vec::new(), blend_seconds: 0., exit_on_finish: false });
             let reopened = serde_json::from_str(&serde_json::to_string(&definition).unwrap()).unwrap();
             assert!(Compiled::new(reopened).unwrap().layers[0].outgoing[0].is_empty());
@@ -717,7 +731,7 @@ mod tests {
         let layer = &mut definition.layers[0];
         layer.initial = "first".into();
         layer.transitions.push(Transition {
-            id: "draft".into(), from: "first".into(), to: String::new(),
+            id: "draft".into(), from: "first".into(), targets: Vec::new(),
             conditions: vec![Condition::State { layer: LayerKind::Base, state: "second".into(), active: false }],
             blend_seconds: 0.4, exit_on_finish: false,
         });
@@ -729,7 +743,7 @@ mod tests {
         inputs.set_next("second");
         assert_eq!(clock.tick(&compiled, 0, &[1.0, 1.0], &inputs, 0.1), None);
         assert_eq!(clock.weights.weights(), &[(1, 1.0)]);
-        definition.layers[0].transitions[0].to = "missing".into();
+        definition.layers[0].transitions[0].targets = vec!["missing".into()];
         assert!(definition.validate().is_err());
     }
 
@@ -744,6 +758,44 @@ mod tests {
         inputs.set_next("missing");
         assert_eq!(clock.tick(&compiled, 0, &[], &inputs, 0.1), Some(RequestBlocker::UnknownTarget));
         assert!(clock.weights.weights().is_empty());
+    }
+
+    #[test]
+    fn multi_target_rule_shares_guards_and_blend_and_reports_the_chosen_target() {
+        let mut definition = base_definition();
+        let layer = &mut definition.layers[0];
+        let mut third = layer.states[1].clone();
+        third.id = "third".into();
+        third.name = "third".into();
+        layer.states.push(third);
+        layer.initial = "first".into();
+        layer.transitions.push(Transition {
+            id: "shared".into(), from: "first".into(), targets: vec!["third".into(), "second".into()],
+            conditions: vec![Condition::State { layer: LayerKind::Base, state: "first".into(), active: false }],
+            blend_seconds: 0.4, exit_on_finish: true,
+        });
+        let compiled = Compiled::new(definition).unwrap();
+        let layer = &compiled.source.layers[0];
+        let durations = [1.0; 3];
+        for (request, chosen) in [(Some("second"), 1), (Some("third"), 2), (None, 2)] {
+            let mut clock = LayerClock::new(&compiled.layers[0], 3);
+            let mut inputs = ControllerInputs::default();
+            if let Some(target) = request { inputs.set_next(target); }
+            assert_eq!(clock.tick(&compiled, 0, &durations, &inputs, 0.5),
+                request.map(|_| RequestBlocker::WaitForFinish));
+            assert!(clock.tick(&compiled, 0, &durations, &inputs, 0.5).is_some() == request.is_some());
+            assert_eq!(clock.state, 0);
+            inputs.set_state_active(LayerKind::Base, "first", false);
+            assert_eq!(clock.tick(&compiled, 0, &durations, &inputs, 0.0), None);
+            clock.tick(&compiled, 0, &durations, &inputs, 0.2);
+            assert_eq!(clock.weights.weights(), &[(0, 0.5), (chosen, 0.5)]);
+            let mut status = LayerStatus { kind: LayerKind::Base, state: String::new(), transition: None,
+                progress: 0.0, finished: false, blend_progress: 0.0, last_reason: None };
+            clock.status(layer, &durations, &mut status);
+            assert_eq!(status.transition.as_deref(), Some("shared"));
+            assert_eq!(status.state, layer.states[chosen].id);
+            assert!(status.last_reason.unwrap().contains(&format!("→ {}，", status.state)));
+        }
     }
 
     #[test]
@@ -901,7 +953,7 @@ mod tests {
         let edge = definition.layers[0]
             .transitions
             .iter_mut()
-            .find(|edge| edge.from == "idle" && edge.to == "jump")
+            .find(|edge| edge.from == "idle" && edge.targets == ["jump"])
             .unwrap();
         edge.blend_seconds = 0.2;
         edge.exit_on_finish = false;
