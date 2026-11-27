@@ -319,7 +319,7 @@ impl Scan {
         let mut lines = Vec::new();
         if let Some(error) = &status.error { lines.push(error.clone()); }
         for layer in &status.layers {
-            let name = match layer.kind { LayerKind::Movement => "移动", LayerKind::Action => "动作" };
+            let name = match layer.kind { LayerKind::Base => "状态", LayerKind::Movement => "移动", LayerKind::Action => "动作" };
             let detail = layer.last_reason.as_deref().or(layer.transition.as_deref()).unwrap_or_default();
             lines.push(format!("{name} {}  {:.0}%  {detail}", layer.state, layer.progress * 100.0));
         }

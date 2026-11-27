@@ -30,8 +30,16 @@ pub struct Layer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayerKind {
+    /// 通用状态机只有一条作者自定义状态轨，不预设移动、动作或角色模板。
+    Base,
     Movement,
     Action,
+}
+
+impl LayerKind {
+    pub(super) fn is_primary(self) -> bool {
+        matches!(self, Self::Base | Self::Movement)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -89,10 +97,23 @@ pub struct Transition {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Condition {
-    pub parameter: String,
-    pub test: ConditionTest,
+#[serde(untagged, deny_unknown_fields)]
+pub enum Condition {
+    Parameter {
+        parameter: String,
+        test: ConditionTest,
+    },
+    /// 比较玩法报告的状态活动值。未报告时条件尚未满足。
+    State {
+        layer: LayerKind,
+        state: String,
+        #[serde(default = "default_state_active")]
+        active: bool,
+    },
+}
+
+fn default_state_active() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -105,6 +126,11 @@ pub enum ConditionTest {
 }
 
 impl ControllerDefinition {
+    /// 新文档从真正的空状态机开始；首个状态和入口都由作者显式创建。
+    pub fn empty() -> Self {
+        Self { schema_version: 1, preview_model: None, upper_body_root: None, parameters: Vec::new(), layers: Vec::new() }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != 1 {
             return Err(format!("不支持控制器版本 {}", self.schema_version));
@@ -132,15 +158,18 @@ impl ControllerDefinition {
                 return Err(format!("参数 {} 的默认值必须是有限数字", parameter.name));
             }
         }
-        let mut kinds = HashSet::new();
+        let mut states_by_layer = HashMap::new();
         for layer in &self.layers {
-            if !kinds.insert(layer.kind) {
+            if states_by_layer.insert(layer.kind, layer.validate_states()?).is_some() {
                 return Err("每种动画层只能有一份".into());
             }
-            layer.validate(&parameters)?;
         }
-        if !kinds.contains(&LayerKind::Movement) {
-            return Err("控制器缺少移动层".into());
+        // `set_next` 只有一个主体目标；通用单轨和旧角色分层各自复用它，不能产生两个主体时钟。
+        if states_by_layer.contains_key(&LayerKind::Base) && self.layers.len() != 1 {
+            return Err("通用状态轨不能与旧版角色分层混用".into());
+        }
+        for layer in &self.layers {
+            layer.validate_transitions(&parameters, &states_by_layer)?;
         }
         Ok(())
     }
@@ -148,7 +177,7 @@ impl ControllerDefinition {
     /// 通用模板以实际速度和着地作为输入。往返阈值不同，避免边界抖动。
     pub fn humanoid_template() -> Self {
         use ConditionTest::{Bool, Greater, Less, Triggered};
-        let signal = |id: &str, test| Condition {
+        let signal = |id: &str, test| Condition::Parameter {
             parameter: id.into(),
             test,
         };
@@ -243,7 +272,7 @@ impl ControllerDefinition {
 }
 
 impl Layer {
-    fn validate(&self, parameters: &HashMap<&str, Value>) -> Result<(), String> {
+    fn validate_states(&self) -> Result<HashSet<&str>, String> {
         let mut states = HashSet::new();
         for state in &self.states {
             if !valid_identity(&state.id, &state.name)
@@ -252,8 +281,8 @@ impl Layer {
             {
                 return Err(format!("状态身份、名称或位置无效：{}", state.id));
             }
-            if self.kind == LayerKind::Movement && state.mask != Mask::FullBody {
-                return Err(format!("移动状态 {} 必须使用全身播放", state.name));
+            if self.kind.is_primary() && state.mask != Mask::FullBody {
+                return Err(format!("主体状态 {} 必须使用全身播放", state.name));
             }
             if let Some(clip) = &state.clip {
                 validate_glb_path(&clip.path)?;
@@ -262,15 +291,24 @@ impl Layer {
                 }
             }
         }
-        if !states.contains(self.initial.as_str()) {
+        if !self.initial.is_empty() && !states.contains(self.initial.as_str()) {
             return Err(format!("动画层缺少默认状态 {}", self.initial));
         }
+        Ok(states)
+    }
+
+    fn validate_transitions(
+        &self,
+        parameters: &HashMap<&str, Value>,
+        states_by_layer: &HashMap<LayerKind, HashSet<&str>>,
+    ) -> Result<(), String> {
+        let states = &states_by_layer[&self.kind];
         let mut edges = HashSet::new();
         for edge in &self.transitions {
             if edge.id.trim().is_empty()
                 || !edges.insert(edge.id.as_str())
                 || !states.contains(edge.from.as_str())
-                || !states.contains(edge.to.as_str())
+                || !edge.to.is_empty() && !states.contains(edge.to.as_str())
                 || edge.from == edge.to
                 || !edge.blend_seconds.is_finite()
                 || edge.blend_seconds < 0.0
@@ -278,23 +316,61 @@ impl Layer {
                 return Err(format!("过渡身份、端点或混合时长无效：{}", edge.id));
             }
             for condition in &edge.conditions {
-                let valid = match (parameters.get(condition.parameter.as_str()), condition.test) {
-                    (Some(Value::Bool(_)), ConditionTest::Bool(_))
-                    | (Some(Value::Trigger), ConditionTest::Triggered) => true,
-                    (Some(Value::Float(_)), ConditionTest::Greater(x) | ConditionTest::Less(x)) => {
-                        x.is_finite()
+                match condition {
+                    Condition::Parameter { parameter, test } => {
+                        let valid = match (parameters.get(parameter.as_str()), *test) {
+                            (Some(Value::Bool(_)), ConditionTest::Bool(_))
+                            | (Some(Value::Trigger), ConditionTest::Triggered) => true,
+                            (Some(Value::Float(_)), ConditionTest::Greater(x) | ConditionTest::Less(x)) => {
+                                x.is_finite()
+                            }
+                            _ => false,
+                        };
+                        if !valid {
+                            return Err(format!("过渡 {} 的参数 {} 不存在或类型不匹配", edge.id, parameter));
+                        }
                     }
-                    _ => false,
-                };
-                if !valid {
-                    return Err(format!(
-                        "过渡 {} 的参数 {} 不存在或类型不匹配",
-                        edge.id, condition.parameter
-                    ));
+                    Condition::State { layer, state, .. } => {
+                        if !states_by_layer.get(layer).is_some_and(|states| states.contains(state.as_str())) {
+                            return Err(format!("过渡 {} 引用的 {:?} 层状态 {} 不存在", edge.id, layer, state));
+                        }
+                    }
                 }
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn empty_document_has_no_implicit_character_template() {
+        let definition = ControllerDefinition::empty();
+        definition.validate().unwrap();
+        let json = serde_json::to_value(&definition).unwrap();
+        assert_eq!(json, json!({"schema_version":1,"parameters":[],"layers":[]}));
+        let reopened: ControllerDefinition = serde_json::from_value(json).unwrap();
+        reopened.validate().unwrap();
+        assert_eq!(reopened, definition);
+    }
+
+    #[test]
+    fn condition_json_preserves_parameters_and_validates_state_references() {
+        let legacy = json!({"parameter": "grounded", "test": {"kind": "bool", "value": true}});
+        let parameter: Condition = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parameter).unwrap(), legacy);
+
+        let state: Condition = serde_json::from_value(json!({"layer": "action", "state": "attack"})).unwrap();
+        assert_eq!(serde_json::to_value(&state).unwrap(), json!({"layer": "action", "state": "attack", "active": true}));
+        let mut definition = ControllerDefinition::humanoid_template();
+        definition.layers[0].transitions[0].conditions.push(state);
+        assert!(definition.validate().is_ok());
+        definition.layers[1].states.retain(|state| state.id != "attack");
+        assert!(definition.validate().unwrap_err().contains("层状态 attack 不存在"));
     }
 }
 

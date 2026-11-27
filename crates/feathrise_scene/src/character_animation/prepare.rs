@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bevy::animation::{AnimatedBy, AnimationTargetId};
 use bevy::prelude::*;
 
-use super::definition::{ClipRef, LayerKind, Mask};
+use super::definition::{ClipRef, Mask};
 use super::evaluate::Compiled;
 use crate::animation_retarget::{detect_anim_root_name, retarget_clip};
 
@@ -312,7 +312,7 @@ fn assemble(
                 };
                 layer_states.push(Nodes {
                     normal: Some(graph.add_clip_with_mask(clip.clone(), mask, 1.0, root)),
-                    lower: (layer.kind == LayerKind::Movement && upper_mask != 0)
+                    lower: (layer.kind.is_primary() && upper_mask != 0)
                         .then(|| graph.add_clip_with_mask(clip.clone(), upper_mask, 1.0, root)),
                 });
                 layer_durations.push(*duration);

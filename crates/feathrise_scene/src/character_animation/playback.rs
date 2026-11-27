@@ -29,6 +29,18 @@ impl<T: Copy + Eq> Blend<T> {
             1.0
         }
     }
+    /// 图换代仅重映射状态身份，保留本次混合的起点、实际权重及剩余时间。
+    pub fn remap(&self, mut map: impl FnMut(T) -> Option<T>) -> Option<Self> {
+        Some(Self {
+            target: match self.target { Some(target) => Some(map(target)?), None => None },
+            weights: self.weights.iter().map(|&(state, weight)| Some((map(state)?, weight)))
+                .collect::<Option<Vec<_>>>()?,
+            start: self.start.iter().map(|&(state, weight)| Some((map(state)?, weight)))
+                .collect::<Option<Vec<_>>>()?,
+            elapsed: self.elapsed,
+            duration: self.duration,
+        })
+    }
     pub fn redirect(&mut self, target: Option<T>, seconds: f32) {
         self.target = target;
         self.elapsed = 0.0;
