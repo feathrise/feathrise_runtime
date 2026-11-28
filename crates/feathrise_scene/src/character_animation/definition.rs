@@ -15,6 +15,43 @@ pub struct ControllerDefinition {
     pub upper_body_root: Option<String>,
     pub parameters: Vec<Parameter>,
     pub layers: Vec<Layer>,
+    /// 组是一个播放目标；成员只引用状态，局部播放配置由组独立保存。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<StateGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateGroup {
+    pub id: String,
+    pub name: String,
+    pub layer: LayerKind,
+    pub members: Vec<GroupMember>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMember {
+    pub layer: LayerKind,
+    pub state: String,
+    pub mask: GroupMask,
+    pub weight: f32,
+    pub blend: GroupBlend,
+    pub looping: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupBlend { Blend, Add }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum GroupMask {
+    FullBody,
+    UpperBody,
+    LowerBody,
+    /// 骨名或完整路径；可包含子树或反选。运行前解析为 Bevy 的排除遮罩。
+    Custom { bones: Vec<String>, descendants: bool, invert: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,7 +67,7 @@ pub struct Layer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayerKind {
-    /// 通用状态机只有一条作者自定义状态轨，不预设移动、动作或角色模板。
+    /// 通用状态机的主体轨，可以与动作轨组合。
     Base,
     Movement,
     Action,
@@ -63,10 +100,36 @@ pub struct ClipRef {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Mask {
     FullBody,
     UpperBody,
+    LowerBody,
+    /// 对整套骨骼按比例保留基础姿势；切换规则仍决定进入和退出动作的过渡时长。
+    FullBodyBlend { action_percent: u8 },
+    UpperBodyBlend { action_percent: u8 },
+    LowerBodyBlend { action_percent: u8 },
+}
+
+impl Mask {
+    /// 三种范围都可以设置权重；100% 沿用旧文件的简单枚举格式。
+    pub fn weight(self) -> u8 {
+        match self {
+            Self::FullBodyBlend { action_percent } | Self::UpperBodyBlend { action_percent }
+            | Self::LowerBodyBlend { action_percent } => action_percent,
+            _ => 100,
+        }
+    }
+    pub fn with_weight(self, action_percent: u8) -> Self {
+        match (self, action_percent) {
+            (Self::FullBody | Self::FullBodyBlend { .. }, 100) => Self::FullBody,
+            (Self::UpperBody | Self::UpperBodyBlend { .. }, 100) => Self::UpperBody,
+            (Self::LowerBody | Self::LowerBodyBlend { .. }, 100) => Self::LowerBody,
+            (Self::FullBody | Self::FullBodyBlend { .. }, action_percent) => Self::FullBodyBlend { action_percent },
+            (Self::UpperBody | Self::UpperBodyBlend { .. }, action_percent) => Self::UpperBodyBlend { action_percent },
+            (Self::LowerBody | Self::LowerBodyBlend { .. }, action_percent) => Self::LowerBodyBlend { action_percent },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -150,7 +213,32 @@ pub enum ConditionTest {
 impl ControllerDefinition {
     /// 新文档从真正的空状态机开始；首个状态和入口都由作者显式创建。
     pub fn empty() -> Self {
-        Self { schema_version: 1, preview_model: None, upper_body_root: None, parameters: Vec::new(), layers: Vec::new() }
+        Self { schema_version: 1, preview_model: None, upper_body_root: None, parameters: Vec::new(), layers: Vec::new(), groups: Vec::new() }
+    }
+
+    pub fn state(&self, kind: LayerKind, id: &str) -> Option<&State> {
+        self.layers.iter().find(|layer| layer.kind == kind)?.states.iter().find(|state| state.id == id)
+    }
+
+    pub fn group(&self, kind: LayerKind, id: &str) -> Option<&StateGroup> {
+        self.groups.iter().find(|group| group.layer == kind && group.id == id)
+    }
+
+    pub fn targets(&self, kind: LayerKind) -> impl Iterator<Item = (&str, &str)> {
+        self.layers.iter().filter(move |layer| layer.kind == kind).flat_map(|layer| &layer.states)
+            .map(|state| (state.id.as_str(), state.name.as_str()))
+            .chain(self.groups.iter().filter(move |group| group.layer == kind)
+                .map(|group| (group.id.as_str(), group.name.as_str())))
+    }
+
+    pub fn target_name(&self, kind: LayerKind, id: &str) -> Option<&str> {
+        self.targets(kind).find_map(|(target, name)| (target == id).then_some(name))
+    }
+
+    pub fn target_has_clip(&self, kind: LayerKind, id: &str) -> bool {
+        self.state(kind, id).is_some_and(|state| state.clip.is_some())
+            || self.group(kind, id).is_some_and(|group| group.members.iter()
+                .any(|member| member.weight != 0. && self.state(member.layer, &member.state).is_some_and(|state| state.clip.is_some())))
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -186,12 +274,36 @@ impl ControllerDefinition {
                 return Err("每种动画层只能有一份".into());
             }
         }
-        // `set_next` 只有一个主体目标；通用单轨和旧角色分层各自复用它，不能产生两个主体时钟。
-        if states_by_layer.contains_key(&LayerKind::Base) && self.layers.len() != 1 {
-            return Err("通用状态轨不能与旧版角色分层混用".into());
+        // `set_next` 只有一个主体目标。动作轨独立求值，通用基础轨和旧移动轨共用主体入口。
+        if states_by_layer.contains_key(&LayerKind::Base) && states_by_layer.contains_key(&LayerKind::Movement) {
+            return Err("通用基础轨和旧版移动轨不能同时作为主体轨".into());
+        }
+        let mut targets = states_by_layer.clone();
+        for group in &self.groups {
+            let ids = targets.get_mut(&group.layer).ok_or("状态组的播放轨不存在")?;
+            if !valid_identity(&group.id, &group.name) || !ids.insert(group.id.as_str()) || group.members.is_empty() {
+                return Err(format!("状态组身份、名称或成员无效：{}", group.id));
+            }
+            let mut members = HashSet::new();
+            for member in &group.members {
+                if !states_by_layer.get(&member.layer).is_some_and(|ids| ids.contains(member.state.as_str()))
+                    || !members.insert((member.layer, member.state.as_str())) {
+                    return Err(format!("状态组 {} 的成员不存在或重复：{}", group.name, member.state));
+                }
+                if !member.weight.is_finite() || (member.blend == GroupBlend::Blend && member.weight < 0.) {
+                    return Err(format!("状态组 {} 的混合权重无效", group.name));
+                }
+                if let GroupMask::Custom { bones, .. } = &member.mask
+                    && (bones.is_empty() || bones.iter().any(|bone| bone.trim().is_empty())) {
+                    return Err(format!("状态组 {} 需要指定自定义骨骼", group.name));
+                }
+            }
         }
         for layer in &self.layers {
-            layer.validate_transitions(&parameters, &states_by_layer)?;
+            if !layer.initial.is_empty() && !targets[&layer.kind].contains(layer.initial.as_str()) {
+                return Err(format!("动画层缺少默认目标 {}", layer.initial));
+            }
+            layer.validate_transitions(&parameters, &states_by_layer, &targets[&layer.kind])?;
         }
         Ok(())
     }
@@ -225,6 +337,7 @@ impl ControllerDefinition {
             schema_version: 1,
             preview_model: None,
             upper_body_root: None,
+            groups: Vec::new(),
             parameters: vec![
                 Parameter {
                     id: "speed".into(),
@@ -303,8 +416,8 @@ impl Layer {
             {
                 return Err(format!("状态身份、名称或位置无效：{}", state.id));
             }
-            if self.kind.is_primary() && state.mask != Mask::FullBody {
-                return Err(format!("主体状态 {} 必须使用全身播放", state.name));
+            if state.mask.weight() > 100 {
+                return Err(format!("状态 {} 的动作权重必须在 0% 到 100% 之间", state.name));
             }
             if let Some(clip) = &state.clip {
                 validate_glb_path(&clip.path)?;
@@ -313,9 +426,6 @@ impl Layer {
                 }
             }
         }
-        if !self.initial.is_empty() && !states.contains(self.initial.as_str()) {
-            return Err(format!("动画层缺少默认状态 {}", self.initial));
-        }
         Ok(states)
     }
 
@@ -323,8 +433,8 @@ impl Layer {
         &self,
         parameters: &HashMap<&str, Value>,
         states_by_layer: &HashMap<LayerKind, HashSet<&str>>,
+        states: &HashSet<&str>,
     ) -> Result<(), String> {
-        let states = &states_by_layer[&self.kind];
         let mut edges = HashSet::new();
         for edge in &self.transitions {
             let mut targets = HashSet::new();
@@ -380,6 +490,35 @@ mod tests {
         let reopened: ControllerDefinition = serde_json::from_value(json).unwrap();
         reopened.validate().unwrap();
         assert_eq!(reopened, definition);
+    }
+
+    #[test]
+    fn action_masks_preserve_old_json_and_validate_authored_composition() {
+        for (mask, stored) in [
+            (Mask::FullBody, json!("full_body")),
+            (Mask::UpperBody, json!("upper_body")),
+            (Mask::LowerBody, json!("lower_body")),
+            (Mask::FullBodyBlend { action_percent: 25 }, json!({"full_body_blend": {"action_percent": 25}})),
+            (Mask::UpperBodyBlend { action_percent: 25 }, json!({"upper_body_blend": {"action_percent": 25}})),
+            (Mask::LowerBodyBlend { action_percent: 25 }, json!({"lower_body_blend": {"action_percent": 25}})),
+        ] {
+            assert_eq!(serde_json::from_value::<Mask>(stored.clone()).unwrap(), mask);
+            assert_eq!(serde_json::to_value(mask).unwrap(), stored);
+        }
+
+        let mut definition = ControllerDefinition::humanoid_template();
+        let movement = definition.layers[0].clone();
+        definition.layers[0].kind = LayerKind::Base;
+        definition.layers[1].states[1].mask = Mask::FullBodyBlend { action_percent: 25 };
+        assert!(definition.validate().is_ok());
+        definition.layers[1].states[1].mask = Mask::FullBodyBlend { action_percent: 101 };
+        assert!(definition.validate().unwrap_err().contains("动作权重"));
+        definition.layers[1].states[1].mask = Mask::LowerBody;
+        definition.layers[0].states[0].mask = Mask::LowerBody;
+        assert!(definition.validate().is_ok());
+        definition.layers[0].states[0].mask = Mask::FullBody;
+        definition.layers.push(movement);
+        assert!(definition.validate().unwrap_err().contains("不能同时"));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! 骨架身份、后台剪辑重定向和共享动画图。只有完整候选能写入正式播放器。
 
+mod groups;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -132,13 +134,15 @@ pub(super) fn compute(
     base_graph: Option<AnimationGraph>,
     preview_overlays: bool,
 ) -> Result<Computed, String> {
-    let wants_upper = compiled.source.layers.iter().any(|layer| {
-        layer
-            .states
-            .iter()
-            .any(|state| state.mask == Mask::UpperBody && state.clip.is_some())
-    });
-    let needs_masks = wants_upper || base_graph.is_some();
+    let action_masks = || compiled.source.layers.iter()
+        .flat_map(|layer| &layer.states)
+        .filter(|state| state.clip.is_some())
+        .map(|state| state.mask);
+    let has_lower_action = action_masks().any(|mask| matches!(mask, Mask::LowerBody | Mask::LowerBodyBlend { .. }));
+    let has_partial_action = has_lower_action || action_masks().any(|mask| matches!(mask, Mask::UpperBody | Mask::UpperBodyBlend { .. }))
+        || compiled.authored.groups.iter().flat_map(|group| &group.members)
+            .any(|member| matches!(member.mask, super::definition::GroupMask::UpperBody | super::definition::GroupMask::LowerBody));
+    let needs_masks = has_partial_action || base_graph.is_some();
     let mut graph = base_graph.unwrap_or_default();
     let masks = if needs_masks {
         install_masks(&mut graph, &rig, compiled.source.upper_body_root.as_deref())?
@@ -148,8 +152,8 @@ pub(super) fn compute(
     } else {
         None
     };
-    if wants_upper && masks.is_none() {
-        return Err("上半身动作需要明确的脊柱骨骼，请在控制器里选择上半身根骨骼".into());
+    if has_partial_action && masks.is_none() {
+        return Err("局部动作需要可区分的上半身和下半身，请在控制器里指定脊柱根骨骼".into());
     }
     let paths: Vec<_> = rig.bones.iter().map(|(path, _)| path.clone()).collect();
     let bone_ids: HashSet<_> = rig.bones.iter().map(|(_, id)| *id).collect();
@@ -192,7 +196,8 @@ pub(super) fn compute(
             Ok((source.reference, (handle, duration)))
         })
         .collect::<Result<HashMap<_, _>, String>>()?;
-    let (states, durations) = assemble(&mut graph, &compiled, masks, &handles, preview_overlays);
+    let (mut states, mut durations) = assemble(&mut graph, &compiled, masks, &handles, preview_overlays, has_lower_action);
+    groups::assemble(&mut graph, &compiled, &rig, masks, &handles, &mut states, &mut durations)?;
     Ok(Computed {
         compiled,
         clips,
@@ -227,6 +232,9 @@ fn install_masks(
     if roots.next().is_some() {
         return Err("上半身根骨骼有重名，请填写完整骨骼路径".into());
     }
+    if rig.bones.iter().all(|(path, _)| path.starts_with(root)) {
+        return Ok(None); // 上半身根覆盖整套骨架时没有能与其互补的下半身。
+    }
     // 旧 RPG 动画图可以作为基图。新组只使用空闲位，保证现有技能和演出节点索引与遮罩有效。
     let reserved = graph
         .mask_groups
@@ -255,9 +263,13 @@ pub(super) struct Prepared {
 
 #[derive(Default)]
 pub(super) struct Nodes {
+    pub group: Vec<groups::Sample>,
     pub normal: Option<AnimationNodeIndex>,
     pub lower: Option<AnimationNodeIndex>,
+    pub upper: Option<AnimationNodeIndex>,
     pub preview: Option<AnimationNodeIndex>,
+    pub preview_lower: Option<AnimationNodeIndex>,
+    pub preview_full: Option<AnimationNodeIndex>,
 }
 
 impl Computed {
@@ -288,23 +300,12 @@ fn assemble(
     masks: Option<(u64, u64)>,
     handles: &HashMap<ClipRef, (Handle<AnimationClip>, f32)>,
     preview_overlays: bool,
+    has_lower_action: bool,
 ) -> (Vec<Vec<Nodes>>, Vec<Vec<f32>>) {
     let mut durations = Vec::with_capacity(compiled.layers.len());
     let mut states = Vec::with_capacity(compiled.layers.len());
     // RPG 原图在根下使用一个混合节点承载所有技能。挂在同一层可保留两路真实混合权重。
-    let mut children = graph.graph.neighbors(graph.root);
-    let root = match (children.next(), children.next()) {
-        (Some(node), None)
-            if matches!(
-                graph.graph[node].node_type,
-                bevy::animation::graph::AnimationNodeType::Blend
-            ) && graph.graph[node].weight == 1.0
-                && graph.graph[node].mask == 0 =>
-        {
-            node
-        }
-        _ => graph.root,
-    };
+    let root = blend_root(graph);
     let (upper_mask, lower_mask) = masks.unwrap_or_default();
     for layer in &compiled.source.layers {
         let mut layer_durations = Vec::new();
@@ -315,18 +316,27 @@ fn assemble(
                 .as_ref()
                 .and_then(|reference| handles.get(reference))
             {
-                let mask = if state.mask == Mask::UpperBody {
-                    lower_mask
-                } else {
-                    0
+                let mask = match state.mask {
+                    Mask::UpperBody | Mask::UpperBodyBlend { .. } => lower_mask,
+                    Mask::LowerBody | Mask::LowerBodyBlend { .. } => upper_mask,
+                    _ => 0,
                 };
                 layer_states.push(Nodes {
-                    normal: Some(graph.add_clip_with_mask(clip.clone(), mask, 1.0, root)),
-                    lower: (layer.kind.is_primary() && upper_mask != 0)
+                    group: Vec::new(),
+                    // 主体单独播放时始终显示完整动作；遮罩仅用于它作为叠加时。
+                    normal: Some(graph.add_clip_with_mask(clip.clone(), if layer.kind.is_primary() { 0 } else { mask }, 1.0, root)),
+                    lower: (upper_mask != 0)
                         .then(|| graph.add_clip_with_mask(clip.clone(), upper_mask, 1.0, root)),
+                    // 下半身有动作时，基础轨仍可用同一采样时间补齐上半身。
+                    upper: ((has_lower_action || preview_overlays) && lower_mask != 0)
+                        .then(|| graph.add_clip_with_mask(clip.clone(), lower_mask, 1.0, root)),
                     // 和普通节点分开，切换混合期间同一片段也可以有两条独立时钟。
                     preview: preview_overlays
                         .then(|| graph.add_clip_with_mask(clip.clone(), lower_mask, 1.0, root)),
+                    preview_lower: (preview_overlays && upper_mask != 0)
+                        .then(|| graph.add_clip_with_mask(clip.clone(), upper_mask, 1.0, root)),
+                    preview_full: (preview_overlays && masks.is_none())
+                        .then(|| graph.add_clip(clip.clone(), 1.0, root)),
                 });
                 layer_durations.push(*duration);
             } else {
@@ -338,6 +348,22 @@ fn assemble(
         durations.push(layer_durations);
     }
     (states, durations)
+}
+
+fn blend_root(graph: &AnimationGraph) -> AnimationNodeIndex {
+    let mut children = graph.graph.neighbors(graph.root);
+    match (children.next(), children.next()) {
+        (Some(node), None)
+            if matches!(
+                graph.graph[node].node_type,
+                bevy::animation::graph::AnimationNodeType::Blend
+            ) && graph.graph[node].weight == 1.0
+                && graph.graph[node].mask == 0 =>
+        {
+            node
+        }
+        _ => graph.root,
+    }
 }
 
 #[cfg(test)]

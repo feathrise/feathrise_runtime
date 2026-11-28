@@ -9,11 +9,11 @@ mod runtime;
 
 pub use definition::{
     ClipRef, Condition, ConditionTest, ControllerDefinition, Layer, LayerKind, Mask, Parameter,
-    State, Transition, Value,
+    State, StateGroup, GroupMember, GroupMask, GroupBlend, Transition, Value,
 };
-pub use evaluate::{ControllerInputs, LayerStatus};
+pub use evaluate::{ActionStateWindow, ControllerInputs, LayerStatus};
 pub use rig_player::resolve_controller_player;
 pub use runtime::{
     ActionStatus, ActionWindow, AnimationControllerPlugin, ControllerAction, ControllerAsset,
-    ControllerBinding, ControllerSet, ControllerStatus,
+    ControllerBinding, ControllerSet, ControllerStatus, OverlayStatus,
 };

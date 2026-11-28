@@ -17,7 +17,7 @@ use bevy::{
 use feathrise_scene_core::cinematic::CinematicAnimationOwner;
 
 use super::definition::*;
-use super::evaluate::{Compiled, ControllerInputs, LayerClock, LayerStatus, RequestBlocker, sample_time};
+use super::evaluate::{ActionStateWindow, Compiled, ControllerInputs, LayerClock, LayerStatus, NO_STATE, RequestBlocker, sample_time};
 use super::playback::Blend;
 use super::prepare::{self, Computed, Prepared, Rig, RigNode};
 
@@ -33,7 +33,8 @@ pub struct ControllerAsset {
 
 impl ControllerAsset {
     pub fn new(definition: ControllerDefinition) -> Result<Self, String> {
-        Self::compile(definition, false)
+        // 运行时与作者预览共用组合节点，游戏可使用同一状态的遮罩和权重。
+        Self::compile(definition, true)
     }
     /// 为作者视口预编译叠加节点，点播时可继续沿用当前图和播放器。
     pub fn new_for_preview(definition: ControllerDefinition) -> Result<Self, String> {
@@ -50,7 +51,7 @@ impl ControllerAsset {
         })
     }
     pub fn definition(&self) -> &ControllerDefinition {
-        &self.compiled.source
+        &self.compiled.authored
     }
     /// 按所在层及稳定 ID 检查玩法要上报的状态是否属于这个控制器。
     pub fn contains_state(&self, kind: LayerKind, id: &str) -> bool {
@@ -109,16 +110,31 @@ impl ControllerBinding {
 #[derive(Component, Default, Debug)]
 pub struct ControllerStatus {
     pub layers: Vec<LayerStatus>,
+    /// 已实际采用的组合动作及其独立时钟，不把编辑器的点击请求冒充播放回执。
+    pub overlays: Vec<OverlayStatus>,
+    pub preview_action_disabled: bool,
     pub error: Option<String>,
     /// 玩法提供的移动目标，保留原请求中的 ID 或名称。
     pub requested_state: Option<String>,
     /// 最近一次求值中，该目标未开始播放的原因。
     pub request_blocker: Option<String>,
+    /// 作者动作轨的目标与等待原因，与主体轨分别回执。
+    pub requested_action: Option<String>,
+    pub action_request_blocker: Option<String>,
     /// 正式技能条块由应用拥有，单独暴露真实条块及其当前混合权重。
     pub external_action: Option<ActionStatus>,
     owner: Option<Entity>,
     revision: Option<u64>,
     last_request_blocker: Option<RequestBlocker>,
+    last_action_request_blocker: Option<RequestBlocker>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlayStatus {
+    pub kind: LayerKind,
+    pub state: String,
+    pub seconds: f32,
+    pub paused: bool,
 }
 impl ControllerStatus {
     pub fn ready(&self) -> bool {
@@ -131,15 +147,21 @@ impl ControllerStatus {
     pub fn uses_definition(&self, asset: &ControllerAsset) -> bool {
         self.ready() && self.revision == Some(asset.revision)
     }
-    fn publish_request(&mut self, compiled: &Compiled, requested: Option<&str>, blocker: Option<RequestBlocker>) {
-        let changed = self.requested_state.as_deref() != requested;
+    fn publish_request(
+        &mut self, compiled: &Compiled, kind: LayerKind, requested: Option<&str>, blocker: Option<RequestBlocker>,
+    ) {
+        let (request, message, last_blocker) = match kind {
+            LayerKind::Action => (&mut self.requested_action, &mut self.action_request_blocker, &mut self.last_action_request_blocker),
+            _ => (&mut self.requested_state, &mut self.request_blocker, &mut self.last_request_blocker),
+        };
+        let changed = request.as_deref() != requested;
         if changed {
-            self.requested_state = requested.map(str::to_owned);
+            *request = requested.map(str::to_owned);
         }
         // 持续等待同一原因时复用已发布文本，避免播放帧反复分配。
-        if changed || self.last_request_blocker != blocker {
-            self.request_blocker = blocker.zip(requested).map(|(blocker, target)| blocker.describe(compiled, target));
-            self.last_request_blocker = blocker;
+        if changed || *last_blocker != blocker {
+            *message = blocker.zip(requested).map(|(blocker, target)| blocker.describe(compiled, target));
+            *last_blocker = blocker;
         }
     }
 }
@@ -595,9 +617,12 @@ fn prepare_actors(
         status.owner = Some(binding.player);
         status.revision = Some(asset.revision);
         status.layers = layers;
+        status.overlays.clear();
+        status.preview_action_disabled = false;
         status.error = None;
         status.external_action = None;
-        status.publish_request(&prepared.compiled, None, None);
+        status.publish_request(&prepared.compiled, LayerKind::Base, None, None);
+        status.publish_request(&prepared.compiled, LayerKind::Action, None, None);
     }
 }
 
@@ -626,7 +651,8 @@ impl Active {
                 {
                     let old = &previous.clocks[index];
                     let old_layer = &previous.prepared.compiled.source.layers[index];
-                    let sources_unchanged = previous.key.rig == key.rig && previous.key.base == key.base
+                    let groups_unchanged = previous.prepared.compiled.authored.groups == prepared.compiled.authored.groups;
+                    let sources_unchanged = groups_unchanged && previous.key.rig == key.rig && previous.key.base == key.base
                         && previous.key.sources.iter().all(|(id, version)| {
                             key.sources.binary_search_by_key(id, |(id, _)| *id).ok()
                                 .is_none_or(|index| key.sources[index].1 == *version)
@@ -640,7 +666,7 @@ impl Active {
                         .iter()
                         .position(|state| state.id == old_state.id)
                     {
-                        let seconds = if layer.states[index].clip == old_state.clip {
+                        let seconds = if groups_unchanged && layer.states[index].clip == old_state.clip {
                             old.times[old.state]
                         } else {
                             0.0
@@ -721,11 +747,42 @@ fn play_controllers(
             output,
             ..
         } = &mut *active;
+        let legacy_action = action.is_some();
+        action_clock.use_legacy(legacy_action);
+        // 停止即移除当前层的姿势，即使整体时钟已停也要立即清空；其他时钟保持原进度。
+        for (index, clock) in clocks.iter_mut().enumerate() {
+            let layer = &prepared.compiled.source.layers[index];
+            if inputs.preview_layer_stopped(layer.kind) && clock.state != NO_STATE {
+                clock.restore(NO_STATE, 0.0);
+                clock.status(layer, &prepared.durations[index], &mut status.layers[index]);
+                status.publish_request(&prepared.compiled, layer.kind, None, None);
+            }
+        }
         let delta = inputs.advance(time.delta_secs(), real.delta_secs());
         if let Some(delta) = delta {
+            let authored = inputs.action_window().filter(|_| !legacy_action);
+            let (window, window_blocker) = if let Some(legacy) = action {
+                (legacy.window.map(SampledActionWindow::from).filter(SampledActionWindow::is_finite), None)
+            } else if let Some(window) = authored {
+                match SampledActionWindow::for_state(window, prepared) {
+                    Ok(window) => (Some(window), None),
+                    Err(blocker) => (None, Some(blocker)),
+                }
+            } else {
+                (None, None)
+            };
+            action_clock.tick(window, delta);
+            // 时间轴接管期间保持主体时钟，动作层的规则等到时间轴淡出后才恢复。
+            let window_owns_action = legacy_action || action_clock.active();
+            let requested_action = if inputs.manual_preview() || window_owns_action { None } else { inputs.requested_action() };
+            let mut action_blocker = requested_action.map(|_| RequestBlocker::UnknownTarget);
+            let mut consume_triggers = window_owns_action || clocks.is_empty();
             for (index, clock) in clocks.iter_mut().enumerate() {
                 let layer = &prepared.compiled.source.layers[index];
-                if action.is_none() || layer.kind.is_primary() {
+                // 暂停层沿用当前取样和混合权重，连同规则求值一起冻结；其他层仍用完整的帧间隔。
+                if (!window_owns_action || layer.kind.is_primary()) && !inputs.preview_layer_paused(layer.kind)
+                    && !inputs.preview_layer_stopped(layer.kind) {
+                    consume_triggers = true;
                     let blocker = clock.tick(
                         &prepared.compiled,
                         index,
@@ -736,22 +793,36 @@ fn play_controllers(
                     clock.status(layer, &prepared.durations[index], &mut status.layers[index]);
                     if layer.kind.is_primary() {
                         let requested = if inputs.manual_preview() { None } else { inputs.requested_state() };
-                        status.publish_request(&prepared.compiled, requested, blocker);
+                        status.publish_request(&prepared.compiled, layer.kind, requested, blocker);
+                    } else {
+                        action_blocker = blocker;
                     }
                 }
             }
-            action_clock.tick(action.and_then(|action| action.window), delta);
-            inputs.consume_triggers();
+            if !legacy_action && !inputs.preview_layer_stopped(LayerKind::Action)
+                && (authored.is_some() || !inputs.preview_layer_paused(LayerKind::Action)) {
+                let (request, blocker) = authored.map_or((requested_action, action_blocker), |window| {
+                    (Some(window.state.as_ref()), window_blocker)
+                });
+                status.publish_request(&prepared.compiled, LayerKind::Action, request, blocker);
+            }
+            if consume_triggers { inputs.consume_triggers(); }
         }
-        let (upper, full) = if action.is_some() {
-            status.external_action = action_clock.status();
+        if legacy_action {
+            status.publish_request(&prepared.compiled, LayerKind::Action, None, None);
+        }
+        status.external_action = if legacy_action { action_clock.status() } else { None };
+        status.preview_action_disabled = inputs.preview_action_disabled();
+        let covered = if legacy_action || action_clock.active() {
             action_clock.output(output, graphs.get(&prepared.graph), &clips)
         } else {
-            status.external_action = None;
-            preview.tick(prepared, inputs.preview_overlays(), delta.unwrap_or_default());
-            preview.output(prepared, clocks, output)
-                .unwrap_or_else(|| output_authored_action(prepared, clocks, output))
+            preview.tick(prepared, &inputs, delta.unwrap_or_default());
+            preview.publish(prepared, &clocks, &inputs, &mut status.overlays);
+            preview.output(prepared, clocks, output, !inputs.preview_action_disabled())
+                .unwrap_or_else(|| if inputs.preview_action_disabled() { ActionWeights::default() }
+                    else { output_authored_action(prepared, clocks, output) })
         };
+        if legacy_action || action_clock.active() { status.overlays.clear(); }
         for (index, layer) in prepared
             .compiled
             .source
@@ -762,17 +833,47 @@ fn play_controllers(
         {
             for &(state, weight) in clocks[index].weights.weights() {
                 let nodes = &prepared.states[index][state];
+                if !nodes.group.is_empty() {
+                    output.group(nodes, clocks[index].times[state], weight);
+                    continue;
+                }
                 let time = sample_time(
                     clocks[index].times[state],
                     prepared.durations[index][state],
                     layer.states[state].looping,
                 );
-                let lower = if nodes.lower.is_some() { upper } else { 0.0 };
-                output.add(nodes.normal, time, weight * (1.0 - full - lower).max(0.0));
-                output.add(nodes.lower, time, weight * lower);
+                let upper = if nodes.lower.is_some() { covered.upper } else { 0.0 };
+                let lower = if nodes.upper.is_some() { covered.lower } else { 0.0 };
+                // 全身节点承担两半共有的基础权重，剩下的差值交给单独一半。同一底层时钟用于三个节点。
+                output.add(nodes.normal, time, weight * (1.0 - covered.full - upper.max(lower)).max(0.0));
+                output.add(nodes.upper, time, weight * (lower - upper).max(0.0));
+                output.add(nodes.lower, time, weight * (upper - lower).max(0.0));
             }
         }
         output.apply(&mut player);
+    }
+}
+
+#[derive(Default)]
+struct ActionWeights {
+    full: f32,
+    upper: f32,
+    lower: f32,
+}
+
+impl ActionWeights {
+    fn add(&mut self, mask: Mask, weight: f32) -> f32 {
+        let (coverage, scale) = match mask {
+            Mask::UpperBody => (&mut self.upper, 1.0),
+            Mask::LowerBody => (&mut self.lower, 1.0),
+            Mask::FullBody => (&mut self.full, 1.0),
+            Mask::FullBodyBlend { action_percent } => (&mut self.full, f32::from(action_percent) / 100.0),
+            Mask::UpperBodyBlend { action_percent } => (&mut self.upper, f32::from(action_percent) / 100.0),
+            Mask::LowerBodyBlend { action_percent } => (&mut self.lower, f32::from(action_percent) / 100.0),
+        };
+        let weight = weight * scale;
+        *coverage += weight;
+        weight
     }
 }
 
@@ -785,8 +886,12 @@ struct PreviewMix {
 }
 
 impl PreviewMix {
-    fn tick(&mut self, prepared: &Prepared, selection: Option<&OverlaySelection>, delta: f32) {
-        for (_, time) in &mut self.samples { *time += delta; }
+    fn tick(&mut self, prepared: &Prepared, inputs: &ControllerInputs, delta: f32) {
+        let selection = inputs.preview_overlays();
+        for &mut ((layer, state), ref mut time) in &mut self.samples {
+            let layer = &prepared.compiled.source.layers[layer];
+            if !inputs.preview_overlay_paused(layer.kind, &layer.states[state].id) { *time += delta; }
+        }
         let unchanged = match (&self.selection, selection) {
             (Some(old), Some(new)) => Arc::ptr_eq(old, new),
             (None, None) => true,
@@ -807,21 +912,81 @@ impl PreviewMix {
         self.selection = selection.cloned();
     }
 
-    fn output(&self, prepared: &Prepared, clocks: &[LayerClock], output: &mut NodeOutput) -> Option<(f32, f32)> {
-        let layers = &prepared.compiled.source.layers;
-        let samples = self.samples.iter().filter(|&&((layer, state), _)| {
-            !layers[layer].kind.is_primary() || clocks[layer].state != state
-        });
-        let count = samples.clone().count();
-        if count == 0 { return None; }
-        // 人形以互补遮罩保留底层腿部。无可用脊柱时，底层与叠加一起等权混合。
-        let weight = if prepared.preview_masked { 1.0 / count as f32 } else { 1.0 / (count + 1) as f32 };
-        for &((layer, state), time) in samples {
-            let duration = prepared.durations[layer][state];
-            output.add(prepared.states[layer][state].preview,
-                sample_time(time, duration, layers[layer].states[state].looping), weight);
+    fn publish(&self, prepared: &Prepared, clocks: &[LayerClock], inputs: &ControllerInputs, status: &mut Vec<OverlayStatus>) {
+        let samples = self.samples.iter().filter(|&&((layer, state), _)| clocks[layer].state != state);
+        let mut count = 0;
+        for (index, &((layer, state), seconds)) in samples.enumerate() {
+            count = index + 1;
+            let layer = &prepared.compiled.source.layers[layer];
+            let state = &layer.states[state].id;
+            let paused = inputs.preview_overlay_paused(layer.kind, state);
+            if let Some(item) = status.get_mut(index) {
+                item.kind = layer.kind;
+                item.state.clone_from(state);
+                item.seconds = seconds;
+                item.paused = paused;
+            } else {
+                status.push(OverlayStatus { kind: layer.kind, state: state.clone(), seconds, paused });
+            }
         }
-        Some(if prepared.preview_masked { (1.0, 0.0) } else { (0.0, weight * count as f32) })
+        status.truncate(count);
+    }
+
+    fn output(&self, prepared: &Prepared, clocks: &[LayerClock], output: &mut NodeOutput, include_authored: bool) -> Option<ActionWeights> {
+        let layers = &prepared.compiled.source.layers;
+        let samples = self.samples.iter().filter(|&&((layer, state), _)| clocks[layer].state != state);
+        if samples.clone().next().is_none() { return None; }
+        let authored = layers.iter().enumerate().filter(|(_, layer)| include_authored && layer.kind == LayerKind::Action)
+            .flat_map(|(layer, _)| clocks[layer].weights.weights().iter().map(move |&(state, weight)| (layer, state, weight)))
+            .filter(|&(layer, state, _)| prepared.states[layer][state].normal.is_some());
+        let contributions = samples.clone().map(|&((layer, state), _)| (layer, state, 1.0))
+            .chain(authored.clone());
+        let mut total = [0.0_f32; 2];
+        for (layer, state, weight) in contributions {
+            let parts = mask_weights(layers[layer].states[state].mask);
+            total[0] += parts[0] * weight;
+            total[1] += parts[1] * weight;
+        }
+        // 同一部位的权重超过 1 时按比例归一化，未覆盖的部分仍来自主体。
+        let scale = total.map(|value| 1.0 / value.max(1.0));
+        for (layer, state, weight) in authored {
+            let nodes = &prepared.states[layer][state];
+            let time = sample_time(clocks[layer].times[state], prepared.durations[layer][state], layers[layer].states[state].looping);
+            let parts = mask_weights(layers[layer].states[state].mask);
+            if prepared.preview_masked {
+                output.add(nodes.upper, time, weight * parts[0] * scale[0]);
+                output.add(nodes.lower, time, weight * parts[1] * scale[1]);
+            } else {
+                output.add(nodes.normal, time, weight * parts[0] * scale[0]);
+            }
+        }
+        for &((layer, state), time) in samples {
+            let nodes = &prepared.states[layer][state];
+            let time = sample_time(time, prepared.durations[layer][state], layers[layer].states[state].looping);
+            let parts = mask_weights(layers[layer].states[state].mask);
+            if prepared.preview_masked {
+                output.add(nodes.preview, time, parts[0] * scale[0]);
+                output.add(nodes.preview_lower, time, parts[1] * scale[1]);
+            } else {
+                output.add(nodes.preview_full, time, parts[0] * scale[0]);
+            }
+        }
+        Some(if prepared.preview_masked {
+            ActionWeights { upper: total[0].min(1.0), lower: total[1].min(1.0), ..default() }
+        } else {
+            ActionWeights { full: total[0].min(1.0), ..default() }
+        })
+    }
+}
+
+fn mask_weights(mask: Mask) -> [f32; 2] {
+    match mask {
+        Mask::FullBody => [1.0, 1.0],
+        Mask::UpperBody => [1.0, 0.0],
+        Mask::LowerBody => [0.0, 1.0],
+        Mask::FullBodyBlend { action_percent } => [f32::from(action_percent) / 100.0; 2],
+        Mask::UpperBodyBlend { action_percent } => [f32::from(action_percent) / 100.0, 0.0],
+        Mask::LowerBodyBlend { action_percent } => [0.0, f32::from(action_percent) / 100.0],
     }
 }
 
@@ -829,9 +994,8 @@ fn output_authored_action(
     prepared: &Prepared,
     clocks: &[LayerClock],
     output: &mut NodeOutput,
-) -> (f32, f32) {
-    let mut upper = 0.0;
-    let mut full = 0.0;
+) -> ActionWeights {
+    let mut covered = ActionWeights::default();
     for (index, layer) in prepared
         .compiled
         .source
@@ -842,14 +1006,16 @@ fn output_authored_action(
     {
         for &(state, weight) in clocks[index].weights.weights() {
             let state_def = &layer.states[state];
+            if !prepared.states[index][state].group.is_empty() {
+                output.group(&prepared.states[index][state], clocks[index].times[state], weight);
+                covered.full += weight;
+                continue;
+            }
             let node = prepared.states[index][state].normal;
             if node.is_none() {
                 continue;
             }
-            match state_def.mask {
-                Mask::UpperBody => upper += weight,
-                Mask::FullBody => full += weight,
-            }
+            let weight = covered.add(state_def.mask, weight);
             output.add(
                 node,
                 sample_time(
@@ -861,20 +1027,62 @@ fn output_authored_action(
             );
         }
     }
-    (upper, full)
+    covered
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct WindowId(u64, AnimationNodeIndex);
 
+#[derive(Clone, Copy)]
+struct SampledActionWindow {
+    id: u64,
+    node: AnimationNodeIndex,
+    seconds: f32,
+    playback_rate: f32,
+    mask: Mask,
+    looping: bool,
+    blend_in: f32,
+    blend_out: f32,
+}
+
+impl From<ActionWindow> for SampledActionWindow {
+    fn from(window: ActionWindow) -> Self {
+        let mask = if window.upper_body_only { Mask::UpperBody } else { Mask::FullBody };
+        Self { id: window.id, node: window.node, seconds: window.seconds, playback_rate: 1.0,
+            mask, looping: false, blend_in: window.blend_in, blend_out: window.blend_out }
+    }
+}
+
+impl SampledActionWindow {
+    fn is_finite(&self) -> bool {
+        [self.seconds, self.playback_rate, self.blend_in, self.blend_out].into_iter().all(f32::is_finite)
+    }
+
+    fn for_state(window: &ActionStateWindow, prepared: &Prepared) -> Result<Self, RequestBlocker> {
+        let (layer, definition) = prepared.compiled.source.layers.iter().enumerate()
+            .find(|(_, layer)| layer.kind == LayerKind::Action)
+            .ok_or(RequestBlocker::UnknownTarget)?;
+        // 只按稳定 ID 查找动作轨节点，宿主一次配置可用于不同骨架和图的代次。
+        let state = prepared.compiled.layers[layer].state_index(window.state.as_ref())
+            .ok_or(RequestBlocker::UnknownTarget)?;
+        let node = prepared.states[layer][state].normal.ok_or(RequestBlocker::MissingActionClip)?;
+        let state = &definition.states[state];
+        let sample = Self { id: window.id, node, seconds: window.seconds, playback_rate: window.playback_rate,
+            mask: state.mask, looping: state.looping, blend_in: window.blend_in, blend_out: window.blend_out };
+        sample.is_finite().then_some(sample).ok_or(RequestBlocker::InvalidActionWindow)
+    }
+}
+
 struct ActionClock {
+    legacy: bool,
     current: Option<WindowId>,
-    windows: HashMap<WindowId, ActionWindow>,
+    windows: HashMap<WindowId, SampledActionWindow>,
     blend: Blend<WindowId>,
 }
 impl Default for ActionClock {
     fn default() -> Self {
         Self {
+            legacy: false,
             current: None,
             windows: HashMap::new(),
             blend: Blend::new(None),
@@ -882,15 +1090,25 @@ impl Default for ActionClock {
     }
 }
 impl ActionClock {
-    fn tick(&mut self, input: Option<ActionWindow>, delta: f32) {
-        let input = input.filter(|window| {
-            window.seconds.is_finite()
-                && window.blend_in.is_finite()
-                && window.blend_out.is_finite()
-        });
+    fn use_legacy(&mut self, legacy: bool) {
+        if self.legacy != legacy {
+            // 宿主切换入口时，旧节点的尾部不进入新入口的混合。
+            self.legacy = legacy;
+            self.current = None;
+            self.windows.clear();
+            self.blend = Blend::new(None);
+        }
+    }
+    fn active(&self) -> bool {
+        !self.blend.weights().is_empty()
+    }
+    fn tick(&mut self, input: Option<SampledActionWindow>, delta: f32) {
         let change = input.map(|window| WindowId(window.id, window.node));
         for window in self.windows.values_mut() {
-            window.seconds += delta;
+            let next = window.seconds + delta * window.playback_rate;
+            if next.is_finite() {
+                window.seconds = next;
+            }
         }
         if change != self.current {
             let seconds = input
@@ -923,7 +1141,7 @@ impl ActionClock {
             id: window.id,
             seconds: window.seconds,
             weight,
-            upper_body_only: window.upper_body_only,
+            upper_body_only: window.mask == Mask::UpperBody,
         })
     }
     fn output(
@@ -931,9 +1149,8 @@ impl ActionClock {
         output: &mut NodeOutput,
         graph: Option<&AnimationGraph>,
         clips: &Assets<AnimationClip>,
-    ) -> (f32, f32) {
-        let mut upper = 0.0;
-        let mut full = 0.0;
+    ) -> ActionWeights {
+        let mut covered = ActionWeights::default();
         for &(id, weight) in self.blend.weights() {
             let Some(window) = self.windows.get(&id) else {
                 continue;
@@ -947,18 +1164,14 @@ impl ActionClock {
             let Some(clip) = clips.get(handle) else {
                 continue;
             };
-            if window.upper_body_only {
-                upper += weight
-            } else {
-                full += weight
-            }
+            let weight = covered.add(window.mask, weight);
             output.add(
                 Some(window.node),
-                window.seconds.clamp(0.0, clip.duration()),
+                sample_time(window.seconds, clip.duration(), window.looping),
                 weight,
             );
         }
-        (upper, full)
+        covered
     }
 }
 
@@ -968,8 +1181,13 @@ struct NodeOutput {
     next: Vec<(AnimationNodeIndex, f32, f32)>,
 }
 impl NodeOutput {
+    fn group(&mut self, nodes: &super::prepare::Nodes, elapsed: f32, weight: f32) {
+        for sample in &nodes.group {
+            self.add(Some(sample.node), sample_time(elapsed, sample.duration, sample.looping), weight * sample.weight);
+        }
+    }
     fn add(&mut self, node: Option<AnimationNodeIndex>, time: f32, weight: f32) {
-        if let Some(node) = node.filter(|_| weight > 0.0) {
+        if let Some(node) = node.filter(|_| weight != 0.0) {
             self.next.push((node, time, weight));
         }
     }
@@ -1002,6 +1220,361 @@ mod tests {
     };
 
     use super::*;
+
+    fn composition_fixture() -> (App, Entity, [Entity; 2]) {
+        composition_fixture_with(|_| {})
+    }
+
+    fn composition_fixture_with(configure: impl FnOnce(&mut ControllerDefinition)) -> (App, Entity, [Entity; 2]) {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), AnimationPlugin))
+            .init_asset::<ControllerAsset>()
+            .init_asset::<Gltf>()
+            .add_systems(PostUpdate, play_controllers.before(bevy::animation::advance_animations));
+        let world = app.world_mut();
+        let player = world.spawn((Name::new("Rig"), AnimationPlayer::default())).id();
+        let names = ["Spine", "Leg"];
+        let ids = names.map(|name| ["Rig", name].into_iter().collect::<AnimationTargetId>());
+        let bones = std::array::from_fn(|index| {
+            world.spawn((Name::new(names[index]), Transform::default(), AnimatedBy(player), ChildOf(player), ids[index])).id()
+        });
+        let rig = world.run_system_once(move |nodes: Query<RigNode<'_>>| {
+            Arc::new(Rig::capture(player, &nodes).unwrap())
+        }).unwrap();
+
+        // 用随时间推进的基础姿势区分连续行走，与被蒙上的常量技能姿势形成明确对照。
+        let make_clip = |sample: fn(f32) -> Vec3| {
+            let mut clip = AnimationClip::default();
+            for id in ids {
+                clip.add_curve_to_target(id, AnimatableCurve::new(
+                    animated_field!(Transform::translation),
+                    FunctionCurve::new(Interval::new(0.0, 1.0).unwrap(), sample),
+                ));
+            }
+            clip
+        };
+        let motion = world.resource_mut::<Assets<AnimationClip>>().add(make_clip(|time| Vec3::Y * time));
+        let skill = world.resource_mut::<Assets<AnimationClip>>().add(make_clip(|_| Vec3::X * 4.0));
+        let file = world.resource_mut::<Assets<Gltf>>().add(Gltf {
+            scenes: Vec::new(), named_scenes: default(), meshes: Vec::new(), named_meshes: default(),
+            materials: Vec::new(), named_materials: default(), nodes: Vec::new(), named_nodes: default(),
+            skins: Vec::new(), named_skins: default(), default_scene: None, source: None,
+            animations: vec![motion.clone(), skill.clone()],
+            named_animations: [("motion".into(), motion), ("skill".into(), skill)].into_iter().collect(),
+        });
+        let state = |id: &str, clip: Option<&str>, mask| super::super::definition::State {
+            id: id.into(), name: id.into(), looping: true, position: [0.0; 2], mask,
+            clip: clip.map(|name| ClipRef { path: "fixture.glb".into(), name: name.into() }),
+        };
+        let mut definition = ControllerDefinition::empty();
+        definition.layers = vec![
+            Layer { kind: LayerKind::Base, initial: "walk".into(), transitions: Vec::new(),
+                states: vec![state("walk", Some("motion"), Mask::FullBody),
+                    state("base-upper", Some("skill"), Mask::UpperBody),
+                    state("base-lower", Some("skill"), Mask::LowerBody),
+                    state("base-partial-weighted", Some("skill"), Mask::UpperBodyBlend { action_percent: 25 }),
+                    state("base-weighted", Some("skill"), Mask::FullBodyBlend { action_percent: 25 })] },
+            Layer { kind: LayerKind::Action, initial: "none".into(), states: vec![
+                state("none", None, Mask::FullBody), state("upper", Some("skill"), Mask::UpperBody),
+                state("lower", Some("skill"), Mask::LowerBody),
+                state("weighted", Some("skill"), Mask::FullBodyBlend { action_percent: 25 }),
+            ], transitions: vec![Transition { id: "upper-lower".into(), from: "upper".into(),
+                targets: vec!["lower".into()], conditions: Vec::new(), blend_seconds: 0.2, exit_on_finish: false }] },
+        ];
+        definition.layers[1].states[1].name = "上半身动作".into();
+        configure(&mut definition);
+        let asset = ControllerAsset::new(definition).unwrap();
+        let sources = prepare::capture_sources(&asset.references, &HashMap::from([("fixture.glb".into(), file)]),
+            world.resource::<Assets<Gltf>>(), world.resource::<Assets<AnimationClip>>(), world.resource::<AssetServer>())
+            .unwrap().unwrap();
+        let computed = prepare::compute(Arc::clone(&asset.compiled), Arc::clone(&rig), sources, None, true).unwrap();
+        let prepared = world.resource_scope(|world, mut graphs: Mut<Assets<AnimationGraph>>| {
+            Arc::new(computed.publish(&mut graphs, &mut world.resource_mut::<Assets<AnimationClip>>()))
+        });
+        world.entity_mut(player).insert(AnimationGraphHandle(prepared.graph.clone()));
+        let key = GraphKey { revision: asset.revision, rig, base: None, sources: Vec::new() };
+        let controller = world.resource_mut::<Assets<ControllerAsset>>().add(asset);
+        let mut active = Active::new(player, key, prepared, None);
+        let status = ControllerStatus { layers: active.layer_status(), ..default() };
+        let mut inputs = ControllerInputs::default();
+        inputs.set_paused(true);
+        let actor = world.spawn((ControllerBinding::new(controller, player), active, status, inputs)).id();
+        app.update(); // 先发布图资产事件，随后 Bevy 才能建立正式取样索引。
+        (app, actor, bones)
+    }
+
+    fn step_composition(app: &mut App, actor: Entity, target: Option<&str>) {
+        let mut inputs = app.world_mut().get_mut::<ControllerInputs>(actor).unwrap();
+        if let Some(target) = target {
+            inputs.set_next_action(target);
+        }
+        inputs.step(0.1);
+        app.update();
+    }
+
+    fn assert_composition_pose(app: &App, bones: [Entity; 2], expected: [Vec3; 2]) {
+        for (bone, expected) in bones.into_iter().zip(expected) {
+            let actual = app.world().get::<Transform>(bone).unwrap().translation;
+            assert!(actual.abs_diff_eq(expected, 1e-5), "期望 {expected:?}，实际 {actual:?}");
+        }
+    }
+
+    #[test]
+    fn state_groups_use_native_masks_weighted_and_additive_blending_as_one_target() {
+        let (mut app, actor, bones) = composition_fixture_with(|doc| {
+            let member = |state: &str, mask, weight, blend| GroupMember { layer: LayerKind::Base, state: state.into(),
+                mask, weight, blend, looping: true };
+            let group = |id: &str, members| StateGroup { id: id.into(), name: id.into(), layer: LayerKind::Base, members };
+            doc.groups = vec![
+                group("split", vec![member("walk", GroupMask::LowerBody, 1., GroupBlend::Blend),
+                    member("base-upper", GroupMask::UpperBody, 1., GroupBlend::Blend)]),
+                group("weighted-group", vec![member("walk", GroupMask::FullBody, 0.75, GroupBlend::Blend),
+                    member("base-upper", GroupMask::FullBody, 0.25, GroupBlend::Blend)]),
+                group("additive-group", vec![member("walk", GroupMask::FullBody, 1., GroupBlend::Blend),
+                    member("base-upper", GroupMask::UpperBody, 0.25, GroupBlend::Add)]),
+                group("custom-group", vec![member("walk", GroupMask::Custom { bones: vec!["Leg".into()], descendants: false, invert: false }, 1., GroupBlend::Blend),
+                    member("base-upper", GroupMask::Custom { bones: vec!["Leg".into()], descendants: true, invert: true }, 1., GroupBlend::Blend)]),
+            ];
+            doc.layers[0].initial = "split".into();
+            doc.layers[0].transitions.push(Transition { id: "group-fade".into(), from: "split".into(),
+                targets: vec!["weighted-group".into()], conditions: Vec::new(), blend_seconds: 0.2, exit_on_finish: false });
+        });
+        let target = |app: &mut App, target: &str| {
+            let mut inputs = app.world_mut().get_mut::<ControllerInputs>(actor).unwrap();
+            inputs.set_next(target);
+            inputs.step(0.1);
+            app.update();
+        };
+        step_composition(&mut app, actor, None);
+        assert_composition_pose(&app, bones, [Vec3::X * 4., Vec3::Y * 0.1]);
+        target(&mut app, "weighted-group");
+        target(&mut app, "weighted-group");
+        let status = app.world().get::<ControllerStatus>(actor).unwrap();
+        assert_eq!(status.layers[0].state, "weighted-group");
+        assert!(status.layers[0].blend_progress > 0. && status.layers[0].blend_progress < 1.);
+        target(&mut app, "weighted-group");
+        assert_composition_pose(&app, bones, [Vec3::X + Vec3::Y * 0.15; 2]);
+        target(&mut app, "additive-group");
+        assert_composition_pose(&app, bones, [Vec3::X, Vec3::ZERO]);
+        target(&mut app, "additive-group");
+        assert_composition_pose(&app, bones, [Vec3::X + Vec3::Y * 0.1, Vec3::Y * 0.1]);
+        target(&mut app, "custom-group");
+        target(&mut app, "custom-group");
+        assert_composition_pose(&app, bones, [Vec3::X * 4., Vec3::Y * 0.1]);
+        target(&mut app, "walk");
+        assert_composition_pose(&app, bones, [Vec3::ZERO; 2]);
+        let player = app.world().get::<ControllerBinding>(actor).unwrap().player;
+        assert_eq!(app.world().get::<AnimationPlayer>(player).unwrap().playing_animations().count(), 1);
+        {
+            let mut input = app.world_mut().get_mut::<ControllerInputs>(actor).unwrap();
+            input.set_preview_clock(true);
+            input.set_preview_layer_stopped(LayerKind::Base, true);
+        }
+        app.update();
+        assert_eq!(app.world().get::<AnimationPlayer>(player).unwrap().playing_animations().count(), 0);
+        app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_preview_layer_stopped(LayerKind::Base, false);
+        target(&mut app, "split");
+        assert_composition_pose(&app, bones, [Vec3::X * 4., Vec3::ZERO]);
+        assert!(app.world().get::<ControllerStatus>(actor).unwrap().overlays.is_empty());
+    }
+
+    #[test]
+    fn generic_overlays_use_authored_masks_independent_clocks_and_removal() {
+        let (mut app, actor, bones) = composition_fixture();
+        let upper = (LayerKind::Base, "base-upper".to_string());
+        let lower = (LayerKind::Base, "base-lower".to_string());
+        let set = |app: &mut App, states: &[(LayerKind, String)]| {
+            app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_overlays(states);
+        };
+        let skill = Vec3::X * 4.0;
+        set(&mut app, std::slice::from_ref(&upper));
+        step_composition(&mut app, actor, None);
+        assert_composition_pose(&app, bones, [skill, Vec3::Y * 0.1]);
+        step_composition(&mut app, actor, None);
+        let status = app.world().get::<ControllerStatus>(actor).unwrap();
+        let held = status.overlays[0].seconds;
+        let base = status.layers[0].progress;
+        app.world_mut().get_mut::<ControllerInputs>(actor).unwrap()
+            .set_paused_overlays(std::slice::from_ref(&upper));
+        step_composition(&mut app, actor, None);
+        let status = app.world().get::<ControllerStatus>(actor).unwrap();
+        assert_eq!(status.overlays[0].seconds, held);
+        assert!(status.overlays[0].paused && status.layers[0].progress > base);
+        assert_composition_pose(&app, bones, [skill, Vec3::Y * 0.3]);
+
+        app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_paused_overlays(&[]);
+        step_composition(&mut app, actor, None);
+        assert!(app.world().get::<ControllerStatus>(actor).unwrap().overlays[0].seconds > held);
+
+        set(&mut app, &[upper.clone(), lower.clone()]);
+        step_composition(&mut app, actor, None);
+        assert_composition_pose(&app, bones, [skill; 2]);
+        let lower_time = app.world().get::<ControllerStatus>(actor).unwrap().overlays[1].seconds;
+        set(&mut app, std::slice::from_ref(&lower));
+        step_composition(&mut app, actor, None);
+        let status = app.world().get::<ControllerStatus>(actor).unwrap();
+        assert!(status.overlays[0].seconds > lower_time, "移除其他动作不能重置保留动作的时间");
+        assert_composition_pose(&app, bones, [Vec3::Y * 0.6, skill]);
+        set(&mut app, &[]);
+        step_composition(&mut app, actor, None);
+        assert_composition_pose(&app, bones, [Vec3::Y * 0.7; 2]);
+
+        set(&mut app, &[(LayerKind::Base, "base-weighted".into())]);
+        step_composition(&mut app, actor, None);
+        assert_composition_pose(&app, bones, [skill * 0.25 + Vec3::Y * 0.8 * 0.75; 2]);
+        set(&mut app, &[(LayerKind::Base, "base-partial-weighted".into())]);
+        step_composition(&mut app, actor, None);
+        assert_composition_pose(&app, bones, [skill * 0.25 + Vec3::Y * 0.9 * 0.75, Vec3::Y * 0.9]);
+    }
+
+    #[test]
+    fn authored_action_composes_bone_masks_and_weight_without_restarting_the_base() {
+        let (mut app, actor, bones) = composition_fixture();
+        let skill = Vec3::X * 4.0;
+        step_composition(&mut app, actor, Some("missing"));
+        let status = app.world().get::<ControllerStatus>(actor).unwrap();
+        assert_eq!(status.layers[0].state, "walk");
+        assert_eq!(status.requested_action.as_deref(), Some("missing"));
+        assert!(status.action_request_blocker.is_some());
+        assert!(status.request_blocker.is_none());
+
+        step_composition(&mut app, actor, Some("upper"));
+        assert_composition_pose(&app, bones, [skill, Vec3::Y * 0.2]);
+        assert!(app.world().get::<ControllerStatus>(actor).unwrap().action_request_blocker.is_none());
+        step_composition(&mut app, actor, Some("lower"));
+        step_composition(&mut app, actor, None);
+        assert_composition_pose(&app, bones, [(skill + Vec3::Y * 0.4) * 0.5; 2]);
+        step_composition(&mut app, actor, None);
+        assert_composition_pose(&app, bones, [Vec3::Y * 0.5, skill]);
+
+        step_composition(&mut app, actor, Some("weighted"));
+        assert_composition_pose(&app, bones, [skill * 0.25 + Vec3::Y * 0.6 * 0.75; 2]);
+        step_composition(&mut app, actor, Some("none"));
+        assert_composition_pose(&app, bones, [Vec3::Y * 0.7; 2]);
+    }
+
+    #[test]
+    fn preview_stop_removes_one_layer_and_restarts_it_without_resetting_the_other() {
+        let (mut app, actor, bones) = composition_fixture();
+        app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_preview_clock(true);
+        step_composition(&mut app, actor, Some("upper"));
+        step_composition(&mut app, actor, None);
+        let before = app.world().get::<ControllerStatus>(actor).unwrap().layers[1].progress;
+        assert!(before > 0.0);
+
+        // 整体时钟未推进时也必须移除停止层；行走的下一次采样继续推进。
+        app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_preview_layer_stopped(LayerKind::Action, true);
+        app.update();
+        assert!(app.world().get::<ControllerStatus>(actor).unwrap().layers[1].state.is_empty());
+        step_composition(&mut app, actor, None);
+        let base = app.world().get::<ControllerStatus>(actor).unwrap().layers[0].progress;
+        assert_composition_pose(&app, bones, [Vec3::Y * base; 2]);
+
+        app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_preview_layer_stopped(LayerKind::Action, false);
+        step_composition(&mut app, actor, None);
+        let status = app.world().get::<ControllerStatus>(actor).unwrap();
+        assert_eq!(status.layers[1].state, "upper");
+        assert!(status.layers[1].progress < before && status.layers[0].progress > base);
+
+        let action = status.layers[1].progress;
+        app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_preview_layer_stopped(LayerKind::Base, true);
+        step_composition(&mut app, actor, None);
+        let status = app.world().get::<ControllerStatus>(actor).unwrap();
+        assert!(status.layers[0].state.is_empty());
+        assert!(status.layers[1].progress > action);
+    }
+
+    #[test]
+    fn preview_layer_pause_preserves_each_clock_and_the_current_blend() {
+        let (mut app, actor, bones) = composition_fixture();
+        let read = |app: &App| {
+            let layers = &app.world().get::<ControllerStatus>(actor).unwrap().layers;
+            (layers[0].progress, layers[1].progress, layers[1].blend_progress)
+        };
+        let pause = |app: &mut App, layer, paused| {
+            app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_preview_layer_paused(layer, paused);
+        };
+        step_composition(&mut app, actor, Some("upper"));
+        step_composition(&mut app, actor, Some("lower"));
+        step_composition(&mut app, actor, None);
+        let (base, action, blend) = read(&app);
+        assert_eq!(blend, 0.5);
+
+        pause(&mut app, LayerKind::Action, true);
+        step_composition(&mut app, actor, None);
+        let (moving, held, mix) = read(&app);
+        assert!(moving > base);
+        assert_eq!((held, mix), (action, blend));
+        let skill = Vec3::X * 4.0;
+        assert_composition_pose(&app, bones, [(skill + Vec3::Y * moving) * 0.5; 2]);
+        assert!(app.world().get::<ControllerStatus>(actor).unwrap().action_request_blocker.is_none());
+
+        pause(&mut app, LayerKind::Base, true);
+        pause(&mut app, LayerKind::Action, false);
+        step_composition(&mut app, actor, None);
+        let (held, advanced, mix) = read(&app);
+        assert_eq!(held, moving);
+        assert!(advanced > action);
+        assert_eq!(mix, 1.0);
+        assert_composition_pose(&app, bones, [Vec3::Y * held, skill]);
+
+        pause(&mut app, LayerKind::Base, false);
+        step_composition(&mut app, actor, None);
+        assert!(read(&app).0 > held);
+    }
+
+    #[test]
+    fn timeline_uses_the_authored_state_and_keeps_its_rate_during_fade_out() {
+        let (mut app, actor, bones) = composition_fixture();
+        let active = app.world().get::<Active>(actor).unwrap();
+        let player = active.player;
+        let node = active.prepared.states[1][1].normal.unwrap();
+        let seek = |app: &App| app.world().get::<AnimationPlayer>(player).unwrap().animation(node).unwrap().seek_time();
+        let apply = |app: &mut App, window| {
+            app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_action_window(window);
+            step_composition(app, actor, None);
+        };
+        let mut window = ActionStateWindow {
+            id: 17, state: "上半身动作".into(), seconds: 0.2, playback_rate: 2.0,
+            blend_in: 0.2, blend_out: 0.2,
+        };
+        apply(&mut app, Some(window.clone()));
+        let status = app.world().get::<ControllerStatus>(actor).unwrap();
+        assert!(status.action_request_blocker.as_deref().unwrap().contains("找不到目标"));
+        assert_composition_pose(&app, bones, [Vec3::Y * 0.1; 2]);
+
+        window.state = "upper".into();
+        apply(&mut app, Some(window.clone()));
+        assert_composition_pose(&app, bones, [Vec3::Y * 0.2; 2]);
+        window.seconds = 0.33;
+        apply(&mut app, Some(window.clone()));
+        let skill = Vec3::X * 4.0;
+        assert_composition_pose(&app, bones, [(skill + Vec3::Y * 0.3) * 0.5, Vec3::Y * 0.3]);
+        assert_eq!(seek(&app), 0.33);
+        window.seconds = 0.4;
+        apply(&mut app, Some(window));
+        assert_composition_pose(&app, bones, [skill, Vec3::Y * 0.4]);
+
+        apply(&mut app, None);
+        assert!((seek(&app) - 0.6).abs() < 1e-5);
+        step_composition(&mut app, actor, None);
+        assert!((seek(&app) - 0.8).abs() < 1e-5);
+        assert_composition_pose(&app, bones, [(skill + Vec3::Y * 0.6) * 0.5, Vec3::Y * 0.6]);
+        step_composition(&mut app, actor, None);
+        assert_composition_pose(&app, bones, [Vec3::Y * 0.7; 2]);
+        assert!(app.world().get::<AnimationPlayer>(player).unwrap().animation(node).is_none());
+
+        let mut next_window = ActionStateWindow {
+            id: 18, state: "upper".into(), seconds: 1.07, playback_rate: 2.0,
+            blend_in: 0.0, blend_out: 0.2,
+        };
+        apply(&mut app, Some(next_window.clone()));
+        assert!((seek(&app) - 0.07).abs() < 1e-5, "动作状态允许循环时，从已配置的循环位置取样");
+        next_window.id += 1;
+        next_window.seconds = 0.02;
+        apply(&mut app, Some(next_window));
+        assert_eq!(seek(&app), 0.02, "同一动作状态的新条块应使用自己的局部时间");
+    }
 
     #[test]
     fn equivalent_author_edits_preserve_live_blend_and_animation_player_weights() {

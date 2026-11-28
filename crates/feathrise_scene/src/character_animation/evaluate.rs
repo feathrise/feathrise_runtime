@@ -1,6 +1,6 @@
 //! 编译过渡索引并推进单个角色时钟。每层每次更新最多采用一条出边。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bevy::prelude::*;
@@ -15,17 +15,37 @@ struct PreviewSelection {
     revision: u64,
 }
 
+/// 宿主时间轴通过动作层的稳定状态 ID 取片段。窗口 ID 在同一次条块播放中保持不变。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionStateWindow {
+    pub id: u64,
+    pub state: Arc<str>,
+    /// 宿主提供条块局部秒数。播放器按状态配置取循环位置或终点。
+    pub seconds: f32,
+    /// 条块退出后沿最后一次倍速取样，直到淡出结束。
+    pub playback_rate: f32,
+    /// 混合按控制器时间计秒，与剪辑取样倍速独立。
+    pub blend_in: f32,
+    pub blend_out: f32,
+}
+
 #[derive(Component, Clone, Default, Debug)]
 pub struct ControllerInputs {
     values: HashMap<String, Value>,
     next_movement: Option<String>,
+    next_action: Option<String>,
+    action_window: Option<ActionStateWindow>,
     state_activity: HashMap<LayerKind, HashMap<String, bool>>,
     paused: bool,
+    preview_paused_layers: [bool; 2],
+    preview_stopped_layers: [bool; 2],
+    preview_action_disabled: bool,
     step: Option<f32>,
     triggers_pending: bool,
     preview_clock: bool,
     preview_selection: Option<Arc<PreviewSelection>>,
     preview_overlays: Option<Arc<[(LayerKind, String)]>>,
+    preview_paused_overlays: HashMap<LayerKind, HashSet<String>>,
 }
 
 impl ControllerInputs {
@@ -40,11 +60,7 @@ impl ControllerInputs {
     /// 指定通用状态轨或旧版移动层目标，接收状态 ID 或唯一显示名。同一目标不会重播。
     /// 无效或歧义目标保留当前播放并写入回执，可改正目标或调用 `clear_next`。
     pub fn set_next(&mut self, state: &str) {
-        let target = self.next_movement.get_or_insert_with(String::new);
-        if target.as_str() != state {
-            target.clear();
-            target.push_str(state);
-        }
+        Self::set_request(&mut self.next_movement, state);
     }
     /// 交回移动层的目标选择，下一帧继续按当前状态的条件自动切换。
     pub fn clear_next(&mut self) {
@@ -52,6 +68,27 @@ impl ControllerInputs {
     }
     pub(super) fn requested_state(&self) -> Option<&str> {
         self.next_movement.as_deref()
+    }
+    /// 独立指定动作层目标，接收本层状态 ID 或唯一显示名。主体轨继续按自己的目标播放。
+    /// 请求持续到清除。重复请求同一状态时，动作保持当前进度。
+    pub fn set_next_action(&mut self, state: &str) {
+        Self::set_request(&mut self.next_action, state);
+    }
+    /// 交回动作层的目标选择，下一次求值恢复按当前状态的出边自动切换。
+    pub fn clear_next_action(&mut self) {
+        self.next_action = None;
+    }
+    /// 返回宿主提供的动作目标，可用于读取当前请求的 ID 或显示名。
+    pub fn requested_action(&self) -> Option<&str> {
+        self.next_action.as_deref()
+    }
+    /// 宿主逐帧提交条块的局部时间；传入 `None` 时按最后一次窗口设置淡出。
+    /// 仍由旧 `ControllerAction` 组件驱动的角色继续采用其原节点入口。
+    pub fn set_action_window(&mut self, window: Option<ActionStateWindow>) {
+        self.action_window = window;
+    }
+    pub(super) fn action_window(&self) -> Option<&ActionStateWindow> {
+        self.action_window.as_ref()
     }
     /// 用同一控制器中的稳定状态 ID 报告玩法状态，例如腾空是否仍在持续。
     /// 落地时即使跳跃动画仍在播放，也应报告为 `false`。
@@ -81,6 +118,27 @@ impl ControllerInputs {
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
     }
+    /// 冻结作者预览指定层的取样时间和过渡。通用基础层和旧版移动层共用主体时钟开关。
+    pub fn set_preview_layer_paused(&mut self, layer: LayerKind, paused: bool) {
+        self.preview_paused_layers[usize::from(layer == LayerKind::Action)] = paused;
+    }
+    pub(super) fn preview_layer_paused(&self, layer: LayerKind) -> bool {
+        self.preview_paused_layers[usize::from(layer == LayerKind::Action)]
+    }
+    /// 停止作者预览的一层，清除其取样；再次请求时从头播放，其他层不受影响。
+    pub fn set_preview_layer_stopped(&mut self, layer: LayerKind, stopped: bool) {
+        self.preview_stopped_layers[usize::from(layer == LayerKind::Action)] = stopped;
+    }
+    pub(super) fn preview_layer_stopped(&self, layer: LayerKind) -> bool {
+        self.preview_clock && self.preview_stopped_layers[usize::from(layer == LayerKind::Action)]
+    }
+    /// 旧动作层可从作者组合中移除，主体状态和旧文档均不受影响。
+    pub fn set_preview_action_disabled(&mut self, disabled: bool) {
+        self.preview_action_disabled = disabled;
+    }
+    pub(super) fn preview_action_disabled(&self) -> bool {
+        self.preview_clock && self.preview_action_disabled
+    }
     /// 作者视口可以在玩法世界暂停时继续演示。正式角色仍跟随游戏时钟。
     pub fn set_preview_clock(&mut self, preview: bool) {
         self.preview_clock = preview;
@@ -107,14 +165,32 @@ impl ControllerInputs {
     pub(super) fn manual_preview(&self) -> bool {
         self.preview_clock && self.preview_selection.is_some()
     }
-    /// 叠加是作者视口输入，独立于移动目标、自动出边和各状态的正常播放时钟。
-    pub fn set_preview_overlays(&mut self, states: &[(LayerKind, String)]) {
+    /// 组合状态独立于主体目标和自动出边，可由游戏或作者预览调用。
+    pub fn set_overlays(&mut self, states: &[(LayerKind, String)]) {
         if self.preview_overlays.as_deref().unwrap_or_default() != states {
             self.preview_overlays = (!states.is_empty()).then(|| Arc::from(states));
         }
     }
+    /// 保留旧的作者预览入口，与游戏使用相同的组合播放器。
+    pub fn set_preview_overlays(&mut self, states: &[(LayerKind, String)]) {
+        self.set_overlays(states);
+    }
     pub(super) fn preview_overlays(&self) -> Option<&Arc<[(LayerKind, String)]>> {
-        self.preview_overlays.as_ref().filter(|_| self.preview_clock)
+        self.preview_overlays.as_ref()
+    }
+    /// 每个临时叠加拥有独立时钟；暂停只冻结该动作，其他动作继续播放。
+    pub fn set_preview_paused_overlays(&mut self, states: &[(LayerKind, String)]) {
+        self.preview_paused_overlays.clear();
+        for (layer, state) in states {
+            self.preview_paused_overlays.entry(*layer).or_default().insert(state.clone());
+        }
+    }
+    /// 暂停指定组合动作，传空列表可继续全部组合动作。
+    pub fn set_paused_overlays(&mut self, states: &[(LayerKind, String)]) {
+        self.set_preview_paused_overlays(states);
+    }
+    pub(super) fn preview_overlay_paused(&self, layer: LayerKind, state: &str) -> bool {
+        self.preview_paused_overlays.get(&layer).is_some_and(|states| states.contains(state))
     }
     pub fn step(&mut self, seconds: f32) {
         if seconds.is_finite() && seconds > 0.0 {
@@ -181,6 +257,13 @@ impl ControllerInputs {
             self.triggers_pending = false;
         }
     }
+    fn set_request(target: &mut Option<String>, state: &str) {
+        let target = target.get_or_insert_with(String::new);
+        if target.as_str() != state {
+            target.clear();
+            target.push_str(state);
+        }
+    }
     fn set(&mut self, parameter: &str, value: Value) {
         if let Some(current) = self.values.get_mut(parameter) {
             *current = value;
@@ -239,6 +322,8 @@ pub(super) enum RequestBlocker {
     UnknownTarget,
     AmbiguousTarget,
     WaitForFinish,
+    MissingActionClip,
+    InvalidActionWindow,
     State { layer: usize, state: usize, failure: StateFailure },
 }
 
@@ -248,6 +333,8 @@ impl RequestBlocker {
             Self::UnknownTarget => format!("找不到目标状态「{target}」"),
             Self::AmbiguousTarget => format!("多个状态名为「{target}」，请使用状态 ID"),
             Self::WaitForFinish => "等待当前动作播完".into(),
+            Self::MissingActionClip => format!("动作状态「{target}」未绑定动画片段"),
+            Self::InvalidActionWindow => format!("动作状态「{target}」的条块时间、倍速或混合时长无效"),
             Self::State { layer, state, failure } => {
                 let layer = &compiled.source.layers[layer];
                 failure.describe(layer.kind, &layer.states[state].name)
@@ -297,6 +384,7 @@ pub struct LayerStatus {
 }
 
 pub(super) struct Compiled {
+    pub authored: Arc<ControllerDefinition>,
     pub source: Arc<ControllerDefinition>,
     pub layers: Vec<CompiledLayer>,
 }
@@ -309,7 +397,7 @@ pub(super) struct CompiledLayer {
 }
 
 // 未设入口的通用轨保持空闲，不能把数组首项偷偷当成默认状态。
-const NO_STATE: usize = usize::MAX;
+pub(super) const NO_STATE: usize = usize::MAX;
 
 impl CompiledLayer {
     pub(super) fn contains_state(&self, id: &str) -> bool {
@@ -362,8 +450,16 @@ impl CompiledCondition {
 }
 
 impl Compiled {
-    pub fn new(definition: ControllerDefinition) -> Result<Self, String> {
+    pub fn new(mut definition: ControllerDefinition) -> Result<Self, String> {
         definition.validate()?;
+        let authored = Arc::new(definition.clone());
+        // 组和状态进入同一个目标索引，复用原条件、播完门与交叉淡化，不维护第二套状态机。
+        for group in &authored.groups {
+            let layer = definition.layers.iter_mut().find(|layer| layer.kind == group.layer).unwrap();
+            layer.states.push(super::definition::State { id: group.id.clone(), name: group.name.clone(),
+                clip: None, looping: group.members.iter().any(|member| member.looping),
+                position: [0., 0.], mask: super::definition::Mask::FullBody });
+        }
         let parameters: HashMap<_, _> = definition
             .parameters
             .iter()
@@ -422,6 +518,7 @@ impl Compiled {
             layers[index].outgoing = outgoing;
         }
         Ok(Self {
+            authored,
             source: Arc::new(definition),
             layers,
         })
@@ -521,7 +618,11 @@ impl LayerClock {
             return None;
         }
         let finished = self.times.get(self.state).zip(durations.get(self.state)).is_some_and(|(time, duration)| time >= duration);
-        if layer.kind.is_primary() && let Some(request) = inputs.requested_state() {
+        let request = match layer.kind {
+            LayerKind::Base | LayerKind::Movement => inputs.requested_state(),
+            LayerKind::Action => inputs.requested_action(),
+        };
+        if let Some(request) = request {
             return self.tick_request(compiled, index, inputs, request, finished, delta);
         }
         if self.state == NO_STATE { return None; }
@@ -919,6 +1020,65 @@ mod tests {
         inputs.clear_next();
         assert!(clock.tick(&compiled, 0, &durations, &inputs, 0.016).is_none());
         assert_eq!(clock.state, 0);
+    }
+
+    #[test]
+    fn requested_action_waits_and_blends_while_body_keeps_moving() {
+        let mut definition = ControllerDefinition::humanoid_template();
+        let body = &mut definition.layers[0];
+        body.kind = LayerKind::Base;
+        body.transitions.retain(|edge| edge.id != "idle-walk");
+        let enter_action = &mut definition.layers[1].transitions[0];
+        enter_action.blend_seconds = 0.5;
+        enter_action.exit_on_finish = true;
+        enter_action.conditions.push(Condition::State {
+            layer: LayerKind::Base,
+            state: "walk".into(),
+            active: true,
+        });
+
+        let compiled = Compiled::new(definition).unwrap();
+        let mut clocks = [
+            LayerClock::new(&compiled.layers[0], 4),
+            LayerClock::new(&compiled.layers[1], 2),
+        ];
+        let tick = |clocks: &mut [LayerClock; 2], inputs: &ControllerInputs, seconds| {
+            let [body, action] = clocks;
+            assert_eq!(body.tick(&compiled, 0, &[1.0; 4], inputs, seconds), None);
+            action.tick(&compiled, 1, &[0.5; 2], inputs, seconds)
+        };
+        let mut inputs = ControllerInputs::default();
+        inputs.set_next("walk");
+        inputs.set_next_action("攻击");
+        assert_eq!(inputs.requested_action(), Some("攻击"));
+        assert_eq!(
+            tick(&mut clocks, &inputs, 0.25),
+            Some(RequestBlocker::WaitForFinish)
+        );
+        assert_eq!(clocks[0].state, 1);
+        assert_eq!(clocks[1].state, 0);
+        assert!(matches!(
+            tick(&mut clocks, &inputs, 0.25),
+            Some(RequestBlocker::State { .. })
+        ));
+        assert_eq!(clocks[1].state, 0);
+
+        inputs.set_state_active(LayerKind::Base, "walk", true);
+        assert_eq!(tick(&mut clocks, &inputs, 0.0), None);
+        assert_eq!(tick(&mut clocks, &inputs, 0.25), None);
+        assert_eq!(clocks[0].times[1], 0.5);
+        assert_eq!(clocks[0].weights.weights(), &[(1, 1.0)]);
+        assert_eq!(clocks[1].weights.weights(), &[(0, 0.5), (1, 0.5)]);
+
+        inputs.set_next_action("attack");
+        assert_eq!(tick(&mut clocks, &inputs, 0.25), None);
+        assert_eq!(clocks[1].times[1], 0.5);
+        assert_eq!(clocks[1].state, 1);
+        inputs.clear_next_action();
+        assert_eq!(inputs.requested_action(), None);
+        assert_eq!(tick(&mut clocks, &inputs, 0.0), None);
+        assert_eq!(clocks[0].state, 1);
+        assert_eq!(clocks[1].state, 0);
     }
 
     #[test]
