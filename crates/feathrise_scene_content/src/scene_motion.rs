@@ -155,7 +155,7 @@ impl SceneMotionTrack {
                     * Vec3::from_array(record.scale).abs(),
             })),
             EditableCuboid { collision: true, .. } | EditableMesh { collision: true, .. }
-            | Primitive { collision: true, .. } | Scene { collision: true } => self.collider,
+            | Primitive { collision: true, .. } | Scene { collision: true, .. } => self.collider,
             _ => None,
         }
     }

@@ -165,7 +165,7 @@ fn source_glb_node_collision_inherits_per_reference_and_can_publish_zero_shapes(
     })).unwrap();
     let map = SceneId("SCENE-source-mesh-collision".into());
     let mut spawn = |body_x: f32, whole_collision| {
-        record.asset_target = ScenePlacementAssetTarget::Scene { collision: whole_collision };
+        record.asset_target = ScenePlacementAssetTarget::Scene { collision: whole_collision, animation_controller: None };
         let pose = Transform::from_xyz(body_x, 0.0, 0.0);
         let world = app.world_mut();
         let root = world.spawn((
@@ -898,7 +898,7 @@ fn check_same_handle_hot_reload(formal: bool, scene_collision: bool) {
     if scene_collision {
         record.terrain_patch = None;
         assert!(terrain_placement_collision(&record).is_none()); // 旧完整 GLB 保持无隐式碰撞。
-        record.asset_target = feathrise_scene_content::ScenePlacementAssetTarget::Scene { collision: true };
+        record.asset_target = feathrise_scene_content::ScenePlacementAssetTarget::Scene { collision: true, animation_controller: None };
     }
     let root = app
         .world_mut()

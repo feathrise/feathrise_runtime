@@ -6,6 +6,7 @@ use feathrise_scene_core::residency::SceneInstanceContextAppExt; // 父资源与
 use feathrise_scene_core::residency::SceneResidencyAppExt;
 
 mod components; // 隐藏候选根与World实例完成身份。
+pub(crate) mod animation_controller;
 mod builtin; // 内置参数化立方体与编辑器预览共用固定拓扑及弱资产缓存。
 mod motion; // 正式场景位移轨道与角色承托共享同一个运动刚体。
 pub use motion::{SceneMotionAction, SceneMotionCommand, SceneMotionDirection, SceneMotionFinished, SceneMotionTriggerHit, SceneMotionTriggerTrace};
