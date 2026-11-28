@@ -15,7 +15,8 @@ struct PreviewSelection {
     revision: u64,
 }
 
-/// 宿主时间轴通过动作层的稳定状态 ID 取片段。窗口 ID 在同一次条块播放中保持不变。
+/// 宿主时间轴通过稳定状态 ID 取片段。窗口 ID 在同一次条块播放中保持不变。
+/// `set_action_window` 沿用旧动作层入口；`set_member_windows` 可驱动任意组成员。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionStateWindow {
     pub id: u64,
@@ -35,6 +36,7 @@ pub struct ControllerInputs {
     next_movement: Option<String>,
     next_action: Option<String>,
     action_window: Option<ActionStateWindow>,
+    member_windows: Vec<(LayerKind, ActionStateWindow)>,
     state_activity: HashMap<LayerKind, HashMap<String, bool>>,
     paused: bool,
     preview_paused_layers: [bool; 2],
@@ -43,6 +45,7 @@ pub struct ControllerInputs {
     step: Option<f32>,
     triggers_pending: bool,
     preview_clock: bool,
+    preview_restart: u64,
     preview_selection: Option<Arc<PreviewSelection>>,
     preview_overlays: Option<Arc<[(LayerKind, String)]>>,
     preview_paused_overlays: HashMap<LayerKind, HashSet<String>>,
@@ -89,6 +92,16 @@ impl ControllerInputs {
     }
     pub(super) fn action_window(&self) -> Option<&ActionStateWindow> {
         self.action_window.as_ref()
+    }
+    /// 驱动组合中各成员的技能条块。成员须已在当前状态或组中，组合关系仍由文档决定。
+    /// 同一成员可更新局部秒数、倍速；换条块 ID 只重播该成员。移除窗口后按其设置淡出。
+    /// 暂停期间冻结取样与淡化；空列表交还所有条块，其他成员继续自己的时间。
+    pub fn set_member_windows(&mut self, windows: &[(LayerKind, ActionStateWindow)]) {
+        self.member_windows.clear();
+        self.member_windows.extend_from_slice(windows);
+    }
+    pub(super) fn member_windows(&self) -> &[(LayerKind, ActionStateWindow)] {
+        &self.member_windows
     }
     /// 用同一控制器中的稳定状态 ID 报告玩法状态，例如腾空是否仍在持续。
     /// 落地时即使跳跃动画仍在播放，也应报告为 `false`。
@@ -143,6 +156,9 @@ impl ControllerInputs {
     pub fn set_preview_clock(&mut self, preview: bool) {
         self.preview_clock = preview;
     }
+    /// 作者停止主体并保留其他成员时清空原层。只在修订变化时处理，不重置其他状态的独立时间。
+    pub fn reset_preview_layers(&mut self, revision: u64) { self.preview_restart = revision; }
+    pub(super) fn preview_restart(&self) -> u64 { self.preview_restart }
     pub(super) fn uses_preview_clock(&self) -> bool {
         self.preview_clock
     }

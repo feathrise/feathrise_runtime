@@ -15,7 +15,7 @@ pub struct ControllerDefinition {
     pub upper_body_root: Option<String>,
     pub parameters: Vec<Parameter>,
     pub layers: Vec<Layer>,
-    /// 组是一个播放目标；成员只引用状态，局部播放配置由组独立保存。
+    /// 混合规则按列表顺序取优先级，所有成员正在播放时匹配。沿用 groups 字段以兼容旧资产和调用方。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<StateGroup>,
 }

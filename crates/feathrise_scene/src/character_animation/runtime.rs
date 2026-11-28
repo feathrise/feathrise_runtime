@@ -1,5 +1,8 @@
 //! 资产装配、代次校验及实际 AnimationPlayer 所有权。作者和游戏都使用这条播放链。
 
+mod members;
+mod mixing;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc, Weak,
@@ -20,6 +23,7 @@ use super::definition::*;
 use super::evaluate::{ActionStateWindow, Compiled, ControllerInputs, LayerClock, LayerStatus, NO_STATE, RequestBlocker, sample_time};
 use super::playback::Blend;
 use super::prepare::{self, Computed, Prepared, Rig, RigNode};
+use members::MemberClocks;
 
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -110,6 +114,11 @@ impl ControllerBinding {
 #[derive(Component, Default, Debug)]
 pub struct ControllerStatus {
     pub layers: Vec<LayerStatus>,
+    /// 实际成员的独立时间；组合名称不冒充一段动画的播放进度。
+    pub members: Vec<MemberStatus>,
+    /// 真实混合输出中仍有姿势贡献的规则 ID，按作者优先顺序回执，不含被完全覆盖的规则。
+    pub active_mixing_rules: Vec<String>,
+    pub member_window_error: Option<String>,
     /// 已实际采用的组合动作及其独立时钟，不把编辑器的点击请求冒充播放回执。
     pub overlays: Vec<OverlayStatus>,
     pub preview_action_disabled: bool,
@@ -135,6 +144,16 @@ pub struct OverlayStatus {
     pub state: String,
     pub seconds: f32,
     pub paused: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemberStatus {
+    pub kind: LayerKind,
+    pub state: String,
+    pub seconds: f32,
+    pub window_id: Option<u64>,
+    /// 技能条块的淡入淡出权重；组内骨骼范围及混合权重仍由组合配置决定。
+    pub timeline_weight: f32,
 }
 impl ControllerStatus {
     pub fn ready(&self) -> bool {
@@ -281,8 +300,10 @@ struct Active {
     prepared: Arc<Prepared>,
     key: GraphKey,
     clocks: Vec<LayerClock>,
+    members: MemberClocks,
     action: ActionClock,
     preview: PreviewMix,
+    preview_restart: u64,
     output: NodeOutput,
 }
 
@@ -617,6 +638,9 @@ fn prepare_actors(
         status.owner = Some(binding.player);
         status.revision = Some(asset.revision);
         status.layers = layers;
+        status.members.clear();
+        status.active_mixing_rules.clear();
+        status.member_window_error = None;
         status.overlays.clear();
         status.preview_action_disabled = false;
         status.error = None;
@@ -634,13 +658,21 @@ impl Active {
         previous: Option<&Self>,
     ) -> Self {
         let source = &prepared.compiled.source;
+        let previous = previous.filter(|previous| previous.player == player);
+        let sources_unchanged = previous.is_some_and(|previous| previous.key.rig == key.rig && previous.key.base == key.base
+            && previous.key.sources.iter().all(|(id, version)| {
+                key.sources.binary_search_by_key(id, |(id, _)| *id).ok()
+                    .is_none_or(|index| key.sources[index].1 == *version)
+            }));
+        let members = previous.filter(|_| sources_unchanged)
+            .map_or_else(MemberClocks::default, |previous| previous.members.preserve(&previous.prepared, &prepared));
         let clocks = source
             .layers
             .iter()
             .zip(&prepared.compiled.layers)
             .map(|(layer, compiled)| {
                 let mut clock = LayerClock::new(compiled, layer.states.len());
-                if let Some(previous) = previous.filter(|previous| previous.player == player)
+                if let Some(previous) = previous
                     && let Some(index) = previous
                         .prepared
                         .compiled
@@ -652,12 +684,7 @@ impl Active {
                     let old = &previous.clocks[index];
                     let old_layer = &previous.prepared.compiled.source.layers[index];
                     let groups_unchanged = previous.prepared.compiled.authored.groups == prepared.compiled.authored.groups;
-                    let sources_unchanged = groups_unchanged && previous.key.rig == key.rig && previous.key.base == key.base
-                        && previous.key.sources.iter().all(|(id, version)| {
-                            key.sources.binary_search_by_key(id, |(id, _)| *id).ok()
-                                .is_none_or(|index| key.sources[index].1 == *version)
-                        });
-                    if sources_unchanged && let Some(preserved) = old.remap(old_layer, layer, compiled) {
+                    if sources_unchanged && groups_unchanged && let Some(preserved) = old.remap(old_layer, layer, compiled) {
                         return preserved;
                     }
                     if let Some(old_state) = previous.prepared.compiled.source.layers[index].states.get(old.state)
@@ -682,8 +709,10 @@ impl Active {
             prepared,
             key,
             clocks,
+            members,
             action: ActionClock::default(),
             preview: PreviewMix::default(),
+            preview_restart: previous.map_or(0, |previous| previous.preview_restart),
             output: NodeOutput::default(),
         }
     }
@@ -742,13 +771,19 @@ fn play_controllers(
         let Active {
             prepared,
             clocks,
+            members,
             action: action_clock,
             preview,
+            preview_restart,
             output,
             ..
         } = &mut *active;
         let legacy_action = action.is_some();
         action_clock.use_legacy(legacy_action);
+        if inputs.uses_preview_clock() && *preview_restart != inputs.preview_restart() {
+            for clock in clocks.iter_mut() { clock.restore(NO_STATE, 0.); }
+            *preview_restart = inputs.preview_restart();
+        }
         // 停止即移除当前层的姿势，即使整体时钟已停也要立即清空；其他时钟保持原进度。
         for (index, clock) in clocks.iter_mut().enumerate() {
             let layer = &prepared.compiled.source.layers[index];
@@ -813,16 +848,27 @@ fn play_controllers(
         }
         status.external_action = if legacy_action { action_clock.status() } else { None };
         status.preview_action_disabled = inputs.preview_action_disabled();
+        preview.tick(prepared, &inputs);
+        let overlays = if legacy_action || action_clock.active() { &[][..] } else { preview.samples.as_slice() };
+        members.update(prepared, clocks, &inputs, delta, legacy_action || action_clock.active(), overlays, &mut status);
+        for (index, clock) in clocks.iter_mut().enumerate() {
+            clock.status(&prepared.compiled.source.layers[index], &prepared.durations[index], &mut status.layers[index]);
+        }
         let covered = if legacy_action || action_clock.active() {
             action_clock.output(output, graphs.get(&prepared.graph), &clips)
         } else {
-            preview.tick(prepared, &inputs, delta.unwrap_or_default());
-            preview.publish(prepared, &clocks, &inputs, &mut status.overlays);
-            preview.output(prepared, clocks, output, !inputs.preview_action_disabled())
+            preview.publish(prepared, &clocks, members, &inputs, &mut status.overlays);
+            preview.output(prepared, clocks, members, output, !inputs.preview_action_disabled(), &mut status.active_mixing_rules)
                 .unwrap_or_else(|| if inputs.preview_action_disabled() { ActionWeights::default() }
-                    else { output_authored_action(prepared, clocks, output) })
+                    else { output_authored_action(prepared, clocks, members, output) })
         };
         if legacy_action || action_clock.active() { status.overlays.clear(); }
+        if !preview.composed || legacy_action || action_clock.active() { status.active_mixing_rules.clear(); }
+        // 多状态组合已经按区域输出整份姿势，禁止再追加一份主体覆盖或污染权重。
+        if preview.composed && !legacy_action && !action_clock.active() {
+            output.apply(&mut player);
+            continue;
+        }
         for (index, layer) in prepared
             .compiled
             .source
@@ -834,11 +880,13 @@ fn play_controllers(
             for &(state, weight) in clocks[index].weights.weights() {
                 let nodes = &prepared.states[index][state];
                 if !nodes.group.is_empty() {
-                    output.group(nodes, clocks[index].times[state], weight);
+                    output.group(nodes, members, weight);
                     continue;
                 }
+                let (seconds, timeline_weight) = members.sample((index, state));
+                let weight = weight * timeline_weight;
                 let time = sample_time(
-                    clocks[index].times[state],
+                    seconds,
                     prepared.durations[index][state],
                     layer.states[state].looping,
                 );
@@ -882,41 +930,38 @@ type OverlaySelection = Arc<[(LayerKind, String)]>;
 #[derive(Default)]
 struct PreviewMix {
     selection: Option<OverlaySelection>,
-    samples: Vec<((usize, usize), f32)>,
+    samples: Vec<(usize, usize)>,
+    active: Vec<(usize, usize)>,
+    plan: mixing::MixPlan,
+    composed: bool,
 }
 
 impl PreviewMix {
-    fn tick(&mut self, prepared: &Prepared, inputs: &ControllerInputs, delta: f32) {
+    fn tick(&mut self, prepared: &Prepared, inputs: &ControllerInputs) {
         let selection = inputs.preview_overlays();
-        for &mut ((layer, state), ref mut time) in &mut self.samples {
-            let layer = &prepared.compiled.source.layers[layer];
-            if !inputs.preview_overlay_paused(layer.kind, &layer.states[state].id) { *time += delta; }
-        }
         let unchanged = match (&self.selection, selection) {
             (Some(old), Some(new)) => Arc::ptr_eq(old, new),
             (None, None) => true,
             _ => false,
         };
         if unchanged { return; }
-        // 只在勾选变化时解析状态索引。保留仍选中的动作时钟，新增的动作从头播放。
+        // 这里只解析成员身份，取样时间统一归原状态所有，升为主体或切换规则都不重置。
         let compiled = &prepared.compiled;
-        let old = std::mem::take(&mut self.samples);
         self.samples = selection.iter().flat_map(|states| states.iter()).filter_map(|(kind, id)| {
             let layer = compiled.source.layers.iter().position(|layer| layer.kind == *kind)?;
             let state = compiled.layers[layer].state_index(id)?;
-            prepared.states[layer][state].preview?;
-            let key = (layer, state);
-            let time = old.iter().find(|(index, _)| *index == key).map_or(0.0, |(_, time)| *time);
-            Some((key, time))
+            prepared.states[layer][state].normal?;
+            Some((layer, state))
         }).collect();
         self.selection = selection.cloned();
     }
 
-    fn publish(&self, prepared: &Prepared, clocks: &[LayerClock], inputs: &ControllerInputs, status: &mut Vec<OverlayStatus>) {
-        let samples = self.samples.iter().filter(|&&((layer, state), _)| clocks[layer].state != state);
+    fn publish(&self, prepared: &Prepared, clocks: &[LayerClock], members: &MemberClocks, inputs: &ControllerInputs, status: &mut Vec<OverlayStatus>) {
+        let samples = self.samples.iter().filter(|&&(layer, state)| clocks[layer].state != state);
         let mut count = 0;
-        for (index, &((layer, state), seconds)) in samples.enumerate() {
+        for (index, &(layer, state)) in samples.enumerate() {
             count = index + 1;
+            let seconds = members.sample((layer, state)).0;
             let layer = &prepared.compiled.source.layers[layer];
             let state = &layer.states[state].id;
             let paused = inputs.preview_overlay_paused(layer.kind, state);
@@ -932,67 +977,29 @@ impl PreviewMix {
         status.truncate(count);
     }
 
-    fn output(&self, prepared: &Prepared, clocks: &[LayerClock], output: &mut NodeOutput, include_authored: bool) -> Option<ActionWeights> {
-        let layers = &prepared.compiled.source.layers;
-        let samples = self.samples.iter().filter(|&&((layer, state), _)| clocks[layer].state != state);
-        if samples.clone().next().is_none() { return None; }
-        let authored = layers.iter().enumerate().filter(|(_, layer)| include_authored && layer.kind == LayerKind::Action)
-            .flat_map(|(layer, _)| clocks[layer].weights.weights().iter().map(move |&(state, weight)| (layer, state, weight)))
-            .filter(|&(layer, state, _)| prepared.states[layer][state].normal.is_some());
-        let contributions = samples.clone().map(|&((layer, state), _)| (layer, state, 1.0))
-            .chain(authored.clone());
-        let mut total = [0.0_f32; 2];
-        for (layer, state, weight) in contributions {
-            let parts = mask_weights(layers[layer].states[state].mask);
-            total[0] += parts[0] * weight;
-            total[1] += parts[1] * weight;
-        }
-        // 同一部位的权重超过 1 时按比例归一化，未覆盖的部分仍来自主体。
-        let scale = total.map(|value| 1.0 / value.max(1.0));
-        for (layer, state, weight) in authored {
-            let nodes = &prepared.states[layer][state];
-            let time = sample_time(clocks[layer].times[state], prepared.durations[layer][state], layers[layer].states[state].looping);
-            let parts = mask_weights(layers[layer].states[state].mask);
-            if prepared.preview_masked {
-                output.add(nodes.upper, time, weight * parts[0] * scale[0]);
-                output.add(nodes.lower, time, weight * parts[1] * scale[1]);
-            } else {
-                output.add(nodes.normal, time, weight * parts[0] * scale[0]);
+    fn output(&mut self, prepared: &Prepared, clocks: &[LayerClock], members: &MemberClocks,
+        output: &mut NodeOutput, include_authored: bool, rules: &mut Vec<String>) -> Option<ActionWeights> {
+        self.active.clear();
+        for (layer, clock) in clocks.iter().enumerate() {
+            if clock.state != NO_STATE && prepared.states[layer][clock.state].normal.is_some()
+                && (prepared.compiled.source.layers[layer].kind.is_primary() || include_authored) {
+                self.active.push((layer, clock.state));
             }
         }
-        for &((layer, state), time) in samples {
-            let nodes = &prepared.states[layer][state];
-            let time = sample_time(time, prepared.durations[layer][state], layers[layer].states[state].looping);
-            let parts = mask_weights(layers[layer].states[state].mask);
-            if prepared.preview_masked {
-                output.add(nodes.preview, time, parts[0] * scale[0]);
-                output.add(nodes.preview_lower, time, parts[1] * scale[1]);
-            } else {
-                output.add(nodes.preview_full, time, parts[0] * scale[0]);
-            }
+        self.composed = self.samples.iter().any(|key| !self.active.contains(key));
+        if !self.composed { return None; }
+        for key in &self.samples {
+            if !self.active.contains(key) { self.active.push(*key); }
         }
-        Some(if prepared.preview_masked {
-            ActionWeights { upper: total[0].min(1.0), lower: total[1].min(1.0), ..default() }
-        } else {
-            ActionWeights { full: total[0].min(1.0), ..default() }
-        })
-    }
-}
-
-fn mask_weights(mask: Mask) -> [f32; 2] {
-    match mask {
-        Mask::FullBody => [1.0, 1.0],
-        Mask::UpperBody => [1.0, 0.0],
-        Mask::LowerBody => [0.0, 1.0],
-        Mask::FullBodyBlend { action_percent } => [f32::from(action_percent) / 100.0; 2],
-        Mask::UpperBodyBlend { action_percent } => [f32::from(action_percent) / 100.0, 0.0],
-        Mask::LowerBodyBlend { action_percent } => [0.0, f32::from(action_percent) / 100.0],
+        self.plan.output(prepared, &self.active, members, output, rules);
+        Some(ActionWeights { full: 1., ..default() })
     }
 }
 
 fn output_authored_action(
     prepared: &Prepared,
     clocks: &[LayerClock],
+    members: &MemberClocks,
     output: &mut NodeOutput,
 ) -> ActionWeights {
     let mut covered = ActionWeights::default();
@@ -1007,7 +1014,7 @@ fn output_authored_action(
         for &(state, weight) in clocks[index].weights.weights() {
             let state_def = &layer.states[state];
             if !prepared.states[index][state].group.is_empty() {
-                output.group(&prepared.states[index][state], clocks[index].times[state], weight);
+                output.group(&prepared.states[index][state], members, weight);
                 covered.full += weight;
                 continue;
             }
@@ -1015,11 +1022,12 @@ fn output_authored_action(
             if node.is_none() {
                 continue;
             }
-            let weight = covered.add(state_def.mask, weight);
+            let (seconds, timeline_weight) = members.sample((index, state));
+            let weight = covered.add(state_def.mask, weight * timeline_weight);
             output.add(
                 node,
                 sample_time(
-                    clocks[index].times[state],
+                    seconds,
                     prepared.durations[index][state],
                     state_def.looping,
                 ),
@@ -1181,9 +1189,10 @@ struct NodeOutput {
     next: Vec<(AnimationNodeIndex, f32, f32)>,
 }
 impl NodeOutput {
-    fn group(&mut self, nodes: &super::prepare::Nodes, elapsed: f32, weight: f32) {
+    fn group(&mut self, nodes: &super::prepare::Nodes, members: &MemberClocks, weight: f32) {
         for sample in &nodes.group {
-            self.add(Some(sample.node), sample_time(elapsed, sample.duration, sample.looping), weight * sample.weight);
+            let (seconds, timeline_weight) = members.sample(sample.source);
+            self.add(Some(sample.node), sample_time(seconds, sample.duration, sample.looping), weight * sample.weight * timeline_weight);
         }
     }
     fn add(&mut self, node: Option<AnimationNodeIndex>, time: f32, weight: f32) {
@@ -1211,6 +1220,7 @@ impl NodeOutput {
 
 #[cfg(test)]
 mod tests {
+    mod members;
     use std::time::{Duration, Instant};
 
     use bevy::{
@@ -1353,16 +1363,16 @@ mod tests {
         assert_eq!(status.layers[0].state, "weighted-group");
         assert!(status.layers[0].blend_progress > 0. && status.layers[0].blend_progress < 1.);
         target(&mut app, "weighted-group");
-        assert_composition_pose(&app, bones, [Vec3::X + Vec3::Y * 0.15; 2]);
+        assert_composition_pose(&app, bones, [Vec3::X + Vec3::Y * 0.3; 2]);
         target(&mut app, "additive-group");
-        assert_composition_pose(&app, bones, [Vec3::X, Vec3::ZERO]);
+        assert_composition_pose(&app, bones, [Vec3::X + Vec3::Y * 0.5, Vec3::Y * 0.5]);
         target(&mut app, "additive-group");
-        assert_composition_pose(&app, bones, [Vec3::X + Vec3::Y * 0.1, Vec3::Y * 0.1]);
+        assert_composition_pose(&app, bones, [Vec3::X + Vec3::Y * 0.6, Vec3::Y * 0.6]);
         target(&mut app, "custom-group");
         target(&mut app, "custom-group");
-        assert_composition_pose(&app, bones, [Vec3::X * 4., Vec3::Y * 0.1]);
+        assert_composition_pose(&app, bones, [Vec3::X * 4., Vec3::Y * 0.8]);
         target(&mut app, "walk");
-        assert_composition_pose(&app, bones, [Vec3::ZERO; 2]);
+        assert_composition_pose(&app, bones, [Vec3::Y * 0.9; 2]);
         let player = app.world().get::<ControllerBinding>(actor).unwrap().player;
         assert_eq!(app.world().get::<AnimationPlayer>(player).unwrap().playing_animations().count(), 1);
         {
@@ -1612,7 +1622,7 @@ mod tests {
             }).collect()).collect();
             let durations = compiled.source.layers.iter().map(|layer| layer.states.iter().map(|_| 1.).collect()).collect();
             let graph = world.resource_mut::<Assets<AnimationGraph>>().add(graph);
-            let prepared = Arc::new(Prepared { compiled, graph, states, durations, preview_masked: false });
+            let prepared = Arc::new(Prepared { compiled, graph, states, durations, mixing: default() });
             let key = GraphKey { revision: asset.revision, rig: Arc::clone(&rig), base: None, sources: Vec::new() };
             let controller = world.resource_mut::<Assets<ControllerAsset>>().add(asset);
             (controller, Active::new(player, key, prepared, previous))

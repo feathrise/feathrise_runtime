@@ -1,6 +1,7 @@
 //! 骨架身份、后台剪辑重定向和共享动画图。只有完整候选能写入正式播放器。
 
 mod groups;
+pub(super) mod mixing;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -124,7 +125,7 @@ pub(super) struct Computed {
     graph: AnimationGraph,
     states: Vec<Vec<Nodes>>,
     durations: Vec<Vec<f32>>,
-    preview_masked: bool,
+    mixing: mixing::Mixing,
 }
 
 pub(super) fn compute(
@@ -198,13 +199,14 @@ pub(super) fn compute(
         .collect::<Result<HashMap<_, _>, String>>()?;
     let (mut states, mut durations) = assemble(&mut graph, &compiled, masks, &handles, preview_overlays, has_lower_action);
     groups::assemble(&mut graph, &compiled, &rig, masks, &handles, &mut states, &mut durations)?;
+    let mixing = mixing::assemble(&mut graph, &compiled, &rig, masks, &handles)?;
     Ok(Computed {
         compiled,
         clips,
         graph,
         states,
         durations,
-        preview_masked: preview_overlays && masks.is_some(),
+        mixing,
     })
 }
 
@@ -258,7 +260,7 @@ pub(super) struct Prepared {
     pub graph: Handle<AnimationGraph>,
     pub states: Vec<Vec<Nodes>>,
     pub durations: Vec<Vec<f32>>,
-    pub preview_masked: bool,
+    pub mixing: mixing::Mixing,
 }
 
 #[derive(Default)]
@@ -267,9 +269,6 @@ pub(super) struct Nodes {
     pub normal: Option<AnimationNodeIndex>,
     pub lower: Option<AnimationNodeIndex>,
     pub upper: Option<AnimationNodeIndex>,
-    pub preview: Option<AnimationNodeIndex>,
-    pub preview_lower: Option<AnimationNodeIndex>,
-    pub preview_full: Option<AnimationNodeIndex>,
 }
 
 impl Computed {
@@ -289,7 +288,7 @@ impl Computed {
             compiled: self.compiled,
             states: self.states,
             durations: self.durations,
-            preview_masked: self.preview_masked,
+            mixing: self.mixing,
         }
     }
 }
@@ -330,13 +329,6 @@ fn assemble(
                     // 下半身有动作时，基础轨仍可用同一采样时间补齐上半身。
                     upper: ((has_lower_action || preview_overlays) && lower_mask != 0)
                         .then(|| graph.add_clip_with_mask(clip.clone(), lower_mask, 1.0, root)),
-                    // 和普通节点分开，切换混合期间同一片段也可以有两条独立时钟。
-                    preview: preview_overlays
-                        .then(|| graph.add_clip_with_mask(clip.clone(), lower_mask, 1.0, root)),
-                    preview_lower: (preview_overlays && upper_mask != 0)
-                        .then(|| graph.add_clip_with_mask(clip.clone(), upper_mask, 1.0, root)),
-                    preview_full: (preview_overlays && masks.is_none())
-                        .then(|| graph.add_clip(clip.clone(), 1.0, root)),
                 });
                 layer_durations.push(*duration);
             } else {
@@ -420,8 +412,8 @@ mod tests {
         assert_eq!(lower.mask & graph.mask_groups[&leg], 0);
         assert_ne!(upper.mask & graph.mask_groups[&leg], 0);
         assert_eq!(upper.mask & graph.mask_groups[&spine], 0);
-        let preview = prepared.states[0][0].preview.unwrap();
-        assert!(prepared.preview_masked);
+        let mixed = &prepared.mixing.defaults[&(1, 1)];
+        let preview = mixed.iter().flat_map(|nodes| nodes.iter()).next().unwrap().sample.node;
         assert_eq!(graph[preview].mask, upper.mask);
         let AnimationNodeType::Clip(handle) = &upper.node_type else {
             panic!("应登记剪辑节点")

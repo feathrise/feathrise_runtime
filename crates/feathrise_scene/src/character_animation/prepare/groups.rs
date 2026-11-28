@@ -3,7 +3,10 @@
 use super::*;
 use crate::character_animation::definition::{GroupBlend, GroupMask};
 
+#[derive(Clone)]
 pub(in super::super) struct Sample {
+    /// 播放身份属于原状态；同一成员在不同组合中的节点共用自己的时间。
+    pub source: (usize, usize),
     pub node: AnimationNodeIndex,
     pub duration: f32,
     pub looping: bool,
@@ -41,6 +44,8 @@ pub(super) fn assemble(
         for (member, clip, allowed) in members {
             let Some((clip, duration)) = clip else { continue; };
             if member.weight == 0. { continue; }
+            let source_layer = compiled.source.layers.iter().position(|layer| layer.kind == member.layer).unwrap();
+            let source = (source_layer, compiled.layers[source_layer].state_index(&member.state).unwrap());
             durations[layer][target] = durations[layer][target].max(*duration);
             let mut regions: Vec<(f32, Vec<bool>)> = Vec::new();
             for (bone, &enabled) in allowed.iter().enumerate().filter(|(_, enabled)| **enabled) {
@@ -52,14 +57,14 @@ pub(super) fn assemble(
                 let mask = exclusion(graph, rig, &allowed)?;
                 let parent = if member.blend == GroupBlend::Add { add_root } else { blend_root };
                 let node = graph.add_clip_with_mask(clip.clone(), mask, 1., parent);
-                states[layer][target].group.push(Sample { node, duration: *duration, looping: member.looping, weight });
+                states[layer][target].group.push(Sample { source, node, duration: *duration, looping: member.looping, weight });
             }
         }
     }
     Ok(())
 }
 
-fn allowed(mask: &GroupMask, graph: &AnimationGraph, rig: &Rig, masks: Option<(u64, u64)>) -> Result<Vec<bool>, String> {
+pub(super) fn allowed(mask: &GroupMask, graph: &AnimationGraph, rig: &Rig, masks: Option<(u64, u64)>) -> Result<Vec<bool>, String> {
     match mask {
         GroupMask::FullBody => Ok(vec![true; rig.bones.len()]),
         GroupMask::UpperBody | GroupMask::LowerBody => {
@@ -79,7 +84,7 @@ fn allowed(mask: &GroupMask, graph: &AnimationGraph, rig: &Rig, masks: Option<(u
     }
 }
 
-fn exclusion(graph: &mut AnimationGraph, rig: &Rig, allowed: &[bool]) -> Result<u64, String> {
+pub(super) fn exclusion(graph: &mut AnimationGraph, rig: &Rig, allowed: &[bool]) -> Result<u64, String> {
     if allowed.iter().all(|enabled| *enabled) { return Ok(0); }
     // 相同骨骼集合复用同一个位。64 位是 Bevy 遮罩格式的实际边界，并非作者操作门槛。
     let reserved = graph.mask_groups.values().copied().chain(graph.graph.node_weights().map(|node| node.mask)).fold(0, |all, mask| all | mask);

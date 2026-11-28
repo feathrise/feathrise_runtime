@@ -15,5 +15,5 @@ pub use evaluate::{ActionStateWindow, ControllerInputs, LayerStatus};
 pub use rig_player::resolve_controller_player;
 pub use runtime::{
     ActionStatus, ActionWindow, AnimationControllerPlugin, ControllerAction, ControllerAsset,
-    ControllerBinding, ControllerSet, ControllerStatus, OverlayStatus,
+    ControllerBinding, ControllerSet, ControllerStatus, MemberStatus, OverlayStatus,
 };
