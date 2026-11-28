@@ -24,6 +24,10 @@ fn fragment(in:FullscreenVertexOutput)->@location(0) vec4<f32> {
         if settings.options.w<0.5 {return vec4<f32>(0.047,0.047,0.047,1.0);}
         discard;
     }
+    // 三角线叠加借用法线预通道 alpha 标记；实体全屏替色时保留几何线，不遮盖面。
+    if settings.options.x<1.5 && (u32(settings.wire.w) & 2u)!=0u && normal_sample.a>0.25 && normal_sample.a<0.75 {
+        return vec4<f32>(0.791297940,0.479320183,0.107023103,1.0); // 与场景三角网格 #E6B85C 的线性色一致。
+    }
     // 保色像素直接跳过，无需读取或交换同一相机的主颜色附件。
     if settings.options.x>1.5 || dot(normal_sample.xyz,normal_sample.xyz)<0.00001 {discard;}
     let n=normalize(normal_sample.xyz*2.0-1.0);

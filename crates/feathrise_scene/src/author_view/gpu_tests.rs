@@ -19,6 +19,171 @@ use std::{
     time::Instant,
 };
 
+// 离屏回读只用于专项 GPU 回归；截图目录沿用作者视口测试的独立 target 归属。
+fn material_image_target(app: &mut App, width: u32, height: u32) -> Handle<Image> {
+    use bevy::render::render_resource::{TextureFormat, TextureUsages};
+    let mut image = Image::new_target_texture(width, height, TextureFormat::Bgra8UnormSrgb, None);
+    image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+    app.world_mut().resource_mut::<Assets<Image>>().add(image)
+}
+fn material_frames(app: &mut App, count: usize) {
+    for _ in 0..count {
+        app.update();
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+}
+fn material_read(app: &mut App, target: Handle<Image>) -> Vec<u8> {
+    use bevy::render::gpu_readback::{Readback, ReadbackComplete};
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.world_mut().spawn(Readback::texture(target)).observe(
+        move |event: On<ReadbackComplete>, mut commands: Commands| {
+            let _ = sender.send(event.data.clone());
+            commands.entity(event.entity).try_despawn();
+        },
+    );
+    let started = Instant::now();
+    loop {
+        app.update();
+        if let Ok(mut pixels) = receiver.try_recv() {
+            for pixel in pixels.chunks_exact_mut(4) { pixel.swap(0, 2); }
+            return pixels;
+        }
+        assert!(started.elapsed().as_secs() < 10, "着色视口 GPU 回读超时");
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+}
+fn material_red_count(bytes: &[u8]) -> usize {
+    bytes.chunks_exact(4).filter(|p|
+        p[0] > 100 && p[0] > p[1].saturating_mul(2) && p[0] > p[2].saturating_mul(2)).count()
+}
+fn material_save(bytes: Vec<u8>, size: (u32, u32), name: &str) {
+    let root = output_directory(&std::env::current_exe().unwrap(),
+        std::env::var_os("FEATHRISE_AUTHOR_VIEW_GPU_DIR").map(PathBuf::from)).unwrap();
+    let output = root.join("material-preview");
+    std::fs::create_dir_all(&output).unwrap();
+    image::RgbaImage::from_raw(size.0, size.1, bytes).unwrap().save(output.join(name)).unwrap();
+}
+
+// 用真实标准材质和两个相机检查共享绘制包装：作者预览改变像素，玩法相机及材质不变。
+fn material_preview_gpu(deferred: bool) {
+    use bevy::{core_pipeline::prepass::DeferredPrepass, material::OpaqueRendererMethod, window::ExitCondition};
+
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() })
+            .set(bevy::render::RenderPlugin {
+                render_creation: bevy::render::settings::WgpuSettings {
+                    features: bevy::render::render_resource::WgpuFeatures::POLYGON_MODE_LINE
+                        | bevy::render::render_resource::WgpuFeatures::IMMEDIATES,
+                    ..default()
+                }.into(),
+                ..default()
+            })
+            .disable::<WinitPlugin>()
+            .disable::<bevy::log::LogPlugin>(),
+    )
+    .add_plugins(ShadingRenderPlugin)
+    .insert_resource(bevy::render::error_handler::RenderErrorHandler(
+        |error, _, _| panic!("平直与三角线 GPU 验证失败：{error:?}"),
+    ));
+    app.finish();
+    app.cleanup();
+    let author_image = material_image_target(&mut app, 256, 256);
+    let game_image = material_image_target(&mut app, 256, 256);
+    let spawn_camera = |app: &mut App, target: Handle<Image>, order| {
+        let mut camera = app.world_mut().spawn((
+            Camera3d::default(), Msaa::Off,
+            Camera { order, clear_color: bevy::camera::ClearColorConfig::Custom(Color::srgb(0.03, 0.03, 0.03)), ..default() },
+            bevy::camera::RenderTarget::from(target),
+            Transform::from_xyz(0., 0., 5.).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+        // Bevy 默认 Deferred 灯光要求深度预通道，缺少它会令原材质基线为空。
+        if deferred { camera.insert((DeferredPrepass, DepthPrepass)); }
+        camera.id()
+    };
+    let author = spawn_camera(&mut app, author_image.clone(), 0);
+    spawn_camera(&mut app, game_image.clone(), 1);
+    app.world_mut().spawn((
+        DirectionalLight { illuminance: 15000., shadow_maps_enabled: false, ..default() },
+        Transform::from_xyz(4., 5., 6.).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    let mesh = app.world_mut().resource_mut::<Assets<Mesh>>()
+        .add(Sphere::new(1.0).mesh().ico(1).unwrap());
+    let material = app.world_mut().resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+        base_color: Color::srgb(0.8, 0.12, 0.04),
+        opaque_render_method: if deferred { OpaqueRendererMethod::Deferred } else { OpaqueRendererMethod::Forward },
+        ..default()
+    });
+    app.world_mut().spawn((Mesh3d(mesh), MeshMaterial3d(material.clone())));
+
+    fn set(app: &mut App, camera: Entity, mode: f32, flat: bool, triangles: bool) {
+        let view = ShadingView {
+            options: Vec4::new(mode, 1., 0., 1.),
+            wire: Vec4::new(0., 1., 0., (u8::from(flat) | (u8::from(triangles) << 1)) as f32),
+        };
+        apply_shading(app.world_mut(), camera, Some(view));
+    }
+    fn changed(left: &[u8], right: &[u8]) -> usize {
+        left.chunks_exact(4).zip(right.chunks_exact(4)).filter(|(a, b)|
+            (0..3).any(|i| a[i].abs_diff(b[i]) > 8)).count()
+    }
+    fn gold(bytes: &[u8]) -> usize {
+        bytes.chunks_exact(4).filter(|p| p[0] > 100 && p[1] > 60
+            && p[0] > p[1] && p[1] > p[2].saturating_add(30)).count()
+    }
+    fn until(app: &mut App, target: Handle<Image>, predicate: impl Fn(&[u8]) -> bool, label: &str) -> Vec<u8> {
+        let start = std::time::Instant::now();
+        loop {
+            material_frames(app, 8);
+            let pixels = material_read(app, target.clone());
+            if predicate(&pixels) { return pixels; }
+            if start.elapsed().as_secs() >= 20 {
+                let center = (128 * 256 + 128) * 4;
+                eprintln!("{label} 超时：red={} gold={} center={:?} corner={:?}",
+                    material_red_count(&pixels), gold(&pixels), &pixels[center..center + 4], &pixels[..4]);
+                material_save(pixels, (256, 256), &format!("timeout-{label}.png"));
+                panic!("{label} 未产生预期真实 GPU 像素");
+            }
+        }
+    }
+    set(&mut app, author, 3.0, false, false);
+    let smooth = until(&mut app, author_image.clone(), |p| material_red_count(p) > 600, "原材质");
+    let game = material_read(&mut app, game_image.clone());
+    set(&mut app, author, 3.0, true, false);
+    let flat = until(&mut app, author_image.clone(), |p| material_red_count(p) > 600 && changed(p, &smooth) > 100, "平直保留材质");
+    set(&mut app, author, 3.0, false, true);
+    let triangles = until(&mut app, author_image.clone(), |p| material_red_count(p) > 600 && gold(p) > 10, "三角线叠加");
+    set(&mut app, author, 3.0, true, true);
+    let combined = until(&mut app, author_image.clone(), |p| material_red_count(p) > 600 && gold(p) > 10
+        && changed(p, &triangles) > 100, "平直与三角线组合");
+    assert!(changed(&flat, &smooth) > 100 && changed(&combined, &triangles) > 100);
+    assert_eq!(material_read(&mut app, game_image), game, "作者选项不能改变玩法相机");
+    assert_eq!(app.world().resource::<Assets<StandardMaterial>>().get(&material).unwrap().base_color,
+        Color::srgb(0.8, 0.12, 0.04));
+    // 实体球通过法线预通道重着色，三角边不能被该全屏绘制覆盖。
+    set(&mut app, author, 1.0, true, true);
+    let solid = until(&mut app, author_image, |p| gold(p) > 10, "实体球三角线");
+    let phase = if deferred { "deferred" } else { "forward" };
+    for (label, pixels) in [("smooth", smooth), ("flat", flat), ("triangles", triangles),
+        ("combined", combined), ("solid", solid)]
+    {
+        material_save(pixels, (256, 256), &format!("viewport-material-preview-{phase}-{label}.png"));
+    }
+}
+
+#[test]
+#[ignore = "真实 GPU；检查 Forward 原材质平直、叠线、组合及相机隔离"]
+fn material_preview_forward_preserves_material_and_overlays_triangle_edges() {
+    material_preview_gpu(false);
+}
+
+#[test]
+#[ignore = "真实 GPU；检查 Deferred 原材质平直、叠线、组合及相机隔离"]
+fn material_preview_deferred_preserves_material_and_overlays_triangle_edges() {
+    material_preview_gpu(true);
+}
+
 // 首次与再次取得预通道都覆盖；None是F12归还真实工程相机，不仅是切回渲染球。
 const MODES: [Option<u8>; 11] = [
     Some(3),

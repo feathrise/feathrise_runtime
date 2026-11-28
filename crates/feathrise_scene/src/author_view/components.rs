@@ -8,7 +8,7 @@ use bevy::{
 #[extract_app(bevy::render::RenderApp)]
 pub struct ShadingView {
     pub options: Vec4, // 线框/实体/材质/渲染、轮廓增强、法线颜色、显示背景。
-    pub wire: Vec4,    // 穿透、工作室光源、强制显示模型三角拓扑；末字段保留16字节对齐。
+    pub wire: Vec4,    // 穿透、工作室光源、纯三角线框；末字段低两位为平直及三角线叠加。
 }
 
 impl ShadingView {

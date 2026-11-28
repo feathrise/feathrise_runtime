@@ -36,6 +36,8 @@ impl Plugin for ShadingRenderPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "solid.wesl");
         embedded_asset!(app, "face_wire.wesl");
+        embedded_asset!(app, "material_preview.wesl");
+        embedded_asset!(app, "material_prepass.wesl");
         app.add_plugins((
             ExtractComponentPlugin::<ShadingView>::default(),
             UniformComponentPlugin::<ShadingView>::default(),
@@ -77,6 +79,7 @@ fn init_pipeline(
         assets.as_ref(),
         "face_wire.wesl"
     )));
+    commands.insert_resource(super::wireframe::MaterialPreviewShaders::load(&assets));
     commands.insert_resource(SolidPipeline {
         layout: BindGroupLayoutDescriptor::new(
             "editor_solid_layout",
