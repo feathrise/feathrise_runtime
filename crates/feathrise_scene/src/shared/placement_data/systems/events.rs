@@ -56,7 +56,8 @@ pub(crate) fn observe_placement_data_events(
             })
     });
     let mut document_changed = false; // 必须消费本帧全部消息，不让`any`短路留下过期事件。
-    for event in document_events.read() {
+    // 文档首载后，依赖就绪和同一原生修改的暖回放都不能再次撤销候选。
+    for event in document_events.read_changes() {
         document_changed |= Some(event_asset_id(event)) == current_document_id; // 另一场景的保存事件不能为当前交接门制造无关新候选。
     }
     let motion_id = state.motion_asset.as_ref().map(Handle::id);

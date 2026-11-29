@@ -40,17 +40,26 @@ pub struct ResidentAssetEventReader<'w, 's, A: Asset> {
 
 impl<A: Asset> ResidentAssetEventReader<'_, '_, A> {
     pub fn read(&mut self) -> impl Iterator<Item = &AssetEvent<A>> {
-        self.read_events(false)
+        self.read_events(false, false)
     }
 
     /// 仅读取失效通知。子实例按独立日志游标消费，暖采用后的驻留回放不能再取消同一次构建。
     pub fn read_invalidations(&mut self) -> impl Iterator<Item = &AssetEvent<A>> {
-        self.read_events(true).filter(|event| {
+        self.read_events(true, false).filter(|event| {
             matches!(event, AssetEvent::Modified { .. } | AssetEvent::Removed { .. })
         })
     }
 
-    fn read_events(&mut self, prefer_instance_journal: bool) -> impl Iterator<Item = &AssetEvent<A>> {
+    /// 资产值新增、修改和删除才需要重读内容。根场景沿用暖回放水位，子域用日志补收失效。
+    pub fn read_changes(&mut self) -> impl Iterator<Item = &AssetEvent<A>> {
+        self.read_events(true, true).filter(|event| {
+            matches!(event, AssetEvent::Added { .. } | AssetEvent::Modified { .. } | AssetEvent::Removed { .. })
+        })
+    }
+
+    fn read_events(
+        &mut self, prefer_instance_journal: bool, include_native_additions: bool,
+    ) -> impl Iterator<Item = &AssetEvent<A>> {
         let child = self.scope.as_deref().is_some_and(|scope| scope.instance.is_some());
         let journal = self.journal.as_deref().filter(|_| child);
         let native_cutoff = if prefer_instance_journal && !child {
@@ -69,8 +78,12 @@ impl<A: Asset> ResidentAssetEventReader<'_, '_, A> {
             journal.records.range((std::ops::Bound::Excluded(old_cursor), std::ops::Bound::Unbounded)))
             .map(|(revision, event)| { *self.journal_cursor = *revision; event });
         let read_messages = !prefer_instance_journal || journal.is_none();
-        let original = read_messages.then(|| {
+        let original = (read_messages || include_native_additions).then(|| {
             self.original.read_with_id().filter_map(move |(event, id)| {
+                // 子域日志只保存失效边沿，原生 Added 仍可唤醒此前没有首次载入的失败。
+                if !read_messages && !matches!(event, AssetEvent::Added { .. }) {
+                    return None;
+                }
                 // Modified 总会登记到驻留修订；未登记过的无路径 Removed 仍须由原生通道交付。
                 let captured = matches!(event, AssetEvent::Modified { .. })
                     && native_cutoff.is_some_and(|cutoff| id.id <= cutoff.id);

@@ -45,15 +45,23 @@ fn placement_container_without_scene_scope_is_retired_with_its_scene() {
 
 #[test]
 fn motion_change_during_warm_adoption_keeps_the_original_placement_candidate() {
-    assert_warm_motion_change_applies_once("scenes/MAP-warm-motion/scene.scene_manifest.json", false);
+    assert_warm_change_applies_once("scenes/MAP-warm-motion/scene.scene_manifest.json", WarmAssetChange::Motion);
 }
 
 #[test]
 fn shared_motion_change_after_warm_capture_budget_keeps_the_original_placement_candidate() {
-    assert_warm_motion_change_applies_once("shared/motion/scene.scene_manifest.json", true);
+    assert_warm_change_applies_once("shared/motion/scene.scene_manifest.json", WarmAssetChange::MotionAfterCaptureBudget);
 }
 
-fn assert_warm_motion_change_applies_once(path: &str, delayed_capture: bool) {
+#[test]
+fn document_change_during_warm_adoption_keeps_the_original_placement_candidate() {
+    assert_warm_change_applies_once("scenes/MAP-warm-motion/scene.scene_manifest.json", WarmAssetChange::Document);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WarmAssetChange { Motion, MotionAfterCaptureBudget, Document }
+
+fn assert_warm_change_applies_once(path: &str, change: WarmAssetChange) {
     use bevy::{asset::io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}},
         state::app::StatesPlugin};
     use crate::shared::scene_residency::{ResidentScenePreparation, ResidentScenes,
@@ -66,7 +74,13 @@ fn assert_warm_motion_change_applies_once(path: &str, delayed_capture: bool) {
     let map = SceneId::parse("MAP-warm-motion").unwrap();
     let other = SceneId::parse("MAP-warm-other").unwrap();
     const UNRELATED_PATH: &str = "shared/other/scene.scene_manifest.json";
+    const PLACEMENTS_PATH: &str = "scenes/MAP-warm-motion/placements.scene_placements.json";
+    let delayed_capture = change == WarmAssetChange::MotionAfterCaptureBudget;
     let files = Dir::default();
+    if change == WarmAssetChange::Document {
+        let document = ScenePlacementsAsset { scene_id: map.clone(), ..default() };
+        files.insert_asset(Path::new(PLACEMENTS_PATH), serde_json::to_vec(&document).unwrap());
+    }
     for (path, scene) in [(path, &map), (UNRELATED_PATH, &other)] {
         files.insert_asset(Path::new(path), serde_json::to_vec(&serde_json::json!({
             "schema_version": SCENE_SCHEMA_VERSION, "id": scene, "display_name": "动画暖采用回归",
@@ -117,10 +131,14 @@ fn assert_warm_motion_change_applies_once(path: &str, delayed_capture: bool) {
     let motion = load_motion(&mut app, &manifest);
     let unrelated = unrelated_manifest.as_ref().map(|manifest| load_motion(&mut app, manifest));
     for _ in 0..4 { app.update(); }
-    let placements = app.world_mut().resource_mut::<Assets<ScenePlacementsAsset>>()
-        .add(ScenePlacementsAsset { scene_id: map.clone(), ..default() });
+    let placements = if change == WarmAssetChange::Document {
+        app.world().resource::<AssetServer>().load(format!("warm-fixture://{PLACEMENTS_PATH}"))
+    } else {
+        app.world_mut().resource_mut::<Assets<ScenePlacementsAsset>>()
+            .add(ScenePlacementsAsset { scene_id: map.clone(), ..default() })
+    };
     app.insert_resource(SceneContentRegistry {
-        scenes: [(map.clone(), SceneContentHandles { manifest, placements, portals: default(),
+        scenes: [(map.clone(), SceneContentHandles { manifest, placements: placements.clone(), portals: default(),
             characters_path: None, surface: None, vegetation: None, water: None, boundaries: None })].into(),
         ..default()
     });
@@ -155,14 +173,22 @@ fn assert_warm_motion_change_applies_once(path: &str, delayed_capture: bool) {
     mark_resident_document_open(app.world_mut(), other);
 
     prepare(&mut app, &map, ResidentScenePreparation::WarmReady);
-    {
+    if let Some(unrelated) = unrelated.as_ref() {
         let mut assets = app.world_mut().resource_mut::<Assets<SceneMotionAsset>>();
-        if let Some(unrelated) = unrelated.as_ref() {
-            // 真实修改占满本帧128条采集额度，随后同一共享源的更新仍通过原生通道到达。
-            for _ in 0..128 { assets.get_mut(unrelated).unwrap().authoritative ^= true; }
-        }
-        assets.get_mut(&motion).unwrap().authoritative = true;
+        // 真实修改占满本帧128条采集额度，随后同一共享源的更新仍通过原生通道到达。
+        for _ in 0..128 { assets.get_mut(unrelated).unwrap().authoritative ^= true; }
     }
+    let publish = |app: &mut App, authoritative| {
+        if change == WarmAssetChange::Document {
+            // 同一句柄的资产替换会发布真正的 Modified，源文件归属由夹具路径登记。
+            let mut assets = app.world_mut().resource_mut::<Assets<ScenePlacementsAsset>>();
+            let document = assets.get(&placements).unwrap().clone();
+            assets.insert(placements.id(), document).unwrap();
+        } else {
+            app.world_mut().resource_mut::<Assets<SceneMotionAsset>>().get_mut(&motion).unwrap().authoritative = authoritative;
+        }
+    };
+    publish(&mut app, true);
     app.update(); // PostUpdate 发布真实 Modified，随后暖采用帧的 PreUpdate 把它记入原场景回放。
     app.world_mut().resource_mut::<ActiveDynamicScene>().select(map.clone());
     arm_resident_scene_transition(app.world_mut());
@@ -181,7 +207,7 @@ fn assert_warm_motion_change_applies_once(path: &str, delayed_capture: bool) {
     assert_eq!(app.world().resource::<ScenePlacementRuntimeStatus>().attempt_revision, attempt + 1);
 
     // 同一句柄的下一条原生消息拥有新序号，不能被暖采用水位永久屏蔽。
-    app.world_mut().resource_mut::<Assets<SceneMotionAsset>>().get_mut(&motion).unwrap().authoritative = false;
+    publish(&mut app, false);
     for _ in 0..3 { app.update(); }
     assert_eq!(app.world().resource::<ScenePlacementRuntimeStatus>().attempt_revision, attempt + 2);
     assert_ne!(app.world().resource::<ScenePlacementRuntimeState>().active.as_ref().unwrap().root, candidate);
