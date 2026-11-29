@@ -75,6 +75,28 @@ fn confirmed_modified_uses_world_ready_instead_of_reader_frame_debounce_guess() 
 }
 
 #[test]
+fn world_asset_root_retirement_releases_empty_provisional_bucket() {
+    let mut index = WorldAssetLifecycleIndex::default();
+    let asset = asset_id(84);
+    let old_root = Entity::from_raw_u32(84).unwrap();
+    let new_root = Entity::from_raw_u32(85).unwrap();
+    index.mark_world_ready(old_root, asset);
+    assert_eq!(index.begin_modified_invalidation(asset, None, 40), (1, true));
+    assert!(matches!(index.next_invalidation(), Some(WorldAssetInvalidationStep::Root(_))));
+
+    // 最后一根在 Modified 已收到、真实 WorldReady 尚待确认时退役。
+    index.unregister(old_root);
+    assert_eq!(index.begin_modified_invalidation(asset, None, 41), (0, false));
+    assert_eq!(index.invalidate_removed_asset(asset), (0, false));
+    index.resolve_provisional_modifications(41, 1);
+    assert!(matches!(
+        index.next_invalidation(),
+        Some(WorldAssetInvalidationStep::Complete { epoch: 1, .. })
+    ));
+    assert_eq!(index.mark_world_ready(new_root, asset), 0, "下一次登记不能继承已回收的空桶");
+}
+
+#[test]
 fn event_129_blocks_old_and_new_ready_credit_until_reader_catches_up() {
     let mut index = WorldAssetLifecycleIndex::default();
     let root = Entity::from_raw_u32(83).expect("测试根必须合法");

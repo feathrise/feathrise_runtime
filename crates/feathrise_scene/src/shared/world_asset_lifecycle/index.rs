@@ -139,7 +139,9 @@ impl WorldAssetLifecycleIndex {
                 }
             }
             if bucket.roots.is_empty() {
-                remove_bucket = bucket.provisional.is_none();
+                // 最后一根退役后，正在排队的撤销仍要把原代次回执交给摆放候选。
+                remove_bucket = bucket.provisional.is_none()
+                    && !self.queued_assets.contains(&removed.asset_id);
             } else {
                 bucket.sweep_cursor %= bucket.roots.len();
             }
@@ -195,9 +197,10 @@ impl WorldAssetLifecycleIndex {
         accepted_backlog_generation: Option<u64>,
         frame: u32,
     ) -> (u64, bool) {
-        let (epoch, has_roots, needs_resolution) = {
-            let Some(bucket) = self.assets.get_mut(&asset_id) else {
-                return (0, false); // 没有索引根时只需让placement Scene加载器重查依赖。
+        let (epoch, needs_resolution) = {
+            let Some(bucket) = self.assets.get_mut(&asset_id)
+                .filter(|bucket| !bucket.roots.is_empty()) else {
+                return (0, false); // 空桶只保留原撤销回执，本次只需重查摆放资源依赖。
             };
             if let Some(provisional) = bucket.provisional.as_mut() {
                 if accepted_backlog_generation.is_some()
@@ -205,7 +208,7 @@ impl WorldAssetLifecycleIndex {
                 {
                     provisional.confirmed_by_world_ready = true;
                 }
-                return (provisional.epoch, !bucket.roots.is_empty());
+                return (provisional.epoch, true);
             }
             bucket.epoch = bucket.epoch.wrapping_add(1).max(1);
             let epoch = bucket.epoch;
@@ -218,19 +221,13 @@ impl WorldAssetLifecycleIndex {
             });
             bucket.accepted_backlog_generation = accepted_backlog_generation;
             Self::start_sweep(bucket, AssetSweepMode::Invalidate);
-            (
-                epoch,
-                !bucket.roots.is_empty(),
-                bucket.provisional.is_some(),
-            )
+            (epoch, bucket.provisional.is_some())
         };
-        if has_roots {
-            self.requeue_asset(asset_id);
-        }
+        self.requeue_asset(asset_id);
         if needs_resolution {
             self.requeue_resolution(asset_id);
         }
-        (epoch, has_roots)
+        (epoch, true)
     }
 
     /// Removed没有后续Ready，直接永久撤销旧Scene信用。
@@ -238,7 +235,8 @@ impl WorldAssetLifecycleIndex {
         &mut self,
         asset_id: AssetId<WorldAsset>,
     ) -> (u64, bool) {
-        let Some(bucket) = self.assets.get_mut(&asset_id) else {
+        let Some(bucket) = self.assets.get_mut(&asset_id)
+            .filter(|bucket| !bucket.roots.is_empty()) else {
             return (0, false);
         };
         bucket.epoch = bucket.epoch.wrapping_add(1).max(1);
@@ -246,11 +244,8 @@ impl WorldAssetLifecycleIndex {
         bucket.accepted_backlog_generation = None;
         Self::start_sweep(bucket, AssetSweepMode::Invalidate);
         let epoch = bucket.epoch;
-        let has_roots = !bucket.roots.is_empty();
-        if has_roots {
-            self.requeue_asset(asset_id);
-        }
-        (epoch, has_roots)
+        self.requeue_asset(asset_id);
+        (epoch, true)
     }
 
     /// 下一帧最多判定固定数量资产；没收到WorldReady的Modified按Bevy真实抑制结果恢复旧信用。
@@ -337,6 +332,9 @@ impl WorldAssetLifecycleIndex {
             bucket.sweep_remaining = 0;
             if bucket.provisional.is_some() {
                 return Some(WorldAssetInvalidationStep::Skipped);
+            }
+            if bucket.roots.is_empty() {
+                self.assets.remove(&asset_id); // 当前预算步骤用已保存的代次交付回执，同时释放空桶。
             }
             return Some(WorldAssetInvalidationStep::Complete { asset_id, epoch });
         }

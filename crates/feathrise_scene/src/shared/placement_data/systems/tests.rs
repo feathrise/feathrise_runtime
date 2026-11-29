@@ -65,6 +65,95 @@ fn placement_attempt_revision_advances_before_a_candidate_can_become_ready() {
 }
 
 #[test]
+fn world_asset_root_retirement_completes_pending_placement_invalidation() {
+    use super::super::resources::PlacementSceneLoadTracker;
+    use crate::shared::world_asset_lifecycle::{
+        WORLD_ASSET_ROOT_INVALIDATION_BUDGET_PER_FRAME, WorldAssetLifecycleSystems,
+        install_world_asset_lifecycle,
+    };
+
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin::default(),
+        WorldSerializationPlugin,
+    ))
+    .init_resource::<ScenePlacementRuntimeStatus>();
+    install_world_asset_lifecycle(&mut app);
+    let (other_asset, asset) = {
+        let mut assets = app.world_mut().resource_mut::<Assets<WorldAsset>>();
+        (
+            assets.add(WorldAsset::new(World::new())),
+            assets.add(WorldAsset::new(World::new())),
+        )
+    };
+    let retired = app.world_mut().spawn_empty().id();
+    let staging = app.world_mut().spawn((PlacementStagingRoot, Visibility::Hidden)).id();
+    app.world_mut().spawn((WorldAssetRoot(other_asset.clone()), PlacementPendingInstance));
+    let roots: Vec<_> = (0..WORLD_ASSET_ROOT_INVALIDATION_BUDGET_PER_FRAME)
+        .map(|_| {
+            app.world_mut().spawn((
+                WorldAssetRoot(asset.clone()),
+                PlacementPendingInstance,
+                ChildOf(retired),
+            )).id()
+        })
+        .collect();
+    app.insert_resource(ScenePlacementRuntimeState {
+        scene_load: Some(PlacementSceneLoadTracker {
+            generation: 1,
+            revision: 1,
+            placement_ids: Default::default(),
+            scene_ids: [asset.id()].into(),
+            ready_scene_ids: [asset.id()].into(),
+            queued_scene_ids: Default::default(),
+            scene_checks: Default::default(),
+        }),
+        staging: Some(PlacementStaging {
+            root: staging,
+            gate: PlacementInstanceGate::new(false),
+            generation: 1,
+            revision: 1,
+            reuse: Default::default(),
+            terrain_roots: Vec::new(),
+            primitive_collision_roots: Vec::new(),
+            roots: Vec::new(),
+            building_preset_revision: TEST_BUILDING_PRESET_REVISION,
+            building_clearances: BuildingVegetationClearanceState::empty_regions(),
+            building_clearance_floor_heights: Default::default(),
+            next_plan: 0,
+            ready_roots: Default::default(),
+            blocked_scene_assets: Default::default(),
+            total_instances: 1,
+            container_observed: true,
+            eligibility_epoch: 0,
+            verification_epoch: 0,
+            verification_cursor: 0,
+        }),
+        ..Default::default()
+    });
+    app.update();
+    {
+        let mut assets = app.world_mut().resource_mut::<Assets<WorldAsset>>();
+        assert!(assets.remove(other_asset.id()).is_some());
+        assert!(assets.remove(asset.id()).is_some());
+    }
+    app.update(); // 真实 Assets 在 PostUpdate 发出删除通知，下一帧的 Update 才消费。
+    app.world_mut().resource_mut::<ScenePlacementRuntimeState>()
+        .retired_trees.push_back(PlacementTreeCleanup::new(retired, roots.clone()));
+    app.add_systems(Update,
+        cleanup_retired_placement_trees.after(WorldAssetLifecycleSystems::InvalidateRoots));
+    app.update(); // 另一资产用掉一个撤销额度，退役系统仍能在本帧注销全部目标根。
+
+    let blocked = |app: &App| app.world().resource::<ScenePlacementRuntimeState>()
+        .staging.as_ref().unwrap().blocked_scene_assets.get(&asset.id()).copied();
+    assert_eq!(blocked(&app), Some(1));
+    assert!(roots.iter().all(|&root| app.world().get::<WorldAssetRoot>(root).is_none()));
+    app.update();
+    assert_eq!(blocked(&app), None, "最后一根退役后仍须交付原资产代次的撤销回执");
+}
+
+#[test]
 fn world_asset_lifecycle_revokes_ready_credit_before_candidate_finish() {
     let mut app = App::new();
     app.add_plugins((
