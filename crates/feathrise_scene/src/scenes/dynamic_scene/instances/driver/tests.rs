@@ -13,7 +13,9 @@ use feathrise_scene_core::residency::{
 
 fn placement_revision_app() -> App {
     let mut app = App::new();
-    app.add_message::<AssetEvent<feathrise_scene_content::ScenePlacementsAsset>>()
+    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+        .add_message::<AssetEvent<feathrise_scene_content::ScenePlacementsAsset>>()
+        .add_message::<AssetEvent<feathrise_scene_content::SceneMotionAsset>>()
         .add_message::<crate::ScenePlacementRebuildRequest>()
         .init_resource::<InstanceAssetJournalEpoch>()
         .init_resource::<feathrise_scene_content::SceneAuthorPreview>()

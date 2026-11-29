@@ -136,6 +136,7 @@ impl Plugin for SceneContentPlugin {
             .init_asset::<WorldEnvironmentAsset>() // 全局环境失败时注册表仍保留编译期安全默认值。
             .init_asset::<SceneManifestAsset>()
             .init_asset::<SceneMotionAsset>()
+            .init_asset_loader::<scene_motion::SceneGlbMotionLoader>()
             .init_asset::<SparseHeightManifestAsset>() // 新图稀疏清单经 AssetServer 受检加载，发布版无需工作区绝对路径。
             .init_asset::<SceneVoxelTerrainSource>() // 独立体素通过同一资产源热加载，不依赖高度图。
             .init_asset_loader::<loaders::SceneVoxelTerrainSourceLoader>()

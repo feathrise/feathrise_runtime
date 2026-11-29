@@ -1,12 +1,12 @@
 //! 主场景 GLB 动画和旧版本场景运动的只读兼容加载。
 
-use bevy::asset::{AssetPath, LoadContext, ReadAssetBytesError, io::AssetReaderError};
+use bevy::asset::{AssetLoader, AssetPath, LoadContext, ReadAssetBytesError, io::{AssetReaderError, Reader}};
 use bevy::gltf::{Gltf, GltfLoaderSettings, extensions::{
     ErasedGltfExtensionHandler, GltfExtensionHandler, GltfExtensionHandlers,
 }, gltf};
 use bevy::prelude::*;
 use serde::Deserialize;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, io::{Error, ErrorKind}, sync::{Arc, atomic::{AtomicU64, Ordering}}};
 
 mod gltf_tracks;
 mod regions;
@@ -230,7 +230,9 @@ pub struct SceneMotionAsset {
     pub authoritative: bool,
     /// 所有可按身份触发的主 GLB 片段。旧旁档继续使用原轨道入口。
     pub clips: Arc<SceneMotionClips>,
-    // 同一文件另有摆放元数据读取器。保留标准 GLB 根句柄，文件热更新才会同时重走两种类型。
+    // 正式 GLB 的摆放和动画由同一次读取生成，修订在整个值入库时一起推进。
+    paired_placements: Option<(u64, crate::ScenePlacementsAsset)>,
+    // 兼容的动画子资产持有标准 GLB 根句柄，保证热更新继续交付这个标签。
     #[dependency]
     _standard_source: Option<Handle<Gltf>>,
 }
@@ -256,6 +258,11 @@ impl SceneMotionAsset {
 
     pub fn placement_path(placements: &Handle<crate::ScenePlacementsAsset>) -> Option<AssetPath<'static>> {
         Self::glb_path(placements.path()?)
+    }
+
+    /// 正式 GLB 从同一资产值读取摆放和动画。旧旁档与预览动画标签没有正式摆放。
+    pub fn paired_placements(&self) -> Option<(u64, &crate::ScenePlacementsAsset)> {
+        self.paired_placements.as_ref().map(|(revision, document)| (*revision, document))
     }
 
     fn glb_path(path: &AssetPath<'_>) -> Option<AssetPath<'static>> {
@@ -310,27 +317,57 @@ impl GltfExtensionHandler for SceneGltfAnimation {
         {
             return;
         }
-        let (tracks, authoritative, clips) = match gltf_tracks::read(file) {
-            Ok((clips, authoritative)) => {
-                // 保留默认自动轨道的旧公开视图，片段目录还包含所有手动片段。
-                let mut tracks = HashMap::new();
-                for clip in clips.clips().iter().filter(|clip| clip.auto_play) {
-                    for (id, track) in &clip.tracks {
-                        tracks.entry(id.clone()).or_insert_with(|| track.clone());
-                    }
-                }
-                (Ok(Arc::new(tracks)), authoritative, Arc::new(clips))
-            }
-            Err(error) => (Err(error), true, Arc::default()),
-        };
+        let mut motion = read_glb_motion(file);
         let source = context.path().clone_owned();
         let result: Result<_, std::convert::Infallible> = context.labeled_asset_scope(ASSET_LABEL, |child| {
             // 父 GLB 已由同一次载入在途。子资产持有其句柄，父资产不回持有本标签。
-            let source = child.load::<Gltf>(source);
-            Ok(SceneMotionAsset { tracks, authoritative, clips, _standard_source: Some(source) })
+            motion._standard_source = Some(child.load::<Gltf>(source));
+            Ok(motion)
         });
         let _ = result.unwrap();
     }
+}
+
+/// 使用指定类型读取正式 GLB。普通 GLB 的网格、材质和标签仍走标准加载器。
+#[derive(Default, TypePath)]
+pub(crate) struct SceneGlbMotionLoader;
+
+impl AssetLoader for SceneGlbMotionLoader {
+    type Asset = SceneMotionAsset;
+    type Settings = ();
+    type Error = bevy::ecs::error::BevyError;
+
+    async fn load(
+        &self, reader: &mut dyn Reader, _: &Self::Settings, context: &mut LoadContext<'_>,
+    ) -> Result<Self::Asset, Self::Error> {
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+        let bytes = crate::loaders::read_bounded(reader, usize::MAX, "主场景 GLB").await?;
+        let path = crate::loaders::normalized_placement_path(context)?;
+        let placements = crate::read_scene_placements(&bytes, &path)
+            .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+        let file = gltf::Gltf::from_slice(&bytes)?;
+        let mut motion = read_glb_motion(&file);
+        motion.paired_placements = Some((NEXT_REVISION.fetch_add(1, Ordering::Relaxed), placements));
+        Ok(motion)
+    }
+}
+
+/// 正式场景和标准 GLB 子资产共用片段解析、旧自动轨道视图及错误语义。
+fn read_glb_motion(file: &gltf::Gltf) -> SceneMotionAsset {
+    let (tracks, authoritative, clips) = match gltf_tracks::read(file) {
+        Ok((clips, authoritative)) => {
+            // 保留默认自动轨道的旧公开视图，片段目录还包含所有手动片段。
+            let mut tracks = HashMap::new();
+            for clip in clips.clips().iter().filter(|clip| clip.auto_play) {
+                for (id, track) in &clip.tracks {
+                    tracks.entry(id.clone()).or_insert_with(|| track.clone());
+                }
+            }
+            (Ok(Arc::new(tracks)), authoritative, Arc::new(clips))
+        }
+        Err(error) => (Err(error), true, Arc::default()),
+    };
+    SceneMotionAsset { tracks, authoritative, clips, paired_placements: None, _standard_source: None }
 }
 
 /// 通过原资产源定位兄弟文件，兼容项目自定义资产根和资产包。
@@ -344,6 +381,7 @@ pub(crate) async fn load_with_manifest(context: &mut LoadContext<'_>, scene: &cr
         Err(error) => Err(error.to_string()),
     };
     context.add_labeled_asset(ASSET_LABEL, SceneMotionAsset {
-        tracks: tracks.map(Arc::new), authoritative: false, clips: Arc::default(), _standard_source: None,
+        tracks: tracks.map(Arc::new), authoritative: false, clips: Arc::default(),
+        paired_placements: None, _standard_source: None,
     });
 }

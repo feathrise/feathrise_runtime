@@ -87,9 +87,11 @@ fn table_mut<T: Resource>(world: &mut World, entity: Entity) -> Mut<'_, T> {
 
 /// 摆放修订必须交由完整外层批次切换，不能在活动SubsceneBatch内提前安装候选盒碰撞。
 /// 【功能设计】Static会按现有物理合同归并到外层刚体，因此内层候选门不能替代外层门。
-/// 每帧最多读取128个小通知，任意数量的同帧修改只推进一次epoch；旧完整批次保留到新批次全部Ready。
+/// 每类每帧最多读取128个小通知，任意数量的同帧修改只推进一次epoch；旧完整批次保留到新批次全部Ready。
 pub(super) fn invalidate_submaps_for_placement_changes(
     mut events: MessageReader<AssetEvent<feathrise_scene_content::ScenePlacementsAsset>>,
+    mut glb_events: MessageReader<AssetEvent<feathrise_scene_content::SceneMotionAsset>>,
+    asset_server: Res<AssetServer>,
     mut rebuilds: MessageReader<crate::ScenePlacementRebuildRequest>,
     buildings: Option<Res<feathrise_scene_content::BuildingPresetRegistry>>,
     author_preview: Option<Res<feathrise_scene_content::SceneAuthorPreview>>,
@@ -98,9 +100,20 @@ pub(super) fn invalidate_submaps_for_placement_changes(
 ) {
     let mut changed = false;
     for event in events.read().take(128) {
-        changed |= matches!(event, AssetEvent::Modified { .. } | AssetEvent::Removed { .. });
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = *event {
+            changed |= asset_server.get_path(id).is_none_or(|path| {
+                path.path().extension().and_then(|ext| ext.to_str()) != Some("glb")
+            });
+        }
     }
     if !events.is_empty() { events.clear(); changed = true; } // 通知溢出也完整重建，不扫描无界消息尾部。
+    for event in glb_events.read().take(128) {
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = *event {
+            // 正式主 GLB 只在完整摆放和动画入库时更新外层子场景批次。
+            changed |= asset_server.get_path(id).is_some_and(|path| path.label().is_none());
+        }
+    }
+    if !glb_events.is_empty() { glb_events.clear(); changed = true; }
     for _ in rebuilds.read().take(128) { changed = true; }
     if !rebuilds.is_empty() { rebuilds.clear(); changed = true; }
     let revision = buildings.as_deref().map(|registry| registry.revision);

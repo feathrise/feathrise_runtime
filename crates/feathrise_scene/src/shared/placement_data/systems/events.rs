@@ -44,16 +44,16 @@ pub(crate) fn observe_placement_data_events(
         .or(status.scene_id.as_ref())
         .cloned(); // 先冻结当前场景ID，后续才可安全修改公开进度证据。
     let current_document_id = registry.as_deref().and_then(|registry| {
-        current_scene_id
-            .as_ref()
-            .and_then(|scene_id| registry.handles(scene_id))
-            .map(|handles| {
-                author_preview
-                    .as_deref()
-                    .and_then(|preview| preview.for_scene(current_scene_id.as_ref().unwrap()))
-                    .map(|preview| preview.placements.id())
-                    .unwrap_or(handles.placements.id())
-            })
+        let scene_id = current_scene_id.as_ref()?;
+        let handles = registry.handles(scene_id)?;
+        // 正式 GLB 按同包资产的修订推进，独立摆放读取仍服务既有直接读取入口。
+        if let Some(preview) = author_preview.as_deref().and_then(|preview| preview.for_scene(scene_id)) {
+            Some(preview.placements.id())
+        } else if SceneMotionAsset::placement_path(&handles.placements).is_none() {
+            Some(handles.placements.id())
+        } else {
+            None
+        }
     });
     let mut document_changed = false; // 必须消费本帧全部消息，不让`any`短路留下过期事件。
     // 文档首载后，依赖就绪和同一原生修改的暖回放都不能再次撤销候选。
@@ -61,7 +61,10 @@ pub(crate) fn observe_placement_data_events(
         document_changed |= Some(event_asset_id(event)) == current_document_id; // 另一场景的保存事件不能为当前交接门制造无关新候选。
     }
     let motion_id = state.motion_asset.as_ref().map(Handle::id);
-    let glb_motion_id = state.glb_motion_asset.as_ref().map(Handle::id);
+    // 只有预览子资产由独立消息推进；正式 GLB 在入库时已具有完整内容修订。
+    let glb_motion_id = state.glb_motion_asset.as_ref()
+        .filter(|handle| handle.path().is_some_and(|path| path.label().is_some()))
+        .map(Handle::id);
     for event in motion_events.read_invalidations() {
         if let AssetEvent::Modified { id } = event {
             document_changed |= Some(*id) == motion_id || Some(*id) == glb_motion_id;

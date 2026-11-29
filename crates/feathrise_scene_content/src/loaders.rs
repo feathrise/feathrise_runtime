@@ -239,15 +239,20 @@ impl AssetLoader for ScenePlacementsLoader {
         &self, reader: &mut dyn Reader, _: &Self::Settings, context: &mut LoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error> {
         let bytes = read_bounded(reader, usize::MAX, "场景摆放").await?;
-        // Windows 文件监听传入原生分隔符，内嵌网格仍须使用目录登记的统一资产路径。
-        let path = context.path().path().to_str()
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "场景摆放路径不是 UTF-8"))?
-            .replace('\\', "/");
+        let path = normalized_placement_path(context)?;
         Ok(crate::read_scene_placements(&bytes, &path).map_err(|error| Error::new(ErrorKind::InvalidData, error))?)
     }
 
     fn extensions(&self) -> &[&str] { &["scene_placements.json"] }
 }
+pub(crate) fn normalized_placement_path(context: &LoadContext<'_>) -> Result<String, Error> {
+    // Windows 文件监听传入原生分隔符，内嵌网格仍须使用目录登记的统一资产路径。
+    let path = context.path().path().to_str()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "场景摆放路径不是 UTF-8"))?
+        .replace('\\', "/");
+    Ok(path)
+}
+
 json_asset_loader!(SceneSurfaceLoader, SceneSurfaceAsset, "scene_surface.json");
 /// 模型密度块是植被文档的IO依赖；用类型加载器保持有界读取和原生热更新追踪。
 #[derive(Default, TypePath)]

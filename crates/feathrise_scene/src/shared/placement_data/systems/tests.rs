@@ -1,5 +1,6 @@
 //! 显式placement校验、修订证据与候选原子采用回归。
 
+mod glb_reload;
 mod incremental_planning; // 八千记录分帧、换代取消与Scene轮询预算使用独立大规模夹具。
 mod author_preview_ownership; // 真实正式候选采用与退役不能吞掉独立作者根或解除其逐根遮蔽。
 

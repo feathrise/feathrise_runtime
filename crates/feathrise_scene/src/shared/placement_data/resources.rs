@@ -408,6 +408,7 @@ impl PlacementTreeCleanup {
 pub(crate) struct ScenePlacementRuntimeState {
     pub(crate) motion_asset: Option<Handle<SceneMotionAsset>>,
     pub(crate) glb_motion_asset: Option<Handle<SceneMotionAsset>>,
+    pub(crate) paired_glb_revision: Option<u64>, // 实际入库的摆放与动画共享修订，比延迟的资产消息先可见。
     pub(crate) observed_document: Option<AssetId<ScenePlacementsAsset>>, // 暂停恢复不把相同预览句柄误当成新内容。
     pub(crate) terrain_mesh_generation: Option<[u32; 2]>,
     pub(crate) terrain_patch_active: bool,
@@ -445,6 +446,7 @@ impl Default for ScenePlacementRuntimeState {
         Self {
             motion_asset: None,
             glb_motion_asset: None,
+            paired_glb_revision: None,
             observed_document: None,
             terrain_mesh_generation: None,
             terrain_patch_active: false,

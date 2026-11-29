@@ -206,11 +206,9 @@ pub(crate) fn rebuild_data_driven_placements(
         status.detail = format!("场景{scene_id}尚未出现在目录");
         return; // 目录仍在重建时不消费dirty，后续帧继续取得完整句柄。
     };
-    let placement_handle = author_preview
-        .as_deref()
-        .and_then(|preview| preview.for_scene(&scene_id))
-        .map(|preview| &preview.placements)
-        .unwrap_or(&handles.placements);
+    let author_document = author_preview.as_deref()
+        .and_then(|preview| preview.for_scene(&scene_id));
+    let placement_handle = author_document.map(|preview| &preview.placements).unwrap_or(&handles.placements);
     let motion_path = motion_assets.as_ref()
         .and_then(|_| registry.registered_manifest(&scene_id))
         .and_then(SceneMotionAsset::path);
@@ -218,15 +216,33 @@ pub(crate) fn rebuild_data_driven_placements(
         state.motion_asset = motion_path.map(|path| asset_server.load(path));
         state.dirty = true;
     }
-    let glb_motion_path = motion_assets.as_ref().and_then(|_| {
-        SceneMotionAsset::placement_path(&handles.placements).or_else(|| preview_motion.as_deref()
-            .filter(|source| source.scene_id == scene_id).map(|source| source.path.clone()))
+    let paired_glb_path = motion_assets.as_ref().and_then(|_| {
+        SceneMotionAsset::placement_path(&handles.placements).map(|path| path.without_label().into_owned())
     });
+    let use_paired_placements = paired_glb_path.is_some() && author_document.is_none();
+    let glb_motion_path = paired_glb_path.or_else(|| preview_motion.as_deref()
+        .filter(|source| motion_assets.is_some() && source.scene_id == scene_id)
+        .map(|source| source.path.clone()));
     if state.glb_motion_asset.as_ref().and_then(Handle::path) != glb_motion_path.as_ref() {
         // 预览的摆放快照可以切换到内存 JSON，正式动画仍与同一场景的主 GLB 资产世代绑定。
         state.glb_motion_asset = glb_motion_path.map(|path| asset_server.load(path));
         state.dirty = true;
     }
+
+    let glb_motion = state.glb_motion_asset.as_ref()
+        .and_then(|handle| motion_assets.as_ref()?.get(handle));
+    let paired_placements = glb_motion.and_then(SceneMotionAsset::paired_placements);
+    let paired_revision = paired_placements.map(|(revision, _)| revision);
+    if state.paired_glb_revision != paired_revision {
+        // 已入库的值和 AssetEvent 可以跨帧，增量规划必须直接核对完整输入修订。
+        state.paired_glb_revision = paired_revision;
+        state.dirty = true;
+    }
+    let document = if use_paired_placements {
+        paired_placements.map(|(_, document)| document)
+    } else {
+        placements.get(placement_handle)
+    };
 
     if state.dirty {
         retirement::retire_candidate(&mut commands, &mut state);
@@ -237,7 +253,7 @@ pub(crate) fn rebuild_data_driven_placements(
             return; // 计划退役槽和树清理队列共同形成固定背压，修订风暴不能积累大容器或隐藏树。
         }
         if handle_failed(&asset_server, &handles.manifest)
-            || handle_failed(&asset_server, placement_handle)
+            || (!use_paired_placements && handle_failed(&asset_server, placement_handle))
             || state.motion_asset.as_ref().is_some_and(|handle| handle_failed(&asset_server, handle))
         {
             begin_placement_revision(&mut state, &mut status); // 加载失败也是本次发布之后可被交接门识别的新正式尝试。
@@ -254,27 +270,24 @@ pub(crate) fn rebuild_data_driven_placements(
             status.detail = format!("场景{scene_id}清单仍在加载");
             return; // 输入未完整时不开启尝试修订。
         };
-        let Some(document) = placements.get(placement_handle) else {
-            status.phase = ScenePlacementRuntimePhase::Waiting;
-            status.detail = format!("场景{scene_id}摆放文件仍在加载");
-            return; // 等待Bevy资产管线完成IO，不在主线程同步读文件。
-        };
-        let glb_motion = if let Some(assets) = motion_assets.as_ref()
-            && let Some(handle) = state.glb_motion_asset.as_ref()
-        {
+        if let Some(handle) = state.glb_motion_asset.as_ref() {
             if handle_failed(&asset_server, handle) {
                 begin_placement_revision(&mut state, &mut status);
                 state.dirty = false;
                 fail_revision(&mut state, &mut status, format!("场景{scene_id}的 GLB 动画加载失败"));
                 return;
             }
-            let Some(asset) = assets.get(handle) else {
+            if glb_motion.is_none() {
                 status.phase = ScenePlacementRuntimePhase::Waiting;
-                status.detail = format!("场景{scene_id}的 GLB 动画仍在加载");
+                status.detail = format!("场景{scene_id}的 GLB 摆放和动画仍在加载");
                 return;
-            };
-            Some(asset)
-        } else { None };
+            }
+        }
+        let Some(document) = document else {
+            status.phase = ScenePlacementRuntimePhase::Waiting;
+            status.detail = format!("场景{scene_id}摆放文件仍在加载");
+            return;
+        };
         let glb_motion = glb_motion.filter(|asset| {
             asset.authoritative || !asset.tracks.as_ref().is_ok_and(|tracks| tracks.is_empty())
         });
@@ -364,7 +377,7 @@ pub(crate) fn rebuild_data_driven_placements(
             status.advance_progress(); // 旧修订取消是真实身份推进。
             return;
         }
-        let Some(document) = placements.get(placement_handle) else {
+        let Some(document) = document else {
             status.phase = ScenePlacementRuntimePhase::Waiting;
             status.detail = format!("场景{scene_id}摆放文件热更中，增量规划已停在安全游标");
             return; // 资产暂时不可用时不丢失旧活动批次，也不忙等。
