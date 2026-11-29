@@ -39,6 +39,7 @@ impl Default for SceneCatalogAsset {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SceneCatalogEntry {
     /// 跨传送和存档稳定的场景ID。
+    #[serde(deserialize_with = "SceneCatalogEntry::deserialize_id")]
     pub id: SceneId,
     /// UI显示名称，允许中文。
     pub display_name: String,
@@ -68,6 +69,30 @@ pub struct SceneCatalogEntry {
 }
 
 impl SceneCatalogEntry {
+    /// 在载入正式目录时拒绝非法身份，避免坏热更替换已有目录资产与场景句柄。
+    fn deserialize_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<SceneId, D::Error> {
+        SceneId::parse(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+
+    /// 工程启动与目录热更共用作者资产的路径规则。目录末尾兼容历史分隔符。
+    pub fn validate_asset_paths(&self) -> Result<(), String> {
+        for path in [
+            Some(self.folder.trim_end_matches('/')),
+            self.surface_path.as_deref(),
+            self.vegetation_path.as_deref(),
+            self.water_path.as_deref(),
+            self.boundary_path.as_deref(),
+            self.characters_path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            crate::authoring_io::validate_content_relative_path(path)
+                .map_err(|error| format!("场景{}：{error}", self.id))?;
+        }
+        Ok(())
+    }
+
     /// 返回本场景清单的AssetServer相对路径。
     pub fn manifest_path(&self) -> String {
         format!(
@@ -616,6 +641,18 @@ impl SceneManifestAsset {
     /// 作者、加载及运行入口共享同一类型判断。
     pub fn is_data_driven(&self) -> bool {
         crate::SceneRuntimeKind::parse(&self.runtime_scene) == Some(crate::SceneRuntimeKind::DataDriven)
+    }
+
+    /// 校验当前清单的版本、运行类型、地形和直接子场景引用，供启动、正式加载与作者保存复用。
+    pub fn validate_structure(&self) -> Result<(), String> {
+        if self.schema_version != SCENE_SCHEMA_VERSION {
+            return Err(format!("场景{}清单需要版本 {SCENE_SCHEMA_VERSION}", self.id));
+        }
+        if !self.is_data_driven() {
+            return Err(format!("场景{}使用不支持的运行类型：{}", self.id, self.runtime_scene));
+        }
+        crate::validate_terrain_objects(self)?;
+        crate::validate_scene_instances(&self.id, &self.subscenes)
     }
 
     /// 返回受检世界范围；损坏数据不进入视口和笔刷换算。

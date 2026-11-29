@@ -3,7 +3,7 @@
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// 所有角色预设及场景角色作者操作共享同一个资产根锁，避免引用检查与写入竞态。
@@ -43,6 +43,23 @@ pub fn safe_content_path(asset_root: &Path, relative: &str) -> Result<PathBuf, S
     let root = asset_root
         .canonicalize()
         .map_err(|error| format!("资产根不可用：{error}"))?;
+    let path = validate_content_relative_path(relative)?;
+    let mut candidate = root.clone();
+    for component in path.components() {
+        candidate.push(component);
+        if candidate.exists()
+            && !candidate
+                .canonicalize()
+                .map_err(|error| error.to_string())?
+                .starts_with(&root)
+        {
+            return Err(format!("作者路径通过链接越出assets：{relative}"));
+        }
+    }
+    Ok(candidate)
+}
+
+pub(crate) fn validate_content_relative_path(relative: &str) -> Result<&Path, String> {
     let path = Path::new(relative);
     if path.is_absolute()
         || relative.contains(['\\', '\0'])
@@ -59,19 +76,7 @@ pub fn safe_content_path(asset_root: &Path, relative: &str) -> Result<PathBuf, S
     {
         return Err(format!("作者路径必须位于assets内：{relative}"));
     }
-    let mut candidate = root.clone();
-    for component in path.components() {
-        candidate.push(component);
-        if candidate.exists()
-            && !candidate
-                .canonicalize()
-                .map_err(|error| error.to_string())?
-                .starts_with(&root)
-        {
-            return Err(format!("作者路径通过链接越出assets：{relative}"));
-        }
-    }
-    Ok(candidate)
+    Ok(path)
 }
 
 pub fn asset_path_collision_key(path: &Path) -> String {
@@ -151,17 +156,37 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+const JSON_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+fn strip_json_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(JSON_BOM).unwrap_or(bytes)
+}
+
+/// 解析已有的 JSON 字节，接受 Windows 作者工具写入的 UTF-8 BOM。
+pub fn parse_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
+    serde_json::from_slice(strip_json_bom(bytes))
+}
+
+/// 从同一读取流解析 JSON，流下层的摘要和取消检查覆盖原始字节。
+pub fn parse_json_reader<T: DeserializeOwned>(mut reader: impl Read) -> serde_json::Result<T> {
+    let mut prefix = [0; JSON_BOM.len()];
+    let mut length = 0;
+    // 流可能多次短读。只探查 BOM 的三个字节，把普通字节原样接回解析流。
+    while length < prefix.len() {
+        match reader.read(&mut prefix[length..]) {
+            Ok(0) => break,
+            Ok(count) => length += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(serde_json::Error::io(error)),
+        }
+    }
+    serde_json::from_reader(strip_json_bom(&prefix[..length]).chain(reader))
+}
+
 pub fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     let file = File::open(path).map_err(|error| format!("读取{}失败：{error}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    if reader
-        .fill_buf()
-        .map_err(|error| error.to_string())?
-        .starts_with(&[0xef, 0xbb, 0xbf])
-    {
-        reader.consume(3);
-    }
-    serde_json::from_reader(reader).map_err(|error| format!("解析{}失败：{error}", path.display()))
+    parse_json_reader(BufReader::new(file))
+        .map_err(|error| format!("解析{}失败：{error}", path.display()))
 }
 
 pub fn compare_content_hash(expected: &str, actual: &str) -> Result<(), String> {
@@ -177,6 +202,26 @@ pub fn compare_content_hash(expected: &str, actual: &str) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
+
+    #[test]
+    fn json_reader_accepts_bom_after_a_one_byte_first_read() {
+        let bytes = b"\xEF\xBB\xBF{\"value\":42}".as_slice();
+        let mut reader = BufReader::with_capacity(1, bytes);
+        // 预填一字节，避免空缓冲时直接向底层请求整个探查前缀。
+        assert_eq!(reader.fill_buf().unwrap(), b"\xEF");
+        let value = parse_json_reader::<serde_json::Value>(reader).unwrap();
+        assert_eq!(value, serde_json::json!({ "value": 42 }));
+        assert_eq!(parse_json_bytes::<serde_json::Value>(bytes).unwrap(), value);
+    }
+
+    #[test]
+    fn json_reader_replays_the_entire_prefix_without_a_bom() {
+        let bytes = b"42".as_slice();
+        let reader = BufReader::with_capacity(1, bytes);
+        assert_eq!(parse_json_reader::<u8>(reader).unwrap(), 42);
+        assert_eq!(parse_json_bytes::<u8>(bytes).unwrap(), 42);
+    }
 
     #[test]
     fn authoring_keys_merge_absolute_and_parent_component_spellings() {

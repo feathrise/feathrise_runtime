@@ -7,7 +7,7 @@ use feathrise_editor_protocol::{
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::Read,
+    io::{Read, Write},
     sync::{Arc, mpsc::{self, Receiver, SyncSender, TrySendError}},
     thread,
 };
@@ -85,13 +85,23 @@ pub(super) enum Inbound {
     Disconnected(String),
 }
 
+#[derive(PartialEq, Eq)]
+enum Shutdown {
+    Running,
+    WaitingToSend,
+    WaitingForWrite,
+    Finished,
+}
+
 pub(super) struct Transport {
     pub identity: SessionIdentity,
     pub build_identity: String,
     pub incoming: Receiver<Inbound>,
-    pub outgoing: SyncSender<Envelope>,
+    outgoing: SyncSender<Envelope>,
     pub retire: SyncSender<Box<dyn Send>>,
     pub sequence: u64,
+    writer_done: Receiver<Result<(), String>>,
+    shutdown: Shutdown,
 }
 
 impl Transport {
@@ -100,6 +110,35 @@ impl Transport {
     }
 
     pub(super) fn try_send(&mut self, message: Message, payload: Option<Arc<Vec<u8>>>) -> Result<bool, String> {
+        if self.shutdown != Shutdown::Running {
+            return Err("工程控制正停止发送业务回执".into());
+        }
+        self.enqueue(message, payload)
+    }
+
+    /// 停止回执仍沿同一有界队列排序，只有写线程确认刷入才允许退出 App。
+    pub(super) fn poll_stop(&mut self) -> Result<bool, String> {
+        if self.shutdown == Shutdown::Finished {
+            return Ok(false);
+        }
+        if self.shutdown == Shutdown::Running {
+            self.shutdown = Shutdown::WaitingToSend;
+        }
+        match self.writer_done.try_recv() {
+            Ok(result) => {
+                self.shutdown = Shutdown::Finished;
+                return result.map(|()| true);
+            }
+            Err(mpsc::TryRecvError::Empty) => (),
+            Err(mpsc::TryRecvError::Disconnected) => return Err("工程控制写线程已结束".into()),
+        }
+        if self.shutdown == Shutdown::WaitingToSend && self.enqueue(Message::Stopped, None)? {
+            self.shutdown = Shutdown::WaitingForWrite;
+        }
+        Ok(false)
+    }
+
+    fn enqueue(&mut self, message: Message, payload: Option<Arc<Vec<u8>>>) -> Result<bool, String> {
         let sequence = self.sequence.checked_add(1).ok_or("控制顺序号已耗尽")?;
         let mut frame = Envelope::new(self.identity.clone(), sequence, message);
         frame.payload = payload;
@@ -114,16 +153,31 @@ impl Transport {
 /// 纯控制流回归只借有界内存邮箱，不创建管道、窗口或伪造原生验收成功。
 #[cfg(test)]
 pub(super) fn test_runtime() -> (super::resources::Runtime, SyncSender<Inbound>, Receiver<Envelope>) {
+    let (runtime, input, output, _) = test_runtime_with_writer(16);
+    (runtime, input, output)
+}
+
+#[cfg(test)]
+pub(super) fn test_runtime_with_writer(capacity: usize) -> (
+    super::resources::Runtime,
+    SyncSender<Inbound>,
+    Receiver<Envelope>,
+    SyncSender<Result<(), String>>,
+) {
     let identity = SessionIdentity { project_id: "window-control-test".into(), session: 1, generation: 1 };
     let config = Configuration { identity: identity.clone(), parent: 0, parent_pid: 0, read: 0, write: 0 };
     let (input, incoming) = mpsc::sync_channel(8);
-    let (outgoing, output) = mpsc::sync_channel(16);
+    let (outgoing, output) = mpsc::sync_channel(capacity);
     let (retire, _) = mpsc::sync_channel(1);
-    let transport = Transport { identity, build_identity: "test".into(), incoming, outgoing, retire, sequence: 0 };
+    let (writer_complete, writer_done) = mpsc::sync_channel(1);
+    let transport = Transport {
+        identity, build_identity: "test".into(), incoming, outgoing, retire, sequence: 0,
+        writer_done, shutdown: Shutdown::Running,
+    };
     let mut runtime = super::resources::Runtime::new(config, transport);
     runtime.native_mode = feathrise_editor_protocol::Mode::Playing;
     runtime.input_suspended = false;
-    (runtime, input, output)
+    (runtime, input, output, writer_complete)
 }
 
 pub(super) fn start(
@@ -131,9 +185,10 @@ pub(super) fn start(
     project: &crate::project::ProjectContext,
 ) -> Result<Transport, String> {
     let build_identity = executable_hash()?; // App 事件循环启动前计算；作者宿主始终保持响应。
-    let (mut read, mut write) = take_channels(config.read, config.write)?;
+    let (mut read, write) = take_channels(config.read, config.write)?;
     let (input_tx, input_rx) = mpsc::sync_channel(2);
     let (output_tx, output_rx) = mpsc::sync_channel::<Envelope>(16);
+    let (writer_complete, writer_done) = mpsc::sync_channel(1);
     let (retire_tx, retire_rx) = mpsc::sync_channel::<Box<dyn Send>>(2);
     let project = project.clone();
     let identity = config.identity.clone();
@@ -261,17 +316,8 @@ pub(super) fn start(
     thread::Builder::new()
         .name("feathrise-guest-write".into())
         .spawn(move || {
-            while let Ok(envelope) = output_rx.recv() {
-                if feathrise_editor_protocol::write_frame(
-                    &mut write,
-                    &envelope,
-                    &Limits::default(),
-                )
-                .is_err()
-                {
-                    break;
-                }
-            }
+            let result = write_outgoing(write, output_rx);
+            let _ = writer_complete.try_send(result);
         })
         .map_err(|e| e.to_string())?;
     thread::Builder::new()
@@ -289,7 +335,25 @@ pub(super) fn start(
         outgoing: output_tx,
         retire: retire_tx,
         sequence: 0,
+        writer_done,
+        shutdown: Shutdown::Running,
     })
+}
+
+/// 写出完整停止帧后关闭原写端，宿主仍通过原进程与管道收口确认退出。
+pub(super) fn write_outgoing(
+    mut writer: impl Write,
+    outgoing: impl IntoIterator<Item = Envelope>,
+) -> Result<(), String> {
+    let limits = Limits::default();
+    for envelope in outgoing {
+        feathrise_editor_protocol::write_frame(&mut writer, &envelope, &limits)
+            .map_err(|error| error.to_string())?;
+        if matches!(envelope.message, Message::Stopped) {
+            return Ok(());
+        }
+    }
+    Err("工程控制输出队列在停止回执前关闭".into())
 }
 
 pub(crate) fn executable_hash() -> Result<String, String> {

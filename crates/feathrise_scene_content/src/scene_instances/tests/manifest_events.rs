@@ -1,6 +1,6 @@
 //! 目录登记的清单句柄才是引用图来源；同SceneId运行时投影不得反馈成新一轮整图重建。
 
-use super::super::resources::{GraphIdentity, SceneInstanceGraphWork};
+use super::super::resources::{GraphIdentity, SceneInstanceGraphWork, SourceBlock};
 use super::super::{
     ExpandedSceneInstance, SceneInstanceAuthorPreview, SceneInstanceGraph, SceneInstanceGraphPhase,
     SceneInstanceRootRequest, SceneInstanceSource,
@@ -10,7 +10,7 @@ use crate::{
     SceneTerrainDescriptor,
 };
 use bevy::{
-    asset::{AssetEvent, AssetId, AssetLoadFailedEvent},
+    asset::{AssetEvent, AssetId, AssetLoadError, AssetLoadFailedEvent},
     prelude::*,
 };
 use std::{
@@ -125,7 +125,7 @@ impl Fixture {
     fn notify_without_rebuild(
         &mut self,
         stable: &StableGraph,
-        event: AssetEvent<SceneManifestAsset>,
+        event: impl Message,
         label: &str,
     ) {
         self.app.world_mut().write_message(event);
@@ -134,6 +134,14 @@ impl Fixture {
             self.app.update();
             stable.assert_unchanged(&self.app, &self.map, label);
         }
+    }
+}
+
+fn load_failure(id: AssetId<SceneManifestAsset>) -> AssetLoadFailedEvent<SceneManifestAsset> {
+    AssetLoadFailedEvent {
+        id,
+        path: "scenes/test/scene.scene_manifest.json".into(),
+        error: AssetLoadError::AssetMetaReadError,
     }
 }
 
@@ -206,7 +214,7 @@ impl StableGraph {
             "{label}不应占用后台席位"
         );
         assert!(
-            work.queued.is_empty() && work.updates.is_empty() && work.pending.is_empty(),
+            work.queued.is_empty() && work.updates.is_empty() && work.blocked.is_empty(),
             "{label}不能登记待捕获来源"
         );
         assert!(!work.scanning && !work.pruning, "{label}不能开启目录重扫");
@@ -310,7 +318,7 @@ fn registered_manifest_modified_removed_and_added_still_update_and_wait_atomical
         "正式来源暂时缺席仍保留上一完整树"
     );
     let work = fixture.app.world().resource::<SceneInstanceGraphWork>();
-    assert!(work.pending.contains(&fixture.map));
+    assert!(matches!(work.blocked.get(&fixture.map), Some(SourceBlock::Pending)));
     assert!(!work.sources.contains_key(&fixture.map));
     fixture
         .app
@@ -366,6 +374,7 @@ fn replaced_registered_handle_cannot_be_invalidated_by_its_stale_reverse_index_e
         AssetEvent::Modified { id: old_id },
         "旧登记句柄Modified",
     );
+    fixture.notify_without_rebuild(&stable, load_failure(old_id), "旧登记句柄加载失败");
     drop(old);
     fixture.notify_without_rebuild(
         &stable,
@@ -383,6 +392,38 @@ fn replaced_registered_handle_cannot_be_invalidated_by_its_stale_reverse_index_e
         AssetEvent::Removed { id: old_id },
         "旧登记句柄Removed",
     );
+}
+
+#[test]
+fn failed_registered_manifest_waits_for_a_new_authoritative_publication() {
+    let mut fixture = Fixture::new();
+    fixture.settle(SceneInstanceGraphPhase::Ready);
+    let stable = StableGraph::capture(&fixture);
+    let id = fixture.registered.id();
+    // 上一帧的值通知和这一帧的失败同时可读时，旧通知不可清掉更新的失败。
+    fixture.app.world_mut().write_message(AssetEvent::Modified { id });
+    fixture.app.world_mut().write_message(load_failure(id));
+    fixture.settle(SceneInstanceGraphPhase::Failed);
+
+    let projection = fixture.manifest();
+    let projection = fixture.app.world_mut().resource_mut::<Assets<SceneManifestAsset>>().add(projection);
+    fixture.app.world_mut().write_message(AssetEvent::Added { id: projection.id() });
+    fixture.app.world_mut().write_message(AssetEvent::LoadedWithDependencies { id });
+    fixture.app.world_mut().write_message(AssetEvent::Unused { id });
+    fixture.settle(SceneInstanceGraphPhase::Failed);
+    let graph = fixture.app.world().resource::<SceneInstanceGraph>();
+    assert_eq!(graph.revision, stable.graph_revision);
+    assert_eq!(graph.structural_revision, stable.structural_revision);
+    assert!(Arc::ptr_eq(&graph.instances, &stable.instances));
+    assert!(graph.last_error.as_deref().unwrap().contains(&load_failure(id).error.to_string()));
+
+    fixture.app.world_mut().resource_mut::<Assets<SceneManifestAsset>>()
+        .get_mut(&fixture.registered).unwrap().world_max[0] = 24.;
+    fixture.app.world_mut().write_message(AssetEvent::Modified { id });
+    fixture.settle(SceneInstanceGraphPhase::Ready);
+    let graph = fixture.app.world().resource::<SceneInstanceGraph>();
+    assert!(graph.last_error.is_none());
+    assert_eq!(graph.instances[0].local_bounds.max.x, 24.);
 }
 
 #[test]

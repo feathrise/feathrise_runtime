@@ -60,40 +60,97 @@ fn normal_game_without_embedded_state_keeps_project_systems_enabled() {
     assert_eq!(app.world().get::<ProjectCounter>(entity).unwrap().0, 1);
 }
 
+fn stopping_app(runtime: super::resources::Runtime) -> App {
+    let mut app = App::new();
+    app.add_plugins(bevy::input::InputPlugin)
+        .add_message::<bevy::window::WindowCloseRequested>()
+        .insert_resource(EmbeddedProjectState { mode: Mode::Playing, world_id: 1, revision: 1, transitioning: false })
+        .insert_non_send(runtime);
+    app
+}
+
 #[test]
 fn stop_is_terminal_even_when_a_native_mode_result_is_ready_in_the_same_frame() {
-    use super::{resources::PendingMode, transport::Inbound};
+    use super::{resources::PendingMode, transport::{Inbound, test_runtime_with_writer, write_outgoing}};
     use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowCloseRequested};
-    use feathrise_editor_protocol::Message;
-    let (mut runtime, input, output) = super::transport::test_runtime();
+    use feathrise_editor_protocol::{Limits, Message, read_frame};
+    let (mut runtime, input, output, writer_done) = test_runtime_with_writer(1);
     runtime.pending_mode = Some(PendingMode { request_id: 7, mode: Mode::Playing, revision: 1,
         started: std::time::Instant::now(), native_started: true });
     runtime.native_result = Some((7, Ok(())));
+    runtime.transport.send(Message::Status {
+        world_id: 1, revision: 1, frame: 1, ticks: 0, mode: Mode::Playing,
+    }).unwrap();
     input.try_send(Inbound::Control(Message::Stop)).unwrap();
-    let mut app = App::new();
-    app.add_plugins(bevy::input::InputPlugin)
-        .add_message::<WindowCloseRequested>()
-        .insert_resource(EmbeddedProjectState { mode: Mode::Playing, world_id: 1, revision: 1, transitioning: false })
-        .insert_non_send(runtime);
+    input.try_send(Inbound::Control(Message::Stop)).unwrap();
+    let mut app = stopping_app(runtime);
     let primary = app.world_mut().spawn((Window::default(), PrimaryWindow,
         CursorOptions { grab_mode: CursorGrabMode::Locked, visible: false, ..default() })).id();
     let world_id = app.world().id();
     app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
     app.world_mut().write_message(WindowCloseRequested { window: primary });
     super::systems::drive(app.world_mut());
-    assert!(matches!(output.try_recv().unwrap().message, Message::Stopped));
-    assert!(output.try_recv().is_err(), "Stop后不能再发布旧ModeApplied或Status");
+    assert!(app.should_exit().is_none(), "输出暂满时停止仍须等待后台");
     assert!(app.world().non_send::<super::resources::Runtime>().stopping);
     assert!(app.world().resource::<EmbeddedProjectState>().transitioning);
     assert_eq!(app.world().resource::<EmbeddedProjectState>().mode, Mode::Playing);
-    assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
     assert_eq!(app.world().resource::<Messages<WindowCloseRequested>>().len(), 1);
     assert!(!app.world().resource::<ButtonInput<KeyCode>>().pressed(KeyCode::KeyW));
     assert_eq!(app.world().get::<CursorOptions>(primary).unwrap().grab_mode, CursorGrabMode::None);
     assert_eq!(app.world().id(), world_id);
+
+    let previous = output.try_recv().unwrap();
+    assert!(matches!(previous.message, Message::Status { .. }));
     super::systems::drive(app.world_mut());
-    assert!(output.try_recv().is_err(), "已停止的drive不得重复应答");
+    assert!(app.should_exit().is_none(), "入队不代表已写管道");
+    let stopped = output.try_recv().unwrap();
+    assert!(matches!(stopped.message, Message::Stopped));
+    assert_eq!(stopped.sequence, previous.sequence + 1);
+    let mut bytes = Vec::new();
+    writer_done.try_send(write_outgoing(&mut bytes, [stopped])).unwrap();
+    let written = read_frame(&mut bytes.as_slice(), &Limits::default()).unwrap().unwrap();
+    assert!(matches!(written.message, Message::Stopped));
+    super::systems::drive(app.world_mut());
+    assert_eq!(app.should_exit(), Some(AppExit::Success));
+    super::systems::drive(app.world_mut());
+    assert!(output.try_recv().is_err(), "停止后不再发布旧结果、状态或重复停止回执");
     assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
+}
+
+#[test]
+fn stop_write_failure_or_disconnection_exits_once_as_failure() {
+    use super::transport::{Inbound, test_runtime_with_writer, write_outgoing};
+    use feathrise_editor_protocol::Message;
+    use std::io::{self, Write};
+
+    struct FailedFlush;
+    impl Write for FailedFlush {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("停止回执未能刷入"))
+        }
+    }
+
+    for writer_returns_error in [true, false] {
+        let (runtime, input, output, writer_done) = test_runtime_with_writer(1);
+        input.try_send(Inbound::Control(Message::Stop)).unwrap();
+        let mut app = stopping_app(runtime);
+        super::systems::drive(app.world_mut());
+        assert!(app.should_exit().is_none());
+        let stopped = output.try_recv().unwrap();
+        if writer_returns_error {
+            let result = write_outgoing(FailedFlush, [stopped]);
+            assert!(result.is_err());
+            writer_done.try_send(result).unwrap();
+        }
+        drop(writer_done);
+        super::systems::drive(app.world_mut());
+        assert_eq!(app.should_exit(), Some(AppExit::error()));
+        super::systems::drive(app.world_mut());
+        assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
+    }
 }
 
 #[test]
@@ -489,6 +546,55 @@ fn reading_a_new_source_does_not_mean_production_assets_adopted_it() {
         !super::source_readiness::adopted(&SourceEvidence::default()),
         "下一版本必须重新取证"
     );
+}
+
+#[test]
+fn utf8_bom_catalog_is_merged_into_an_embedded_snapshot_without_writing_to_disk() {
+    use crate::project::startup::tests::Fixture;
+    use feathrise_scene_content::{
+        SCENE_CATALOG_ASSET_PATH, SceneCatalogAsset, SceneManifestAsset, ScenePlacementsAsset,
+        ScenePortalsAsset,
+        authoring_io::read_json_file,
+    };
+    use std::fs;
+
+    let fixture = Fixture::new();
+    let project = &fixture.0;
+    let root = project.asset_root();
+    let path = root.join(SCENE_CATALOG_ASSET_PATH);
+    let mut catalog: SceneCatalogAsset = read_json_file(&path).unwrap();
+    catalog.scenes[0].placements_glb = true;
+    let mut saved_bytes = b"\xEF\xBB\xBF".to_vec();
+    serde_json::to_writer(&mut saved_bytes, &catalog).unwrap();
+    fs::write(&path, &saved_bytes).unwrap();
+
+    let mut entry = catalog.scenes[0].clone();
+    let scene_glb = entry.placements_path();
+    let mut manifest: SceneManifestAsset = read_json_file(&root.join(entry.manifest_path())).unwrap();
+    // 工程 3D 覆盖当前草稿的摆放，动画仍来自磁盘目录登记的主 GLB。
+    entry.placements_glb = false;
+    entry.display_name = "未保存场景名".into();
+    manifest.display_name = entry.display_name.clone();
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "entry": entry,
+        "manifest": manifest,
+        "placements": ScenePlacementsAsset { scene_id: entry.id.clone(), ..Default::default() },
+        "portals": ScenePortalsAsset { scene_id: entry.id.clone(), ..Default::default() },
+    }))
+    .unwrap();
+
+    let prepared =
+        super::snapshot::prepare(&payload, entry.id.as_str(), 1, 1, project, &Files::new(), 1)
+            .unwrap();
+    let adopted: SceneCatalogAsset =
+        serde_json::from_slice(&prepared.files[SCENE_CATALOG_ASSET_PATH]).unwrap();
+    assert_eq!(adopted.scenes.len(), catalog.scenes.len());
+    assert_eq!(adopted.scenes[0].display_name, entry.display_name);
+    assert_eq!(adopted.scenes[1].id, catalog.scenes[1].id);
+    let motion = prepared.scene_motion.unwrap();
+    assert_eq!(motion.scene_id, entry.id);
+    assert_eq!(motion.path.path(), Path::new(&scene_glb));
+    assert_eq!(fs::read(&path).unwrap(), saved_bytes);
 }
 
 #[test]

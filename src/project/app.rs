@@ -204,7 +204,12 @@ fn exit_saved_play(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::asset::io::AssetSourceBuilders;
+    use bevy::{
+        asset::io::AssetSourceBuilders,
+        render::{RenderPlugin, pipelined_rendering::PipelinedRenderingPlugin, settings::WgpuSettings},
+        winit::WinitPlugin,
+    };
+    use feathrise_settings::GraphicsSettingsPlugin;
 
     #[test]
     fn prepare_project_binds_assets_without_taking_over_the_host_app() {
@@ -250,11 +255,28 @@ mod tests {
         assert!(app.world().contains_resource::<HostManagedPresentMode>());
         assert!(!app.world().contains_resource::<AssetServer>());
         assert!(prepare_project(&mut app, &project).is_err());
-        app.add_plugins((MinimalPlugins, assets));
+        // 仅验证插件装配，沿用宿主基础插件登记资产类型，禁用系统窗口和 GPU 设备。
+        app.add_plugins(
+            DefaultPlugins
+                .build()
+                .set(assets)
+                .set(RenderPlugin {
+                    render_creation: WgpuSettings { backends: None, ..default() }.into(),
+                    ..default()
+                })
+                .disable::<WinitPlugin>()
+                .disable::<PipelinedRenderingPlugin>()
+                .disable::<bevy::audio::AudioPlugin>()
+                .disable::<bevy::log::LogPlugin>(),
+        );
         assert!(app.world().contains_resource::<AssetServer>());
         assert!(matches!(
             prepare_project(&mut app, &project),
             Err(error) if error.contains("AssetPlugin")
         ));
+
+        // 宿主可先安装公共画质插件，项目运行时装配必须复用同一注册。
+        app.add_plugins((GraphicsSettingsPlugin, ProjectRuntimePlugin));
+        assert_eq!(app.get_added_plugins::<GraphicsSettingsPlugin>().len(), 1);
     }
 }

@@ -132,14 +132,15 @@ impl ProjectContext {
             None | Some(Value::Null) => ".feathrise",
             Some(_) => text(&value, "editor_data", 1024)?,
         };
-        let data = checked_directory(root, Path::new(data), false)?;
+        let data = checked_optional_directory(root, Path::new(data))?;
         let mut asset_roots: Vec<PathBuf> = Vec::with_capacity(paths.len());
         for relative in paths {
-            let root = checked_directory(
-                root,
-                Path::new(relative.as_str().ok_or("资产根必须是相对目录字符串")?),
-                true,
-            )?;
+            let relative = Path::new(relative.as_str().ok_or("资产根必须是相对目录字符串")?);
+            if relative.as_os_str().is_empty() {
+                return Err("工程相对路径不能为空".into());
+            }
+            // 启动读取和 Bevy 资产源绑定同一真实目录，接受 Windows 下有效的大小写别名。
+            let root = checked_existing(root, relative, true)?;
             if contains(&root, &data) || contains(&data, &root) {
                 return Err("资产根与作者数据目录不得相互包含".into());
             }
@@ -181,7 +182,8 @@ fn read_descriptor_file(path: &Path) -> Result<Value, String> {
 
 pub(crate) fn read_small_json(path: &Path, limit: u64) -> Result<Value, String> {
     let bytes = read_small_file(path, limit)?;
-    serde_json::from_slice(&bytes)
+    // 编辑器打开和完整导出均保留原清单，运行时沿用作者 JSON 的 UTF-8 BOM 兼容规则。
+    feathrise_scene_content::authoring_io::parse_json_bytes(&bytes)
         .map_err(|error| format!("配置JSON无效：{}：{error}", path.display()))
 }
 
@@ -232,19 +234,29 @@ pub(crate) fn ordinary(metadata: &fs::Metadata) -> bool {
     !metadata.file_type().is_symlink()
 }
 
-fn checked_directory(root: &Path, relative: &Path, required: bool) -> Result<PathBuf, String> {
+fn checked_optional_directory(root: &Path, relative: &Path) -> Result<PathBuf, String> {
     validate_relative(relative, false)?;
     let mut path = root.to_owned();
-    for part in relative.components() {
+    let mut components = relative.components();
+    let suffix = loop {
+        let suffix = components.as_path();
+        let Some(part) = components.next() else {
+            break suffix;
+        };
         path.push(part);
         match fs::symlink_metadata(&path) {
             Ok(metadata) if ordinary(&metadata) && metadata.is_dir() => (),
             Ok(_) => return Err("工程目录不能经过文件、符号链接或junction".into()),
-            Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                path.pop();
+                break suffix;
+            }
             Err(error) => return Err(format!("工程目录不可访问：{}：{error}", path.display())),
         }
-    }
-    Ok(path)
+    };
+    // 作者目录最后几层可以缺席，以最近的已存在目录比较真正的归属。
+    let existing = path.strip_prefix(root).map_err(|_| "作者目录不属于当前工程")?;
+    Ok(checked_existing(root, existing, true)?.join(suffix))
 }
 
 pub(crate) fn checked_existing(
@@ -372,6 +384,34 @@ mod tests {
     }
 
     #[test]
+    fn exported_legacy_descriptor_with_bom_preserves_project_identity_and_view() {
+        let fixture = ExportFixture::new();
+        let output = fixture.0.join("output");
+        fixture.exported(&output);
+        let descriptor = ProjectContext::read_descriptor(&output).unwrap().unwrap();
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        serde_json::to_writer(&mut bytes, &descriptor).unwrap();
+        let path = output.join("editor-project.json");
+        fs::write(&path, &bytes).unwrap();
+        fs::remove_file(output.join(TOML_DESCRIPTOR)).unwrap();
+
+        // 同一份旧清单在启动和视角读取阶段都按原字节使用。
+        let context = ProjectContext::load_with_executable(
+            &fixture.0.join("absent-source"),
+            "game_fixture",
+            &output.join("game.exe"),
+        )
+        .unwrap();
+        assert_eq!(context.root, output);
+        assert_eq!(context.id, "export-fixture");
+        assert_eq!(
+            crate::project::GameView::load(&context).unwrap(),
+            crate::project::GameView::FixedTopDown,
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
     fn absent_export_marker_preserves_developer_cargo_identity() {
         let fixture = ExportFixture::new();
         let developer = fixture.0.join("developer");
@@ -385,6 +425,47 @@ mod tests {
         assert_eq!(context.root, developer);
         assert!(ProjectContext::load_with_executable(&compiled, "other_package", &binary.join("game.exe")).is_err());
         assert!(ProjectContext::load_with_executable(&fixture.0.join("absent-source"), "game_fixture", &binary.join("game.exe")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_asset_root_case_aliases_are_resolved_before_startup() {
+        let fixture = ExportFixture::new();
+        let developer = fixture.0.join("developer");
+        let compiled = fixture.developer(&developer);
+        let mut descriptor = ProjectContext::read_descriptor(&developer).unwrap().unwrap();
+        descriptor["asset_roots"] = serde_json::json!(["Assets", "SECONDARY"]);
+        fs::write(
+            developer.join(TOML_DESCRIPTOR),
+            toml::to_string(&descriptor).unwrap(),
+        )
+        .unwrap();
+
+        let catalog = developer
+            .join("assets")
+            .join(feathrise_scene_content::SCENE_CATALOG_ASSET_PATH);
+        fs::create_dir(catalog.parent().unwrap()).unwrap();
+        fs::write(
+            catalog,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": feathrise_scene_content::SCENE_SCHEMA_VERSION,
+                "scenes": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let context = ProjectContext::load_with_executable(
+            &compiled,
+            "game_fixture",
+            &developer.join("game.exe"),
+        )
+        .unwrap();
+        assert_eq!(
+            context.asset_roots,
+            [developer.join("assets"), developer.join("secondary")],
+        );
+        let mut app = bevy::prelude::App::new();
+        crate::prepare_project(&mut app, &context).unwrap();
     }
 
     #[test]
@@ -415,8 +496,10 @@ mod tests {
         let descriptor = fixture.descriptor(&output);
         for (field, value) in [
             ("asset_roots", serde_json::json!(["../elsewhere"])),
+            ("asset_roots", serde_json::json!([""])),
             ("asset_roots", serde_json::json!(["missing-assets"])),
             ("asset_roots", serde_json::json!(["assets", "assets"])),
+            ("editor_data", serde_json::json!("assets/author-data-not-created")),
             ("package", serde_json::json!("other-package")),
             ("cargo_manifest", serde_json::json!("../outside/Cargo.toml")),
             ("game_entry", serde_json::json!({"kind":"saved-world","version":2})),

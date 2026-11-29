@@ -12,6 +12,7 @@ use crate::{
     SceneManifestAsset, ScenePlacementsAsset, ScenePortalsAsset, SceneSurfaceAsset, SceneVegetationAsset,
     SceneWaterAsset, SceneWaterMaskAsset, SurfacePresetCatalogAsset, VegetationPresetCatalogAsset,
     WaterPresetCatalogAsset, WorldEnvironmentAsset,
+    authoring_io::parse_json_bytes,
 };
 
 const MAX_SCENE_WATER_MASK_BYTES: usize = usize::MAX; // 兼容读取入口；水R8不再设置内容字节总门。
@@ -110,7 +111,7 @@ macro_rules! json_asset_loader {
                     _ => MAX_SCENE_JSON_BYTES,
                 };
                 let bytes = read_bounded(reader, max_bytes, "场景JSON").await?;
-                Ok(serde_json::from_slice::<$asset>(&bytes)?)
+                Ok(parse_json_bytes(&bytes)?)
             }
 
             fn extensions(&self) -> &[&str] {
@@ -162,7 +163,7 @@ impl AssetLoader for WorldEnvironmentLoader {
         _load_context: &mut LoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error> {
         let bytes = read_bounded(reader, MAX_SCENE_JSON_BYTES, "世界环境JSON").await?;
-        let asset: WorldEnvironmentAsset = serde_json::from_slice(&bytes)?;
+        let asset: WorldEnvironmentAsset = parse_json_bytes(&bytes)?;
         asset.validate().map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
         Ok(asset)
     }
@@ -175,16 +176,9 @@ impl AssetLoader for WorldEnvironmentLoader {
 #[derive(Default, TypePath)]
 pub(crate) struct SceneManifestLoader;
 
-/// 版本先于结构校验，避免旧文件中省略的子场景字段被误读为空列表。
 fn parse_scene_manifest(bytes: &[u8]) -> Result<SceneManifestAsset, BevyError> {
-    let manifest: SceneManifestAsset = serde_json::from_slice(bytes)?;
-    if !manifest.is_data_driven() {
-        return Err(Error::new(ErrorKind::InvalidData,
-            format!("场景{}使用不支持的运行类型：{}", manifest.id, manifest.runtime_scene)).into());
-    }
-    crate::validate_terrain_objects(&manifest)
-        .map_err(|message| Error::new(ErrorKind::InvalidData, message))?;
-    crate::validate_scene_instances(&manifest.id, &manifest.subscenes)
+    let manifest: SceneManifestAsset = parse_json_bytes(bytes)?;
+    manifest.validate_structure()
         .map_err(|message| Error::new(ErrorKind::InvalidData, message))?;
     Ok(manifest)
 }
@@ -220,8 +214,7 @@ impl AssetLoader for SceneVoxelTerrainSourceLoader {
     type Error = BevyError;
     async fn load(&self, reader: &mut dyn Reader, _: &Self::Settings, _: &mut LoadContext<'_>) -> Result<Self::Asset, Self::Error> {
         let bytes = read_bounded(reader, MAX_SCENE_JSON_BYTES, "体素作者清单").await?;
-        let json = bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&bytes);
-        let source: Self::Asset = serde_json::from_slice(json)?;
+        let source: Self::Asset = parse_json_bytes(&bytes)?;
         source.validate().map_err(|message| Error::new(ErrorKind::InvalidData, message))?;
         Ok(source)
     }
@@ -263,7 +256,7 @@ impl AssetLoader for ModelVegetationBlockLoader {
     type Error = BevyError;
     async fn load(&self, reader: &mut dyn Reader, _: &(), _: &mut LoadContext<'_>) -> Result<Self::Asset, Self::Error> {
         let bytes = read_bounded(reader, crate::model_vegetation_io::MAX_BYTES, "模型植被块").await?;
-        let mut block: Self::Asset = serde_json::from_slice(&bytes)?;
+        let mut block: Self::Asset = parse_json_bytes(&bytes)?;
         if block.samples.len() > crate::model_vegetation_io::BLOCK_SAMPLES {
             return Err(Error::new(ErrorKind::InvalidData, "模型植被块超过4096样本预算").into());
         }
@@ -281,7 +274,7 @@ impl AssetLoader for SceneVegetationLoader {
     type Error = BevyError;
     async fn load(&self, reader: &mut dyn Reader, _: &(), context: &mut LoadContext<'_>) -> Result<Self::Asset, Self::Error> {
         let bytes = read_bounded(reader, MAX_SCENE_JSON_BYTES, "场景植被文档").await?;
-        let mut asset: Self::Asset = serde_json::from_slice(&bytes)?;
+        let mut asset: Self::Asset = parse_json_bytes(&bytes)?;
         let folder = context.path().path().parent().and_then(|p|p.to_str())
             .ok_or_else(|| Error::new(ErrorKind::InvalidData,"模型植被文档没有场景私有目录"))?
             .replace('\\',"/");

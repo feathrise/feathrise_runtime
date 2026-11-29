@@ -485,33 +485,8 @@ pub(crate) fn apply_scene_catalog(
             registry.last_error = Some(format!("场景目录包含空ID或重复ID：{}", entry.id));
             return;
         }
-        if entry.folder.starts_with('/')
-            || entry.folder.contains("..")
-            || entry.folder.contains('\\')
-        {
-            registry.last_error = Some(format!("场景{}目录必须是assets内正斜杠相对路径", entry.id));
-            return;
-        }
-        let optional_paths_are_safe = [
-            entry.surface_path.as_deref(),
-            entry.vegetation_path.as_deref(),
-            entry.water_path.as_deref(),
-            entry.boundary_path.as_deref(),
-            entry.characters_path.as_deref(), // 新角色文件使用同一受检assets相对路径。
-        ]
-        .into_iter()
-        .flatten()
-        .all(|path| {
-            !path.is_empty()
-                && !path.starts_with('/')
-                && !path.contains("..")
-                && !path.contains('\\')
-        });
-        if !optional_paths_are_safe {
-            registry.last_error = Some(format!(
-                "场景{}的地表、植被、水域或区域边界作者路径必须位于assets内",
-                entry.id
-            ));
+        if let Err(error) = entry.validate_asset_paths() {
+            registry.last_error = Some(error);
             return;
         }
         next_scenes.insert(

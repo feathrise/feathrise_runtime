@@ -38,8 +38,12 @@ impl Plugin for SceneRuntimePlugin {
             wireframe_view_specialization::WireframeViewSpecializationPlugin,
         ));
         app.init_state::<ScenePhase>()
-            .insert_resource(ClearColor(Color::srgb(0.5, 0.7, 1.0)))
-            .add_plugins((GraphicsSettingsPlugin, cinematics::CinematicPresentationPlugin, crate::app::cinematic_runtime::CinematicRuntimePlugin));
+            .insert_resource(ClearColor(Color::srgb(0.5, 0.7, 1.0)));
+        // 宿主可自行安装共享画质插件，场景装配沿用既有窗口和相机设置系统。
+        if !app.is_plugin_added::<GraphicsSettingsPlugin>() {
+            app.add_plugins(GraphicsSettingsPlugin);
+        }
+        app.add_plugins((cinematics::CinematicPresentationPlugin, crate::app::cinematic_runtime::CinematicRuntimePlugin));
         // 工程插件可以先安装通用世界文字；公共装配仍复用同一个烘焙池和材质注册。
         if !app.is_plugin_added::<feathrise_billboard_text::BillboardTextPlugin>() {
             app.add_plugins(feathrise_billboard_text::BillboardTextPlugin);

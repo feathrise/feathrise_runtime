@@ -1,8 +1,8 @@
 //! 实例图共享完成值与单飞后台事务；加载时继续保留上一完整有效树。
 
 use super::{ExpandedSceneInstance, SceneInstancePlacement, SceneInstanceSource};
-use crate::SceneId;
-use bevy::{asset::AssetId, prelude::*, tasks::Task};
+use crate::{SceneId, SceneManifestAsset};
+use bevy::{asset::{AssetId, AssetLoadError}, prelude::*, tasks::Task};
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 /// 场景明确登记当前父世界；SceneId仍表示来源文件，不表示某个子实例。
@@ -50,22 +50,30 @@ pub(super) struct GraphIdentity {
 pub(super) struct GraphCompletion {
     pub identity: GraphIdentity,
     pub sources: BTreeMap<SceneId, Arc<SceneInstanceSource>>,
-    pub result: Result<Arc<[ExpandedSceneInstance]>, String>,
-    pub pending: BTreeSet<SceneId>,
-    pub waiting: bool,
+    pub result: Result<Option<Arc<[ExpandedSceneInstance]>>, String>, // None 表示可达来源仍在等待。
+    pub blocked: BTreeMap<SceneId, SourceBlock>,
     pub root_references: Arc<[SceneInstancePlacement]>,
 }
 
-pub(super) enum SourceUpdate { Ready(Arc<SceneInstanceSource>), Pending, Unavailable }
+pub(super) enum SourceBlock { Pending, Failed(Arc<AssetLoadError>) }
+
+pub(super) enum SourceUpdate { Ready(Arc<SceneInstanceSource>), Blocked(SourceBlock), Unavailable }
+
+pub(super) struct ManifestLoadFailure {
+    pub id: AssetId<SceneManifestAsset>,
+    pub error: Arc<AssetLoadError>,
+    pub replaced: bool, // AssetMut 采用新值后，Bevy 仍保留该次 IO 失败的 LoadState。
+}
 
 #[derive(Resource, Default)]
 pub(super) struct SceneInstanceGraphWork {
     pub sources: BTreeMap<SceneId, Arc<SceneInstanceSource>>,
-    pub handles: BTreeMap<AssetId<crate::SceneManifestAsset>, SceneId>,
+    pub handles: BTreeMap<AssetId<SceneManifestAsset>, SceneId>,
+    pub manifest_failures: BTreeMap<SceneId, ManifestLoadFailure>,
     pub known_sources: BTreeSet<SceneId>,
     pub queued: BTreeSet<SceneId>,
     pub updates: BTreeMap<SceneId, SourceUpdate>,
-    pub pending: BTreeSet<SceneId>,
+    pub blocked: BTreeMap<SceneId, SourceBlock>,
     pub catalog_revision: Option<u64>,
     pub cursor: Option<SceneId>,
     pub scanning: bool,

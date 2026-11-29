@@ -189,7 +189,7 @@ fn continuous_pose_preview_publishes_complete_frames_but_rejects_changed_source_
         let result: Arc<[ExpandedSceneInstance]> = expand_scene_instances(&id("MAP-parent"), &frozen).unwrap().into();
         work.task = Some(AsyncComputeTaskPool::get().spawn(async move { GraphCompletion {
             identity: GraphIdentity { root: Some(id("MAP-parent")), revision: 5, author_revision: 1 },
-            sources: frozen, result: Ok(result), pending: default(), waiting: false, root_references: Arc::from([initial]) } }));
+            sources: frozen, result: Ok(Some(result)), blocked: default(), root_references: Arc::from([initial]) } }));
     }
     let await_task = |app: &mut App| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

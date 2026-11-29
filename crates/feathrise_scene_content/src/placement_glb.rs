@@ -26,7 +26,7 @@ const LIGHTS: &str = "KHR_lights_punctual";
 /// 运行时、作者保存与打包检查共享同一读法，旧工程仍可读取原摆放文档。
 pub fn read_scene_placements(bytes: &[u8], asset_path: &str) -> Result<ScenePlacementsAsset, String> {
     if !asset_path.ends_with(".glb") {
-        return serde_json::from_slice(bytes).map_err(|error| error.to_string());
+        return crate::authoring_io::parse_json_bytes(bytes).map_err(|error| error.to_string());
     }
     let (document, bin) = read_chunks(bytes)?;
     let nodes = array(&document, "nodes")?;

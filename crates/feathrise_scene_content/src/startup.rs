@@ -1,6 +1,6 @@
 //! 编辑器写入、SDK 启动和导出共同使用的工程启动场景文档。
 
-use crate::SceneId;
+use crate::{SceneId, authoring_io::parse_json_bytes};
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub const SCENE_STARTUP_FILE_NAME: &str = "startup.scene.json";
@@ -24,13 +24,13 @@ fn present_scene_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option
 }
 
 impl SceneStartup {
-    /// 编辑器、导出和独立启动直接解析同一份原文，重复键不能被中间值折叠。
+    /// 编辑器、导出和独立启动按公共 JSON 规则兼容 BOM，直接解析类型以识别重复键。
     pub fn parse(bytes: &[u8], project_id: &str) -> Result<Self, String> {
         if bytes.len() > MAX_SCENE_STARTUP_BYTES {
             return Err("启动设置超过64KiB上限".into());
         }
         let document: Self =
-            serde_json::from_slice(bytes).map_err(|error| format!("启动设置JSON无效：{error}"))?;
+            parse_json_bytes(bytes).map_err(|error| format!("启动设置JSON无效：{error}"))?;
         document.validate(project_id)?;
         Ok(document)
     }

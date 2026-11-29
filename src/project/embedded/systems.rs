@@ -48,12 +48,23 @@ pub(super) fn drive(world: &mut World) {
     let Some(mut runtime) = world.remove_non_send::<Runtime>() else {
         return;
     };
-    if runtime.failed || runtime.stopping {
+    if runtime.failed {
         world.insert_non_send(runtime);
         return;
     }
-    runtime.frames += 1;
-    let result = drive_inner(world, &mut runtime);
+    let result = if runtime.stopping {
+        Ok(())
+    } else {
+        runtime.frames += 1;
+        drive_inner(world, &mut runtime)
+    };
+    let result = result.and_then(|()| {
+        // 进入停止后只等待实际写完成，停用旧模式、来源和其他回执的发布。
+        if runtime.stopping && runtime.transport.poll_stop()? {
+            world.write_message(AppExit::Success);
+        }
+        Ok(())
+    });
     if let Err(error) = result {
         eprintln!("工程控制连接失败：{error}");
         let _ = runtime.transport.send(Message::Failure {
@@ -246,8 +257,6 @@ fn receive_control(
             runtime.native_result = None;
             runtime.window_return_requested = false;
             super::window::suspend_input(world, runtime);
-            runtime.transport.send(Message::Stopped)?;
-            world.write_message(AppExit::Success);
         }
         _ => return Err("工程端收到不属于宿主命令方向的消息".into()),
     }

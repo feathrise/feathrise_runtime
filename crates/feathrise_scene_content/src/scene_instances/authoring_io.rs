@@ -1,7 +1,7 @@
 //! 作者保存与删除的引用保护；完整文件遍历只能由已有的有界IO任务调用。
 
 use std::{collections::{BTreeMap, BTreeSet}, io::Read, path::Path, sync::Arc};
-use crate::{GENERATED_SCENE_ID_PREFIX, SCENE_SCHEMA_VERSION, SceneCatalogAsset, SceneManifestAsset, SceneId};
+use crate::{GENERATED_SCENE_ID_PREFIX, SceneCatalogAsset, SceneManifestAsset, SceneId};
 use super::{SceneInstanceSource, ExpandedSceneInstance, expand_scene_instances, MAX_EXPANDED_SCENE_INSTANCES};
 
 /// 读取前先限制字节数，并核对真实路径仍在资产根内，不信任清单里的文件夹文本。
@@ -14,18 +14,11 @@ fn read_manifest(root: &Path, relative: &str) -> Result<SceneManifestAsset, Stri
     std::fs::File::open(&path).map_err(|e| e.to_string())?.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_BYTES { return Err(format!("子场景清单{relative}超过8MiB预算")); }
-    serde_json::from_slice(&bytes).map_err(|e| format!("子场景清单{relative}格式错误：{e}"))
+    crate::authoring_io::parse_json_bytes(&bytes).map_err(|e| format!("子场景清单{relative}格式错误：{e}"))
 }
 
 fn source(manifest: &SceneManifestAsset) -> Result<Arc<SceneInstanceSource>, String> {
-    if manifest.schema_version != SCENE_SCHEMA_VERSION {
-        return Err(format!("场景{}清单需要版本 {SCENE_SCHEMA_VERSION}", manifest.id));
-    }
-    if !manifest.is_data_driven() {
-        return Err(format!("场景{}使用不支持的运行类型：{}", manifest.id, manifest.runtime_scene));
-    }
-    crate::validate_terrain_objects(manifest)?;
-    super::validate_scene_instances(&manifest.id, &manifest.subscenes)?;
+    manifest.validate_structure()?;
     Ok(Arc::new(SceneInstanceSource { terrains: manifest.terrains.clone(), scene_id: manifest.id.clone(), revision: 0, instances: manifest.subscenes.clone(),
         world_bounds: manifest.world_bounds().ok_or_else(|| format!("场景{}范围无效", manifest.id))? }))
 }

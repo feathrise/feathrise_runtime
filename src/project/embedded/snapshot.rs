@@ -4,7 +4,7 @@ use super::{
     SceneSnapshot,
     asset_overlay::{Files, ReadEvidence, valid_path},
 };
-use feathrise_scene_content::*;
+use feathrise_scene_content::{authoring_io::read_json_file, *};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) struct PreparedSnapshot {
@@ -60,9 +60,7 @@ pub(super) fn prepare(
     let mut files = snapshot.asset_overrides;
     // 未保存目录只存在内存，保留本工程其他场景条目和正式路径。读取/编码均在后台。
     let path = project.asset_root().join(SCENE_CATALOG_ASSET_PATH);
-    let mut catalog: SceneCatalogAsset =
-        serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    let mut catalog: SceneCatalogAsset = read_json_file(&path)?;
     let mut scene_motion = None;
     if let Some(entry) = catalog.scenes.iter_mut().find(|entry| entry.id == id) {
         // 作者摆放覆盖仍用内存 JSON；场景动画来自本工程磁盘目录中同场景同文件夹的主 GLB。
