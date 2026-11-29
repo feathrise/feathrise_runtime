@@ -428,8 +428,6 @@ mod tests {
     // 测试与生产类型同文件以访问私有uniform字段。
     use super::*; // 复用当前模块全部固定类型和构造器。
 
-    const TERRAIN_SURFACE_SHADER_SOURCE: &str = include_str!("shaders/terrain_surface.wesl"); // 测试直接读取生产Shader，不维护第二份索引采样算法。
-
     #[test] // 原生Blender地形必须跳过地表作者层，不能被中性回退覆盖成白色。
     fn passthrough_keeps_original_material_and_disables_layer_sampling() {
         // 无GPU构造合法类型句柄验证接口契约。
@@ -468,22 +466,17 @@ mod tests {
 
     #[test] // 动态四槽采样、三平面、法线和高度混合helper必须通过当前Bevy同版本Naga校验。
     fn indexed_surface_helpers_are_valid_wgsl() {
-        let helper_start = TERRAIN_SURFACE_SHADER_SOURCE
+        use super::super::wet_surface_test_support::{TERRAIN, preprocess, validate};
+
+        let helper_start = TERRAIN
             .find("struct TerrainSurfaceLayer")
             .expect("地表Shader必须保留公共类型起点");
-        let fragment_start = TERRAIN_SURFACE_SHADER_SOURCE
+        let fragment_start = TERRAIN
             .find("@fragment")
             .expect("地表Shader必须保留正式片元入口");
-        let validation_source = TERRAIN_SURFACE_SHADER_SOURCE[helper_start..fragment_start]
-            .replace("#{MATERIAL_BIND_GROUP}", "2"); // Bevy预处理只负责绑定组占位符，helper正文逐字使用生产源码。
-        let module = wgpu::naga::front::wgsl::parse_str(&validation_source)
-            .unwrap_or_else(|error| panic!("动态索引地表WGSL语法错误：{error}"));
-        wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|error| panic!("动态索引地表WGSL语义错误：{error}"));
+        // WESL 绑定组和条件编译经地表测试共用入口展开，再验证生产辅助函数。
+        let source = preprocess(&TERRAIN[helper_start..fragment_start], &[]);
+        validate(&source, "动态索引地表辅助函数");
     }
 
     #[test] // 八层uniform大小必须保持WebGPU对齐且不会随场景内容变化。

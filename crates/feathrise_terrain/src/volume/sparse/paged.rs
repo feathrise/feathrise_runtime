@@ -7,6 +7,7 @@ mod field_stream; // 原生体素按观察/玩家附近稀疏目录读取，工�
 pub use field_stream::{read_native_surface_fields,read_native_surface_fields_with_budget};
 pub use fields::{VolumeFieldReadPlan,VolumeFieldBytes,plan_surface_fields,read_surface_fields,decode_surface_fields};
 pub use fields::plan_surface_field_windows;
+pub use fields::volume_references_surface_preset;
 mod lod;
 mod residency;
 mod store;

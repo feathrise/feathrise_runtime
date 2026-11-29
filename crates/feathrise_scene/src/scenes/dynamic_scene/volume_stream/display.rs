@@ -172,8 +172,7 @@ pub(super) async fn build_volume_display_with_progress(
                         feathrise_environment::terrain_surface::build_volume_fields_with_puddles(
                             field_view.cell_size,
                             field_view
-                                .samples
-                                .values()
+                                .iter_samples() // 洞壁和顶面可共用一个格键，两面的作者字段都要进入显示表。
                                 .map(|s| (s.position, s.normal, s.surface.as_slice(), s.puddles)),
                         )?;
                     Ok((meshes, buffer))

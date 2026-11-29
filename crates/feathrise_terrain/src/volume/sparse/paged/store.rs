@@ -113,17 +113,37 @@ impl<'a> Store<'a> {
         minimum: [i32; 3],
         maximum: [i32; 3],
     ) -> Result<Vec<([i32; 3], Hash)>, String> {
-        let mut stack = vec![(root, 0u64, 16u32, [-1_048_576; 3], [1_048_575; 3])];
         let mut result = Vec::new();
-        while let Some((hash, prefix, depth, lo, hi)) = stack.pop() {
-            if hash == EMPTY || (0..3).any(|i| hi[i] < minimum[i] || lo[i] > maximum[i]) {
+        self.any_leaf(root, Some((minimum, maximum)), |store, position, hash| {
+            if !store.display_read && result.len() >= 32768 {
+                return Err("三维作者目录窗口超过32768块预算".into());
+            }
+            result.push((position, hash));
+            Ok(false)
+        })?;
+        Ok(result)
+    }
+
+    /// 局部读取和全树查询共用 Morton 深度优先索引，每次只把一个叶交给调用方。
+    pub(super) fn any_leaf(
+        &mut self,
+        root: Hash,
+        bounds: Option<([i32; 3], [i32; 3])>,
+        mut visit: impl FnMut(&mut Self, [i32; 3], Hash) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let mut stack = vec![(root, 16u32, [-1_048_576; 3], [1_048_575; 3])];
+        while let Some((hash, depth, lo, hi)) = stack.pop() {
+            if hash == EMPTY
+                || bounds.is_some_and(|(minimum, maximum)| {
+                    (0..3).any(|i| hi[i] < minimum[i] || lo[i] > maximum[i])
+                })
+            {
                 continue;
             }
             if depth == 0 {
-                if !self.display_read && result.len() >= 32768 {
-                    return Err("三维作者目录窗口超过32768块预算".into());
+                if visit(self, lo, hash)? {
+                    return Ok(true);
                 }
-                result.push((lo, hash));
                 continue;
             }
             let shift = (depth - 1) * 4;
@@ -146,10 +166,10 @@ impl<'a> Store<'a> {
                         b[axis] -= amount;
                     }
                 }
-                stack.push((child, prefix | ((slot as u64) << shift), depth - 1, a, b));
+                stack.push((child, depth - 1, a, b));
             }
         }
-        Ok(result)
+        Ok(false)
     }
     fn update(&mut self, root: Hash, key: u64, leaf: Hash, depth: usize) -> Result<Hash, String> {
         debug_assert!(!self.display_read, "显示读缓存不能承担写时复制事务");

@@ -312,10 +312,15 @@ pub(crate) fn observe_portal_data_events(
     author_preview: Option<crate::scenes::dynamic_scene::author_sources::TerrainAuthorRes<feathrise_scene_content::SceneAuthorPreview>>,
     terrain:(Option<Res<feathrise_scene_content::SceneInstanceGraph>>,Option<Res<crate::SubsceneRuntimeStatus>>),
 ) {
-    let manifest_changed = manifest_events.read().next().is_some(); // 各自消费事件，避免短路后把其他类型积压到下一帧。
-    let portals_changed = portal_events.read().next().is_some();
-    let boundaries_changed = boundary_events.read().next().is_some();
-    let data_changed = manifest_changed || portals_changed || boundaries_changed; // 区域边界换代时同批重新推导全部传送箭头。
+    let data_changed = manifest_events.read().next().is_some()
+        || portal_events.read().next().is_some()
+        || boundary_events.read().next().is_some();
+    if data_changed {
+        // 一次重建读取三类最新资产，整批确认通知，避免子场景日志在后续帧重建同一版本。
+        manifest_events.clear();
+        portal_events.clear();
+        boundary_events.clear();
+    }
     let registry_changed = registry
         .as_deref()
         .is_some_and(|registry| registry.revision != state.catalog_revision);
@@ -548,6 +553,53 @@ mod tests {
         app.update();
         assert!(app.world().resource::<InstanceResourceTable<ScenePortalRuntimeState>>()
             .values[&instance].dirty);
+    }
+
+    #[test]
+    fn scoped_portal_events_invalidate_once_and_keep_later_changes() {
+        use feathrise_scene_core::residency::{
+            InstanceResourceTable, SceneInstanceContextAppExt, SceneRuntimeScope,
+            install_instance_asset_journal,
+        };
+
+        let mut app = App::new();
+        app.init_instance_resource::<ScenePortalRuntimeState>()
+            .add_message::<AssetEvent<SceneManifestAsset>>()
+            .add_message::<AssetEvent<ScenePortalsAsset>>()
+            .add_message::<AssetEvent<SceneBoundariesAsset>>()
+            .add_systems(Update, observe_portal_data_events);
+        install_instance_asset_journal::<SceneManifestAsset>(&mut app);
+        install_instance_asset_journal::<ScenePortalsAsset>(&mut app);
+        install_instance_asset_journal::<SceneBoundariesAsset>(&mut app);
+        let instance = app.world_mut().spawn_empty().id();
+        app.insert_resource(SceneRuntimeScope { instance: Some(instance), ..default() });
+        let take_dirty = |app: &mut App| {
+            let mut table = app.world_mut().resource_mut::<InstanceResourceTable<ScenePortalRuntimeState>>();
+            std::mem::take(&mut table.values.entry(instance).or_default().dirty)
+        };
+        take_dirty(&mut app);
+
+        // 同批可能同时含另一场景的退役通知、当前清单新代次及传送和边界修改。
+        let manifest = AssetId::Uuid {
+            uuid: bevy::asset::uuid::uuid!("a9b4fc5e-563b-4ba7-9f08-bdf72bd58d7e"),
+        };
+        let world = app.world_mut();
+        world.write_message(AssetEvent::<SceneManifestAsset>::Removed { id: AssetId::default() });
+        world.write_message(AssetEvent::<SceneManifestAsset>::Modified { id: manifest });
+        world.write_message(AssetEvent::<ScenePortalsAsset>::Modified { id: AssetId::default() });
+        world.write_message(AssetEvent::<SceneBoundariesAsset>::Modified { id: AssetId::default() });
+        app.update();
+        assert!(take_dirty(&mut app));
+
+        // 轮转日志在原消息过期后仍存在，已消费的通知不能再次唤醒同一张传送图。
+        app.update();
+        assert!(!take_dirty(&mut app));
+
+        app.world_mut().write_message(AssetEvent::<SceneBoundariesAsset>::Modified { id: AssetId::default() });
+        app.update();
+        assert!(take_dirty(&mut app));
+        app.update();
+        assert!(!take_dirty(&mut app));
     }
 
     #[test]

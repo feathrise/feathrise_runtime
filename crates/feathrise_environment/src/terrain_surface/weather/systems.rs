@@ -80,10 +80,9 @@ fn upload_surface_weather(
         return;
     } // 无变化时不触发RenderAsset提取或上传。
     if let Some(mut buffer) = buffers.get_mut(surface_weather_buffer_handle().id()) {
-        // 固定句柄直接定位。
-        if let Some([weather]) = buffer.cast_slice_mut::<SurfaceWeatherGpu>() {
-            *weather = *state; // 固定64字节原位更新，GPU缓冲由Bevy复用。
-        }
+        // RenderApp 提取会移走 CPU 数据。变化后写入完整的 64 字节，继续复用 GPU 缓冲。
+        buffer.clear();
+        buffer.extend_from_slice(std::slice::from_ref(&*state));
     } // 资源被宿主卸载时安全跳过。
 } // 完成共享天气上传。
 
@@ -164,15 +163,14 @@ mod tests {
             .weather
             .x = 0.5; // 模拟宿主收到真实湿润变化。
         app.update(); // 正式上传系统应消费变化。
+        let buffer = app.world()
+            .resource::<Assets<ShaderBuffer>>()
+            .get(surface_weather_buffer_handle().id())
+            .unwrap();
+        assert_eq!(buffer.buffer_size(), 64);
         assert_eq!(
-            app.world()
-                .resource::<Assets<ShaderBuffer>>()
-                .get(surface_weather_buffer_handle().id())
-                .unwrap()
-                .cast_slice::<u8>()
-                .unwrap()
-                .len(),
-            64
+            buffer.cast_slice::<SurfaceWeatherGpu>().unwrap(),
+            &[*app.world().resource::<SurfaceWeatherGpu>()]
         ); // 只产生一次固定64字节包。
     } // 完成暂停上传回归。
 } // 完成共享资源测试。

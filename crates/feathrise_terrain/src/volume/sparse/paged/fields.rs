@@ -151,6 +151,17 @@ struct Block {
     additional_samples: BTreeMap<u16, Vec<VolumeFieldSample>>,
 }
 
+impl Block {
+    fn indexed_samples(&self) -> impl Iterator<Item = (u16, &VolumeFieldSample)> {
+        self.samples
+            .iter()
+            .map(|(&index, sample)| (index, sample))
+            .chain(self.additional_samples.iter().flat_map(|(&index, samples)| {
+                samples.iter().map(move |sample| (index, sample))
+            }))
+    }
+}
+
 /// IO冻结的局部作者块；计算worker只操作这些值，不能在密集投射循环中访问磁盘。
 pub struct VolumeFieldWindow {
     blocks: BTreeMap<[i32; 3], Vec<u8>>,
@@ -224,12 +235,12 @@ pub fn load_field_window(
     Ok(VolumeFieldWindow { blocks })
 }
 
-fn decode(bytes: &[u8]) -> Result<Block, String> {
+fn decode(bytes: &[u8], block_position: [i32; 3], cell_size: f32) -> Result<Block, String> {
     if bytes.len() > MAX_FIELD_BYTES || !(bytes.starts_with(b"VFS1") || bytes.starts_with(b"VFS2")) {
         return Err("三维表面作者块格式或预算无效".into());
     }
     let block: Block = serde_json::from_slice(&bytes[4..]).map_err(|e| e.to_string())?;
-    for (&index, value) in block.samples.iter().chain(block.additional_samples.iter().flat_map(|(index, values)| values.iter().map(move |value| (index, value)))) {
+    for (index, value) in block.indexed_samples() {
         if index >= 32768
             || !Vec3::from_array(value.position).is_finite()
             || !Vec3::from_array(value.normal).is_normalized()
@@ -262,6 +273,14 @@ fn decode(bytes: &[u8]) -> Result<Block, String> {
                 .any(|(id, w)| id.is_empty() || id.len() > 256 || *w == 0)
         {
             return Err("三维表面作者样本无效".into());
+        }
+        // 预览、编辑与引用检查使用同一格点身份，错放的样本不能参加任何采用。
+        let cell = (Vec3::from_array(value.position) / cell_size)
+            .round()
+            .as_ivec3()
+            .to_array();
+        if address(cell) != (block_position, index) {
+            return Err("三维作者样本与格坐标不一致".into());
         }
     }
     Ok(block)
@@ -404,29 +423,21 @@ pub fn decode_surface_fields(
         snapshot.base_heights.insert(p, heights);
     }
     for (p, raw) in bytes.fields {
-        let decoded = decode(&raw)?;
-        for (index, value) in decoded.samples.into_iter().map(|(index, value)| (index, vec![value]))
-            .chain(decoded.additional_samples) {
+        let decoded = decode(&raw, p, volume.cell_size)?;
+        let additional = decoded.additional_samples.into_iter().flat_map(|(index, samples)| {
+            samples.into_iter().map(move |sample| (index, sample))
+        });
+        for (index, value) in decoded.samples.into_iter().chain(additional) {
             let local = [
                 i32::from(index % 32),
                 i32::from(index / 32 % 32),
                 i32::from(index / 1024),
             ];
             let cell = std::array::from_fn(|i| p[i] * 32 + local[i]);
-            for value in value {
-            if (Vec3::from_array(value.position) / volume.cell_size)
-                .round()
-                .as_ivec3()
-                .to_array()
-                != cell
-            {
-                return Err("三维作者样本与格坐标不一致".into());
-            }
             if let std::collections::btree_map::Entry::Vacant(entry) = snapshot.samples.entry(cell) {
                 entry.insert(value);
             } else {
                 snapshot.additional_samples.entry(cell).or_default().push(value);
-            }
             }
         }
     }
@@ -442,6 +453,23 @@ pub fn load_surface_fields(
         volume,
         read_surface_fields(root, volume, plan_surface_fields(volume, positions, &[], 0))?,
     )
+}
+
+/// 后台预检从 `objects` 对象库逐叶核对整个作者字段根，命中规范 ID 或历史别名立即返回。
+/// 已访问的缺失或损坏对象返回错误；只有完整扫描无引用才返回 `false`。
+pub fn volume_references_surface_preset(
+    objects: &Path,
+    volume: &PagedVolume,
+    mut matches_preset: impl FnMut(&str) -> bool,
+) -> Result<bool, String> {
+    volume.validate()?;
+    Store::display(objects).any_leaf(volume.fields, None, |store, position, hash| {
+        let bytes = store.read(hash, MAX_FIELD_BYTES)?;
+        let block = decode(&bytes, position, volume.cell_size)?;
+        Ok(block.indexed_samples().any(|(_, sample)| {
+            sample.surface.iter().any(|(id, _)| matches_preset(id))
+        }))
+    })
 }
 
 fn paint_weights(
@@ -502,7 +530,7 @@ pub fn prepare_field_paint(
                 if raw.is_empty() {
                     Block::default()
                 } else {
-                    decode(&raw)?
+                    decode(&raw, key, previous.cell_size)?
                 },
             ))
         })

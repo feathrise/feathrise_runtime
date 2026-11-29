@@ -7,8 +7,8 @@ mod images; // 统一图片加载设置与完整失败/就绪判定。
 mod material; // 声明八层权重PBR扩展、描述符和材质构造逻辑。
 mod volume; // 三维作者材质的稳定ID解析和渲染属性派生。
 pub use volume::{
-    build_volume_field_buffer, build_volume_fields_with_puddles, build_volume_lookup,
-    build_volume_surface_mesh, volume_surface_key,
+    build_volume_field_buffer, build_volume_fields_with_budget, build_volume_fields_with_puddles,
+    build_volume_lookup, build_volume_surface_mesh, volume_surface_key,
 };
 mod render; // 注册材质插件并发布上一完整RenderApp帧的就绪证据。
 mod instance_render; // 子场景候选按实例地址和世代取得独立GPU证据，父图摘要保持隔离。

@@ -35,6 +35,19 @@ fn down(app: &mut App, window: Entity, target: Entity, button: PointerButton) {
 }
 
 #[test]
+fn interaction_sync_is_ordered_after_mouse_input_updates() {
+    use bevy::{ecs::schedule::Schedules, input::InputPlugin};
+
+    let mut app = App::new();
+    app.add_plugins((InputPlugin, UiInteractionPlugin));
+    let schedules = app.world().resource::<Schedules>();
+    let graph = schedules.get(PreUpdate).unwrap().graph();
+    let input = graph.system_sets.get_key(InputSystems.intern()).unwrap();
+    let sync = graph.system_sets.get_key(UiInteractionSystems::Sync.intern()).unwrap();
+    assert!(graph.dependency().graph().contains_edge(input.into(), sync.into()));
+}
+
+#[test]
 fn modern_sources_preserve_left_only_state_and_removed_pressed_edge() {
     let (mut app, window, target) = fixture();
     app.update();

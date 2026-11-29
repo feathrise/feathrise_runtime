@@ -459,12 +459,40 @@ fn volume_stream_real_saved_root_keeps_far_geometry_and_switches_after_joint_ado
         |_| Ok(0.07),
     )
     .unwrap();
-    let source = write_delta(
+    let mut source = write_delta(
         &objects,
         &PagedVolume::new(0.125).unwrap(),
         prepare_delta(None, &data).unwrap(),
     )
     .unwrap();
+    // 经正式笔触和不可变对象库写出同格的两面，专门核对旧流送路径的字段交接。
+    for (height, normal, id) in [
+        (0., Vec3::Y, "upper-rock"),
+        (-0.05, Vec3::NEG_Y, "lower-rock"),
+    ] {
+        let point = [4., height, 4.];
+        let brush = VolumeFieldBrush {
+            channel: VolumeFieldChannel::Surface,
+            id: id.into(),
+            from: point,
+            to: point,
+            normal: normal.to_array(),
+            radius: 0.1,
+            strength: 1.,
+            flow_exposure: 0.,
+            erase: false,
+            source_to_world: Mat3::IDENTITY,
+        };
+        let window = load_field_window(&objects, &source, &brush).unwrap();
+        let delta = prepare_field_paint(window, &source, &brush, |point, direction, maximum| {
+            let distance = (height - point.y) / direction.y;
+            (0.0..=maximum)
+                .contains(&distance)
+                .then_some((point + direction * distance, normal))
+        })
+        .unwrap();
+        source = write_field_paint(&objects, &source, delta).unwrap();
+    }
     let bytes = encode_paged_volume(&source).unwrap();
     let hash: String = sha2::Sha256::digest(&bytes)
         .iter()
@@ -486,6 +514,16 @@ fn volume_stream_real_saved_root_keeps_far_geometry_and_switches_after_joint_ado
     let built = bevy::tasks::block_on(jobs::build_at(&temp.0, id.clone())).unwrap();
     assert!(built.meshes.iter().map(Mesh::count_vertices).sum::<usize>() > 3);
     assert_eq!(built.record.asset_path, id.record.asset_path);
+    assert_eq!(built.fields.0.samples_at(&[32, 0, 32]).count(), 2);
+    {
+        let buffer = built.fields.1.lock().unwrap();
+        let words = buffer.as_ref().unwrap().cast_slice::<u32>().unwrap();
+        let slots = words[4..].chunks_exact(20); // 首个 uvec4 为表头，每个格槽占五个 uvec4。
+        for id in ["upper-rock", "lower-rock"] {
+            let key = feathrise_environment::terrain_surface::volume_surface_key(id);
+            assert!(slots.clone().any(|slot| slot[..4] == [32, 0, 32, 1] && slot[12] == key));
+        }
+    }
     app.world_mut()
         .resource_mut::<TerrainVolumeStreamControl>()
         .draft = Some((id.scene_id.clone(), id.record.clone()));

@@ -3,6 +3,7 @@
 use crate::{UiInteraction, UiInteractionSystems, components::UiInteractionCancelled, resources::UiInteractionTargets};
 use bevy::{
     ecs::entity::EntityHashSet,
+    input::InputSystems,
     picking::{
         events::{PointerCancel, PointerPress, PointerRelease},
         hover::{HoverMap, Hovered},
@@ -19,7 +20,11 @@ pub struct UiInteractionPlugin;
 impl Plugin for UiInteractionPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<UiInteractionTargets>()
-            .configure_sets(PreUpdate, UiInteractionSystems::Sync.after(PickingSystems::Last))
+            .configure_sets(
+                PreUpdate,
+                // 按钮捕获需要同时读取本帧的鼠标边沿和拾取结果。
+                UiInteractionSystems::Sync.after(InputSystems).after(PickingSystems::Last),
+            )
             .add_observer(press)
             .add_observer(release)
             .add_observer(cancel)

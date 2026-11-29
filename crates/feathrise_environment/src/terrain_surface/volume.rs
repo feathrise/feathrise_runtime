@@ -8,6 +8,7 @@ use bevy::{
 use std::collections::{BTreeMap, HashMap};
 pub const VOLUME_SOIL_KEY: u32 = 0x00fffffe;
 pub const VOLUME_ROCK_KEY: u32 = 0x00ffffff;
+const VOLUME_FIELD_PROBES: u32 = 8; // 与 terrain_surface.wesl 的片元查找范围一致。
 
 /// 三维笔触按原始格坐标查询，不能依赖LOD网格保留下来的顶点。
 /// 表项为五个uvec4：格键、真实位置、法线、稳定材质键、权重；最多八次探测。
@@ -22,6 +23,16 @@ pub fn build_volume_fields_with_puddles<'a>(
     step: f32,
     samples: impl Iterator<Item = ([f32; 3], [f32; 3], &'a [(String, u8)], u8)>,
 ) -> Result<ShaderBuffer, String> {
+    build_volume_fields_with_budget(step, samples, usize::MAX)?
+        .ok_or_else(|| "三维材质表字节数超出本机寻址范围".into())
+}
+
+/// 按调用方已有的 GPU 登记额度构表，`Ok(None)` 表示应缩小驻留窗口后重取。
+pub fn build_volume_fields_with_budget<'a>(
+    step: f32,
+    samples: impl Iterator<Item = ([f32; 3], [f32; 3], &'a [(String, u8)], u8)>,
+    max_bytes: usize,
+) -> Result<Option<ShaderBuffer>, String> {
     if !step.is_finite() || step <= 0.0 {
         return Err("三维材质作者格距无效".into());
     }
@@ -56,46 +67,56 @@ pub fn build_volume_fields_with_puddles<'a>(
         .checked_mul(2)
         .and_then(usize::checked_next_power_of_two)
         .ok_or("三维材质表容量溢出")?;
+    // 先试排槽位，临时内存只随实际记录增长。扩表冲突时不反复申请和清零整张 GPU 表。
+    let mut slots = HashMap::<u32, &[UVec4; 5]>::new();
+    slots
+        .try_reserve(values.len())
+        .map_err(|e| format!("三维材质索引内存分配失败：{e}"))?;
     loop {
         let rows = capacity
             .checked_mul(5)
             .and_then(|n| n.checked_add(1))
             .filter(|n| *n <= u32::MAX as usize)
             .ok_or("三维材质表超出32位Shader寻址格式")?;
-        for seed in 0..16u32 {
-            // 由实际CPU分配和设备storage-binding能力决定可用容量，取消旧8MiB内容总门。
+        if rows > max_bytes / std::mem::size_of::<UVec4>() {
+            return Ok(None);
+        }
+        let mask = capacity as u32 - 1;
+        'seeds: for seed in 0..16u32 {
+            slots.clear();
+            for value in &values {
+                let cell = value[0];
+                let base = (cell.x.wrapping_mul(73856093)
+                    ^ cell.y.wrapping_mul(19349663)
+                    ^ cell.z.wrapping_mul(83492791)
+                    ^ seed)
+                    & mask;
+                let probes = || (0..VOLUME_FIELD_PROBES).map(|probe| (base + probe) & mask);
+                let Some(slot) = probes().find(|slot| !slots.contains_key(slot)) else {
+                    // 同格记录的起点始终相同，增加种子或容量也不能容纳第九条。
+                    if probes().all(|slot| slots[&slot][0] == cell) {
+                        return Err(format!(
+                            "三维材质格 ({}, {}, {}) 的记录超过着色器八次探测范围",
+                            cell.x as i32, cell.y as i32, cell.z as i32,
+                        ));
+                    }
+                    continue 'seeds;
+                };
+                slots.insert(slot, value);
+            }
             let mut table = Vec::new();
             table
                 .try_reserve_exact(rows)
                 .map_err(|e| format!("三维材质表内存分配失败：{e}"))?;
             table.resize(rows, UVec4::ZERO);
-            table[0] = UVec4::new(capacity as u32 - 1, seed, 0, 0);
-            let mut valid = true;
-            for value in &values {
-                let base = (value[0].x.wrapping_mul(73856093)
-                    ^ value[0].y.wrapping_mul(19349663)
-                    ^ value[0].z.wrapping_mul(83492791)
-                    ^ seed)
-                    & (capacity as u32 - 1);
-                let mut placed = false;
-                for probe in 0..8 {
-                    let offset = 1 + (((base + probe) & (capacity as u32 - 1)) as usize) * 5;
-                    if table[offset].w == 0 {
-                        table[offset..offset + 5].copy_from_slice(value);
-                        placed = true;
-                        break;
-                    }
-                }
-                if !placed {
-                    valid = false;
-                    break;
-                }
+            table[0] = UVec4::new(mask, seed, 0, 0);
+            for (&slot, value) in &slots {
+                let offset = 1 + slot as usize * 5;
+                table[offset..offset + 5].copy_from_slice(*value);
             }
-            if valid {
-                let mut buffer = ShaderBuffer::from(table);
-                buffer.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
-                return Ok(buffer); // 完成字节只移交渲染世界，避免提取时克隆完整作者表。
-            }
+            let mut buffer = ShaderBuffer::from(table);
+            buffer.asset_usage = RenderAssetUsages::RENDER_WORLD;
+            return Ok(Some(buffer)); // 完成字节只移交渲染世界，避免提取时克隆完整作者表。
         }
         capacity = capacity.checked_mul(2).ok_or("三维材质表容量溢出")?;
     }
@@ -104,6 +125,51 @@ pub fn build_volume_fields_with_puddles<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_cell_paint_and_puddles_cannot_exceed_the_shader_probe_window() {
+        let paint = [("cave-rock".into(), 255)];
+        let samples = (0..VOLUME_FIELD_PROBES).map(|i| {
+            (
+                [1. + i as f32 / 32., -4., 1.],
+                Vec3::Y.to_array(),
+                paint.as_slice(),
+                0,
+            )
+        });
+        build_volume_fields_with_puddles(1., samples.clone()).unwrap();
+
+        let puddle = ([1., -4.1, 1.], Vec3::NEG_Y.to_array(), &[][..], 128);
+        let error = build_volume_fields_with_puddles(1., samples.chain([puddle]))
+            .err()
+            .expect("同格第九条记录必须拒绝整个缓冲");
+        assert!(error.contains("三维材质格 (1, -4, 1) 的记录超过着色器八次探测范围"));
+    }
+
+    #[test]
+    fn colliding_cells_grow_only_within_the_existing_upload_budget() {
+        let paint = [("cave-rock".into(), 255)];
+        // 九个不同格在32槽表共享同一起点，64槽表把它们分入两个起点。
+        let samples = (0..9).map(|i| {
+            (
+                [32. * i as f32, 0., 0.],
+                Vec3::Y.to_array(),
+                paint.as_slice(),
+                0,
+            )
+        });
+        let expanded_bytes = (1 + 64 * 5) * std::mem::size_of::<UVec4>();
+        assert!(
+            build_volume_fields_with_budget(1., samples.clone(), expanded_bytes - 1)
+                .unwrap()
+                .is_none()
+        );
+        let buffer = build_volume_fields_with_budget(1., samples, expanded_bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(buffer.cast_slice::<u8>().unwrap().len(), expanded_bytes);
+    }
+
     #[test]
     fn volume_material_table_can_grow_beyond_legacy_eight_mebibyte_total() {
         let paint = vec![("cave-rock".into(), 255)];

@@ -292,7 +292,7 @@ async fn load_fields(
     scale: Vec3,
     lease: &Arc<VoxelWorkLease>,
 ) -> Result<(crate::VolumeSurfaceFields, bool), String> {
-    let (mut snapshot, limited) = if let Some(path) = &index.source.surface_fields_path {
+    if let Some(path) = &index.source.surface_fields_path {
         let path = feathrise_scene_content::authoring_io::safe_content_path(root, path)?;
         let file = std::fs::File::open(&path)
             .map_err(|error| format!("读取体素三维字段版本失败：{error}"))?;
@@ -330,66 +330,39 @@ async fn load_fields(
             let credit = lease.clone();
             let digest = index.digest;
             let top = index.source.max[1];
-            let (snapshot, buffer) = AsyncComputeTaskPool::get()
+            let fields = AsyncComputeTaskPool::get()
                 .spawn(async move {
                     let _credit = credit;
                     let snapshot =
                         decode_surface_fields(&volume, bytes)?.with_native_geometry(digest, top);
-                    let buffer = field_buffer(&snapshot)?;
-                    Ok::<_, String>((snapshot, buffer))
+                    build_surface_fields(snapshot)
                 })
                 .await?;
-            if buffer.cast_slice::<u8>().map_or(0, <[u8]>::len)
-                <= crate::shared::large_scene::MAX_TERRAIN_GPU_UPLOAD_BYTES_PER_FRAME
-            {
-                return Ok((
-                    crate::VolumeSurfaceFields(
-                        Arc::new(snapshot),
-                        Arc::new(std::sync::Mutex::new(Some(buffer))),
-                    ),
-                    limited || reduced,
-                ));
+            if let Some(fields) = fields {
+                return Ok((fields, limited || reduced));
             }
-            let credit = lease.clone();
-            AsyncComputeTaskPool::get()
-                .spawn(async move {
-                    let _credit = credit;
-                    drop(snapshot);
-                    drop(buffer);
-                })
-                .await;
             if maximum == 2 * 1024 * 1024 {
                 return Err("单个字段叶超过GPU固定格式信用".into());
             }
             maximum /= 2;
             reduced = true; // 8→4→2MiB，只缩小本次附近驻留，原作者根完全保留。
         }
-    } else {
-        (
-            VolumeFieldSnapshot::empty(index.source.cell_size_meters),
-            false,
-        )
-    };
-    snapshot = snapshot.with_native_geometry(index.digest, index.source.max[1]);
+    }
+    let snapshot = VolumeFieldSnapshot::empty(index.source.cell_size_meters)
+        .with_native_geometry(index.digest, index.source.max[1]);
     let credit = lease.clone();
     AsyncComputeTaskPool::get()
         .spawn(async move {
             let _credit = credit;
-            let buffer = field_buffer(&snapshot)?;
-            Ok((
-                crate::VolumeSurfaceFields(
-                    Arc::new(snapshot),
-                    Arc::new(std::sync::Mutex::new(Some(buffer))),
-                ),
-                limited,
-            ))
+            let fields = build_surface_fields(snapshot)?.ok_or("空三维材质表超过GPU登记预算")?;
+            Ok((fields, false))
         })
         .await
 }
-fn field_buffer(
-    snapshot: &VolumeFieldSnapshot,
-) -> Result<bevy::render::storage::ShaderBuffer, String> {
-    feathrise_environment::terrain_surface::build_volume_fields_with_puddles(
+fn build_surface_fields(
+    snapshot: VolumeFieldSnapshot,
+) -> Result<Option<crate::VolumeSurfaceFields>, String> {
+    let buffer = feathrise_environment::terrain_surface::build_volume_fields_with_budget(
         snapshot.cell_size,
         snapshot.iter_samples().map(|sample| {
             (
@@ -399,7 +372,15 @@ fn field_buffer(
                 sample.puddles,
             )
         }),
-    )
+        crate::shared::large_scene::MAX_TERRAIN_GPU_UPLOAD_BYTES_PER_FRAME,
+    )?;
+    // 超过登记额度的快照在当前 worker 释放，再按原有较小窗口重取。
+    Ok(buffer.map(|buffer| {
+        crate::VolumeSurfaceFields(
+            Arc::new(snapshot),
+            Arc::new(std::sync::Mutex::new(Some(buffer))),
+        )
+    }))
 }
 
 #[cfg(test)]

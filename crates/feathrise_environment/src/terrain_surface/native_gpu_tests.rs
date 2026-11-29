@@ -42,11 +42,11 @@ fn write_native_weights(offset: u32, value: mat2x4<f32>) {
 }
 @compute @workgroup_size(1) fn verify_native_fields() {
     let painted=volume_paint_at(vec3<f32>(-1.0,0.5,2.0),vec3<f32>(0.0,1.0,0.0));
-    let back=volume_paint_at(vec3<f32>(-1.0,0.5,2.0),vec3<f32>(0.0,-1.0,0.0));
+    let side=volume_paint_at(vec3<f32>(-1.0,0.5,2.0),vec3<f32>(1.0,0.0,0.0));
     let far=volume_paint_at(vec3<f32>(1000.0),vec3<f32>(0.0,1.0,0.0));
     native_results[0]=painted.keys.x; native_results[1]=painted.weights.x;
     native_results[2]=painted.puddles; native_results[3]=select(0.0,1.0,painted.found);
-    native_results[4]=back.puddles; native_results[5]=select(0.0,1.0,back.found);
+    native_results[4]=side.puddles; native_results[5]=select(0.0,1.0,side.found);
     native_results[6]=far.puddles; native_results[7]=select(0.0,1.0,far.found);
     let base=IndexedSurfaceWeights(vec4<u32>(10u,11u,12u,13u),vec4<f32>(0.125,0.125,0.25,0.5));
     let keys=vec4<f32>(TEST_KEY_20,TEST_KEY_21,TEST_KEY_22,TEST_KEY_23);
@@ -77,6 +77,12 @@ fn write_native_weights(offset: u32, value: mat2x4<f32>) {
     write_native_merge(112u,sample_indexed_surface_weights(vec2<f32>(0.375,0.625),vec2<f32>(0.0),vec2<f32>(0.0)));
     write_native_merge(120u,sample_indexed_surface_weights(vec2<f32>(-0.1,0.5),vec2<f32>(0.0),vec2<f32>(0.0)));
     verify_native_blends();
+    let lower=volume_paint_at(vec3<f32>(-1.0,0.475,2.0),vec3<f32>(0.0,-1.0,0.0));
+    let nearer=volume_paint_at(vec3<f32>(-1.0,0.55,2.0),vec3<f32>(0.0,1.0,0.0));
+    native_results[156]=lower.keys.x; native_results[157]=lower.weights.x;
+    native_results[158]=lower.puddles; native_results[159]=select(0.0,1.0,lower.found);
+    native_results[160]=nearer.keys.x; native_results[161]=nearer.weights.x;
+    native_results[162]=nearer.puddles; native_results[163]=select(0.0,1.0,nearer.found);
 }
 @compute @workgroup_size(1) fn verify_native_indexed_duplicates() {
     write_native_merge(128u,sample_indexed_surface_weights(vec2<f32>(0.5),vec2<f32>(0.0),vec2<f32>(0.0)));
@@ -228,9 +234,16 @@ fn native_surface_gpu_pipeline_and_field_queries() {
         cache: None,
     });
     let paint = vec![("native-soil".to_owned(), 192)];
+    let lower = vec![("native-ceiling".to_owned(), 96)];
+    let nearer = vec![("native-upper".to_owned(), 128)];
     let bytes = super::build_volume_fields_with_puddles(
         0.25,
-        std::iter::once(([-1., 0.5, 2.], [0., 1., 0.], paint.as_slice(), 191)),
+        [
+            ([-1., 0.5, 2.], [0., 1., 0.], paint.as_slice(), 191),
+            ([-1., 0.475, 2.], [0., -1., 0.], lower.as_slice(), 64),
+            ([-1., 0.55, 2.], [0., 1., 0.], nearer.as_slice(), 127),
+        ]
+        .into_iter(), // 三笔落在同一作者格，首条与后两条分别测试朝向筛选及同向最近距离。
     )
     .unwrap();
     let bytes = bytes.cast_slice::<u8>().unwrap();
@@ -262,7 +275,7 @@ fn native_surface_gpu_pipeline_and_field_queries() {
         contents: &lookup_bytes,
         usage: wgpu::BufferUsages::STORAGE,
     });
-    let result_size = 156 * 4; // 字段、四槽/八层、真实纹素及两组颜色/PBR/法线混合。
+    let result_size = 164 * 4; // 包含同格不同朝向和同向最近样本的回读。
     let output = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("native_field_results"),
         size: result_size,
@@ -368,7 +381,7 @@ fn native_surface_gpu_pipeline_and_field_queries() {
     assert!((values[1] - 192.0 / 255.0).abs() < 0.00001);
     assert!((values[2] - 191.0 / 255.0).abs() < 0.00001);
     assert_eq!(values[3], 1.0); // 负格坐标必须命中真实三维笔触。
-    assert_eq!(&values[4..8], &[0.; 4]); // 同XZ倒扣面和窗口外不能借用顶面材质或水坑。
+    assert_eq!(&values[4..8], &[0.; 4]); // 未涂绘的侧面和窗口外均不能借用顶面材质或水坑。
     // 直接校验生产查询数值，不在CPU测试侧复制候选去重/排序算法。
     for (case, (indices, weights)) in [
         ([13., 23., 12., 22.], [0.25, 0.25, 0.125, 0.125]),
@@ -408,6 +421,19 @@ fn native_surface_gpu_pipeline_and_field_queries() {
     }
     indexed::assert_queries(&values);
     blend::assert_queries(&values);
+    for (offset, (id, weight, puddles)) in [
+        ("native-ceiling", 96.0 / 255.0, 64.0 / 255.0),
+        ("native-upper", 128.0 / 255.0, 127.0 / 255.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let offset = 156 + offset * 4;
+        assert_eq!(values[offset + 3], 1.0, "GPU 未找到同格表面 {id}");
+        assert_eq!(values[offset], super::volume_surface_key(id) as f32);
+        assert!((values[offset + 1] - weight).abs() < 0.00001);
+        assert!((values[offset + 2] - puddles).abs() < 0.00001);
+    }
     drop(bytes);
     readback.unmap();
     eprintln!(

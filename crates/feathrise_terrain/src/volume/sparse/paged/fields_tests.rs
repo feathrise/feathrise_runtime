@@ -1,4 +1,4 @@
-//! 三维材质/种植持久根、方向隔离、擦除和窗口读取的行为回归。
+//! 三维材质/种植持久根、方向隔离、擦除、窗口读取和引用检查的行为回归。
 use super::super::tests::Temp;
 use super::*;
 fn brush(channel: VolumeFieldChannel, id: &str) -> VolumeFieldBrush {
@@ -55,6 +55,121 @@ fn paint(root: &Path, source: &PagedVolume, brush: &VolumeFieldBrush) -> PagedVo
     let input = load_field_window(root, source, brush).unwrap();
     let delta = prepare_field_paint(input, source, brush, plane).unwrap();
     write_field_paint(root, source, delta).unwrap()
+}
+
+fn reference_sample(position: [f32; 3], surface: &str) -> VolumeFieldSample {
+    VolumeFieldSample {
+        position,
+        normal: Vec3::Y.to_array(),
+        surface: vec![(surface.into(), 255)],
+        vegetation: Vec::new(),
+        puddles: 0,
+    }
+}
+
+#[test]
+fn volume_surface_reference_scans_all_leaves_and_both_sample_kinds() {
+    let temp = Temp::new();
+    let mut volume = PagedVolume::new(0.25).unwrap();
+    let mut store = Store::new(&temp.0);
+    for x in -159..=0 {
+        let position = [x as f32 * volume.extent(), 0., 0.];
+        let top_id = if x == -159 { "remote-top" } else { "old-ground" };
+        let mut top = reference_sample(position, top_id);
+        top.vegetation = vec![("plant-only".into(), 255)];
+        let mut block = Block::default();
+        block.samples.insert(0, top);
+        if x == -159 {
+            // 远端同格反面独占该预设，附近窗口和只读主样本的查询都无法命中。
+            let mut underside = reference_sample([position[0], -0.05, 0.], "far-surface");
+            underside.normal = Vec3::NEG_Y.to_array();
+            block.additional_samples.insert(0, vec![underside]);
+        }
+        volume.fields = store
+            .set(
+                volume.fields,
+                &LeafWrite {
+                    key: key([x, 0, 0]).unwrap(),
+                    bytes: encode(&block).unwrap(),
+                },
+            )
+            .unwrap();
+    }
+    store.flush(&[volume.fields]).unwrap();
+
+    let (near, limited) = super::super::read_native_surface_fields(
+        &temp.0,
+        &volume,
+        &[[0.; 3]],
+        [1.; 3],
+        160. * volume.extent(),
+    )
+    .unwrap();
+    assert!(limited);
+    assert!(
+        decode_surface_fields(&volume, near)
+            .unwrap()
+            .iter_samples()
+            .all(|sample| sample.surface[0].0 == "old-ground")
+    );
+    for id in ["old-ground", "far-surface"] {
+        assert!(volume_references_surface_preset(&temp.0, &volume, |value| value == id).unwrap());
+    }
+    assert!(
+        !volume_references_surface_preset(&temp.0, &volume, |value| value == "plant-only").unwrap()
+    );
+}
+
+#[test]
+fn volume_surface_reference_short_circuits_and_reports_corrupt_leaves() {
+    use super::super::store::{digest, hex};
+
+    let temp = Temp::new();
+    let mut volume = PagedVolume::new(0.25).unwrap();
+    let mut store = Store::new(&temp.0);
+    // Morton 遍历先访问 x=1，再访问 x=0。后者的摘要正确，但内容属于其他格。
+    let mut invalid_bytes = Vec::new();
+    for (x, id) in [(1, "in-use"), (0, "misplaced")] {
+        let block = Block {
+            samples: BTreeMap::from([(0, reference_sample([volume.extent(), 0., 0.], id))]),
+            ..Default::default()
+        };
+        let bytes = encode(&block).unwrap();
+        if x == 0 {
+            invalid_bytes.clone_from(&bytes);
+        }
+        volume.fields = store
+            .set(
+                volume.fields,
+                &LeafWrite {
+                    key: key([x, 0, 0]).unwrap(),
+                    bytes,
+                },
+            )
+            .unwrap();
+    }
+    store.flush(&[volume.fields]).unwrap();
+    assert!(volume_references_surface_preset(&temp.0, &volume, |id| id == "in-use").unwrap());
+    assert!(
+        volume_references_surface_preset(&temp.0, &volume, |id| id == "misplaced")
+            .unwrap_err()
+            .contains("格坐标不一致")
+    );
+
+    let invalid_path = temp.0.join(format!("{}.vblk", hex(digest(&invalid_bytes))));
+    invalid_bytes[0] = b'X';
+    std::fs::write(&invalid_path, invalid_bytes).unwrap();
+    assert!(
+        volume_references_surface_preset(&temp.0, &volume, |_| false)
+            .unwrap_err()
+            .contains("摘要不一致")
+    );
+    std::fs::remove_file(invalid_path).unwrap();
+    assert!(
+        volume_references_surface_preset(&temp.0, &volume, |_| false)
+            .unwrap_err()
+            .contains("读取体积块失败")
+    );
 }
 
 #[test]

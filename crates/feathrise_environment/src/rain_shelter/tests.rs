@@ -81,14 +81,13 @@ fn fixed_buffer_uploads_complete_batch_only_on_change() {
     state.gpu.shelters[0] = roof; // 唯一完整OBB。
     assert_eq!(state.exposure(Vec3::ZERO), 0.0); // CPU同帧使用正式批次。
     app.update(); // 正式上传编码完整布局。
+    let buffer = app.world()
+        .resource::<Assets<ShaderBuffer>>()
+        .get(rain_shelter_buffer_handle().id())
+        .unwrap();
+    assert_eq!(buffer.buffer_size(), 3088);
     assert_eq!(
-        app.world()
-            .resource::<Assets<ShaderBuffer>>()
-            .get(rain_shelter_buffer_handle().id())
-            .unwrap()
-            .cast_slice::<u8>()
-            .unwrap()
-            .len(),
-        3088
+        buffer.cast_slice::<RainShelterGpu>().unwrap(),
+        &[app.world().resource::<RainShelterState>().gpu]
     ); // 不上传可变长半成品。
 } // 完成固定预算上传回归。

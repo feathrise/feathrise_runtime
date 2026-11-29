@@ -151,6 +151,7 @@ fn volume_paint_at(world:vec3<f32>, normal:vec3<f32>)->VolumePaint {
             let offset=1u+((base+probe)&header.x)*5u;
             let stored=volume_fields[offset];
             if stored.w==0u {break;}
+            // 同格可有薄壁两面或相邻楼板，探测该格的所有记录才能选出同向最近样本。
             if all(stored.xyz==key) {
                 let p=bitcast<vec3<f32>>(volume_fields[offset+1u].xyz);
                 let n=bitcast<vec3<f32>>(volume_fields[offset+2u].xyz);
@@ -162,7 +163,6 @@ fn volume_paint_at(world:vec3<f32>, normal:vec3<f32>)->VolumePaint {
                     result_puddles=bitcast<f32>(volume_fields[offset+2u].w);
                     result_found=true;
                 }
-                break;
             }
         }
     }}}

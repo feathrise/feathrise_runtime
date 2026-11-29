@@ -3,7 +3,7 @@
 use super::{RainShelterGpu, RainShelterState, RainShelterUpload};
 use bevy::asset::uuid_handle; // 固定资产身份不绑定具体场景。
 use bevy::prelude::*; // Bevy资源与调度。
-use bevy::render::storage::ShaderBuffer; // 与当前Bevy0.19一致。 // 完整批次和发布顺序。
+use bevy::render::storage::ShaderBuffer;
 
 pub fn rain_shelter_buffer_handle() -> Handle<ShaderBuffer> {
     // 所有地表与水面绑定同一缓冲。
@@ -30,8 +30,8 @@ fn upload(state: Res<RainShelterState>, mut buffers: ResMut<Assets<ShaderBuffer>
         return;
     } // 暂停与稳定帧零编码。
     if let Some(mut buffer) = buffers.get_mut(rain_shelter_buffer_handle().id()) {
-        if let Some([gpu]) = buffer.cast_slice_mut::<RainShelterGpu>() {
-            *gpu = state.gpu;
-        }
+        // RenderApp 提取会移走 CPU 数据。变化后装入一份完整批次，原 GPU 缓冲按同尺寸复用。
+        buffer.clear();
+        buffer.extend_from_slice(std::slice::from_ref(&state.gpu));
     } // 同大小缓冲原位更新。
 } // 完成固定上传。
