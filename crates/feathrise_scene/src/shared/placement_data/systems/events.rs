@@ -61,7 +61,7 @@ pub(crate) fn observe_placement_data_events(
     }
     let motion_id = state.motion_asset.as_ref().map(Handle::id);
     let glb_motion_id = state.glb_motion_asset.as_ref().map(Handle::id);
-    for event in motion_events.read() {
+    for event in motion_events.read_invalidations() {
         if let AssetEvent::Modified { id } = event {
             document_changed |= Some(*id) == motion_id || Some(*id) == glb_motion_id;
         }

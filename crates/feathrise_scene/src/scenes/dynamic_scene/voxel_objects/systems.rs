@@ -106,7 +106,7 @@ pub(in crate::scenes::dynamic_scene) fn drive(
         runtime.revision = runtime.revision.wrapping_add(1);
     }
     let source_handle = runtime.source.as_ref().unwrap().clone();
-    for event in events.read() {
+    for event in events.read_invalidations() {
         if matches!(event,AssetEvent::Modified {id}|AssetEvent::Removed {id} if *id==source_handle.id())
         {
             runtime.revision = runtime.revision.wrapping_add(1);

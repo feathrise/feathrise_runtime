@@ -2,11 +2,13 @@
 
 use super::*;
 use feathrise_scene_core::residency::{ResidentAssetEventReader, SceneResidencyRuntimeSet};
+use std::time::Duration;
 
 #[derive(Resource, Default)]
 struct TestRuntime {
     handle: Option<Handle<Mesh>>,
     received: usize,
+    removed: usize,
     freeze_before_consumption: bool,
     watch_all: bool,
 }
@@ -48,6 +50,9 @@ fn fixture() -> App {
                         .is_some_and(|handle| event.is_modified(handle.id()))
                 {
                     runtime.received += 1;
+                }
+                if runtime.handle.as_ref().is_some_and(|handle| event.is_removed(handle.id())) {
+                    runtime.removed += 1;
                 }
             }
         })
@@ -172,6 +177,83 @@ fn shared_replay_survives_switch_without_marking_the_version_consumed() {
     activate(&mut app, a, Some(mesh), false);
     settle(&mut app);
     assert_eq!(app.world().resource::<TestRuntime>().received, 1);
+}
+
+#[test]
+fn late_collected_change_already_consumed_before_parking_is_not_replayed() {
+    for owned in [false, true] {
+        // 原生队列保留到下一次采集，确定性模拟两次渲染更新落在同一物理帧的预算尾部。
+        let (mut app, target, unrelated) = late_capture_fixture(owned, Duration::ZERO);
+        let (a, b) = (ResidentSceneToken(1), ResidentSceneToken(2));
+        {
+            let mut assets = app.world_mut().resource_mut::<Assets<Mesh>>();
+            for _ in 0..EVENT_BUDGET {
+                assets.get_mut(&unrelated).unwrap().invert_winding().unwrap();
+            }
+            assets.get_mut(&target).unwrap().invert_winding().unwrap();
+        }
+        app.update(); // PostUpdate 发布真实原生消息。
+        app.update();
+        assert_eq!(app.world().resource::<TestRuntime>().received, 1);
+        let changes = app.world().resource::<AssetChanges<Mesh>>();
+        assert!(!changes.shared_index.contains_key(&target.id()), "正式运行时先于有界采集读到修改");
+
+        activate(&mut app, b, None, false);
+        settle(&mut app); // 尾部仍在原生寿命内，采集到它时 A 已经停放。
+        let changes = app.world().resource::<AssetChanges<Mesh>>();
+        assert!(changes.shared_index.contains_key(&target.id()));
+        assert!(changes.scenes[&a].pending.is_empty(), "已消费的局部通知也不能重新排队");
+        activate(&mut app, a, Some(target), false);
+        settle(&mut app);
+        assert_eq!(app.world().resource::<TestRuntime>().received, 1);
+    }
+}
+
+#[test]
+fn overrun_recovers_removed_source_after_the_original_message_expires() {
+    for owned in [false, true] {
+        let (mut app, target, unrelated) =
+            late_capture_fixture(owned, Duration::from_secs_f64(1.0 / 60.0));
+        let (a, b) = (ResidentSceneToken(1), ResidentSceneToken(2));
+        app.world_mut().resource_mut::<Assets<Mesh>>()
+            .get_mut(&target).unwrap().invert_winding().unwrap();
+        settle(&mut app); // 建立共享记录，然后停放 A。
+        assert!(app.world().resource::<AssetChanges<Mesh>>().shared_index.contains_key(&target.id()));
+        activate(&mut app, b, None, false);
+        settle(&mut app);
+        {
+            let mut assets = app.world_mut().resource_mut::<Assets<Mesh>>();
+            for _ in 0..EVENT_BUDGET * 4 {
+                assets.get_mut(&unrelated).unwrap().invert_winding().unwrap();
+            }
+            assert!(assets.remove(&target).is_some());
+        }
+        settle(&mut app);
+        let changes = app.world().resource::<AssetChanges<Mesh>>();
+        assert_ne!(changes.scenes[&a].overrun, changes.overrun);
+        assert!(changes.scenes[&a].pending.is_empty(), "Removed 已超过原生寿命，不能依赖局部补发");
+        activate(&mut app, a, Some(target), false);
+        settle(&mut app);
+        assert_eq!(app.world().resource::<TestRuntime>().removed, 1);
+    }
+}
+
+fn late_capture_fixture(owned: bool, frame_duration: Duration) -> (App, Handle<Mesh>, Handle<Mesh>) {
+    let mut app = fixture();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(frame_duration));
+    let (target, unrelated) = {
+        let mut assets = app.world_mut().resource_mut::<Assets<Mesh>>();
+        let mesh = Mesh::from(Cuboid::new(1.0, 1.0, 1.0));
+        (assets.add(mesh.clone()), assets.add(mesh))
+    };
+    let scene = ResidentSceneToken(1);
+    if owned {
+        let entity = app.world_mut().spawn((ResidentSceneEntity(scene), Mesh3d(target.clone()))).id();
+        register_owned_assets(app.world_mut(), entity);
+    }
+    activate(&mut app, scene, Some(target.clone()), false);
+    settle(&mut app);
+    (app, target, unrelated)
 }
 
 #[test]
@@ -325,7 +407,7 @@ fn closing_scene_retires_reverse_index_without_removing_live_shared_dependencies
         handles.push(handle);
     }
     let mut scenes = ResidentScenes::default();
-    forget_type::<Mesh>(app.world_mut(), closed, &mut scenes);
+    forget(app.world_mut(), closed, &mut scenes);
     settle(&mut app);
     let changes = app.world().resource::<AssetChanges<Mesh>>();
     assert!(!changes.scenes.contains_key(&closed));

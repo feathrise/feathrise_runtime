@@ -105,7 +105,9 @@ fn empty_model_canvas_adopts_without_loading_or_resolving_unrelated_legacy_2d_pr
     use feathrise_environment::vegetation::{
         VegetationMeshPrototypeRegistry, blade::GpuBladeProfileBanks,
     };
-    use feathrise_scene_content::{ActiveDynamicScene, RuntimeAssetRoot, SceneContentRegistry};
+    use feathrise_scene_content::{
+        ActiveDynamicScene, RuntimeAssetRoot, SceneContentRegistry, SceneManifestAsset,
+    };
     let (definition, _, _) = model_input();
     let mut document = (*definition).clone();
     document.model_surfaces = Arc::new(Vec::new());
@@ -118,6 +120,8 @@ fn empty_model_canvas_adopts_without_loading_or_resolving_unrelated_legacy_2d_pr
     app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
         .init_resource::<Assets<Mesh>>()
         .init_resource::<Assets<Image>>()
+        // 清单容器为空，沿用旧场景的默认植被参与规则。
+        .init_resource::<Assets<SceneManifestAsset>>()
         .init_resource::<Assets<SceneVegetationAsset>>()
         .init_resource::<SceneContentRegistry>()
         .init_resource::<ModelVegetationState>()

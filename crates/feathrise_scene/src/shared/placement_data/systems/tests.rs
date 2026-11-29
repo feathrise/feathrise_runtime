@@ -44,6 +44,150 @@ fn placement_container_without_scene_scope_is_retired_with_its_scene() {
 }
 
 #[test]
+fn motion_change_during_warm_adoption_keeps_the_original_placement_candidate() {
+    assert_warm_motion_change_applies_once("scenes/MAP-warm-motion/scene.scene_manifest.json", false);
+}
+
+#[test]
+fn shared_motion_change_after_warm_capture_budget_keeps_the_original_placement_candidate() {
+    assert_warm_motion_change_applies_once("shared/motion/scene.scene_manifest.json", true);
+}
+
+fn assert_warm_motion_change_applies_once(path: &str, delayed_capture: bool) {
+    use bevy::{asset::io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}},
+        state::app::StatesPlugin};
+    use crate::shared::scene_residency::{ResidentScenePreparation, ResidentScenes,
+        arm_resident_scene_transition, mark_resident_document_open, prepare_resident_scene};
+    use crate::shared::world_asset_lifecycle::WorldAssetLifecycleIndex;
+    use feathrise_scene_content::{SceneContentHandles, SceneContentPlugin, SceneContentRegistry, SCENE_SCHEMA_VERSION};
+    use feathrise_scene_core::residency::{SceneResidencyActivity, SceneResidencyAppExt};
+    use std::{path::Path, time::{Duration, Instant}};
+
+    let map = SceneId::parse("MAP-warm-motion").unwrap();
+    let other = SceneId::parse("MAP-warm-other").unwrap();
+    const UNRELATED_PATH: &str = "shared/other/scene.scene_manifest.json";
+    let files = Dir::default();
+    for (path, scene) in [(path, &map), (UNRELATED_PATH, &other)] {
+        files.insert_asset(Path::new(path), serde_json::to_vec(&serde_json::json!({
+            "schema_version": SCENE_SCHEMA_VERSION, "id": scene, "display_name": "动画暖采用回归",
+            "runtime_scene": "data_driven", "world_min": [0, 0], "world_max": [10, 10],
+            "default_spawn": [0, 0, 0]
+        })).unwrap());
+    }
+    let mut app = App::new();
+    app.register_asset_source(AssetSourceId::from("warm-fixture"), AssetSourceBuilder::new(move || {
+        Box::new(MemoryAssetReader { root: files.clone() })
+    }));
+    app.add_plugins((MinimalPlugins, AssetPlugin::default(), StatesPlugin, SceneContentPlugin))
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)))
+        .init_state::<ScenePhase>().init_asset::<Mesh>()
+        .init_resource::<WorldAssetLifecycleIndex>()
+        .init_resident_resource::<ScenePlacementRuntimeState>()
+        .init_resident_resource::<ScenePlacementRuntimeStatus>()
+        .init_resident_resource::<BuildingVegetationClearanceState>()
+        .add_message::<crate::ScenePlacementRebuildRequest>();
+    crate::shared::scene_residency::install(&mut app);
+    crate::register_resident_scene_root::<PlacementStagingRoot>(&mut app);
+    app.add_resident_systems(Update, (observe_placement_scene_scope, observe_placement_data_events,
+        rebuild_data_driven_placements, cleanup_retired_placement_plan, cleanup_retired_placement_trees)
+        .chain().run_if(in_state(ScenePhase::Active)));
+    app.world_mut().resource_mut::<SceneResidencyActivity>().enabled = true;
+    app.update(); // 正式目录启动后为本轮测试登记唯一的空摆放文件与实际作者清单。
+    let server = app.world().resource::<AssetServer>();
+    let manifest = server.load::<SceneManifestAsset>(format!("warm-fixture://{path}"));
+    let unrelated_manifest = delayed_capture.then(|| server.load::<SceneManifestAsset>(
+        format!("warm-fixture://{UNRELATED_PATH}")));
+    let load_motion = |app: &mut App, manifest: &Handle<SceneManifestAsset>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // 等父清单首载完成后显式持有标签，避免父清单和标签同时重复加载。
+        while !app.world().resource::<Assets<SceneManifestAsset>>().contains(manifest.id()) {
+            assert!(Instant::now() < deadline, "场景清单未完成初次载入");
+            app.update();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let motion = app.world().resource::<AssetServer>().load::<SceneMotionAsset>(
+            SceneMotionAsset::path(manifest).unwrap());
+        while !app.world().resource::<Assets<SceneMotionAsset>>().contains(motion.id()) {
+            assert!(Instant::now() < deadline, "场景清单未发布运动标签资产");
+            app.update();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        motion
+    };
+    let motion = load_motion(&mut app, &manifest);
+    let unrelated = unrelated_manifest.as_ref().map(|manifest| load_motion(&mut app, manifest));
+    for _ in 0..4 { app.update(); }
+    let placements = app.world_mut().resource_mut::<Assets<ScenePlacementsAsset>>()
+        .add(ScenePlacementsAsset { scene_id: map.clone(), ..default() });
+    app.insert_resource(SceneContentRegistry {
+        scenes: [(map.clone(), SceneContentHandles { manifest, placements, portals: default(),
+            characters_path: None, surface: None, vegetation: None, water: None, boundaries: None })].into(),
+        ..default()
+    });
+    app.world_mut().resource_mut::<ActiveDynamicScene>().select(map.clone());
+    app.world_mut().resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Active);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = app.world().resource::<ScenePlacementRuntimeStatus>();
+        if status.phase == ScenePlacementRuntimePhase::Ready { break; }
+        assert!(Instant::now() < deadline && status.phase != ScenePlacementRuntimePhase::Failed,
+            "正式摆放系统应完成初次空批次采用，当前进度：{}", status.detail);
+        app.update();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    mark_resident_document_open(app.world_mut(), map.clone());
+    let attempt = app.world().resource::<ScenePlacementRuntimeStatus>().attempt_revision;
+    let prepare = |app: &mut App, target: &SceneId, expected| {
+        prepare_resident_scene(app.world_mut(), target.clone(), ScenePhase::Active);
+        for _ in 0..8 {
+            app.update();
+            if app.world().resource::<ResidentScenes>().preparation(target) == expected { return; }
+        }
+        panic!("驻留准备未完成");
+    };
+    prepare(&mut app, &other, ResidentScenePreparation::ColdReady);
+    app.world_mut().resource_mut::<ActiveDynamicScene>().select(other.clone());
+    arm_resident_scene_transition(app.world_mut());
+    app.world_mut().resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Loading);
+    app.update();
+    app.world_mut().resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Active);
+    app.update();
+    mark_resident_document_open(app.world_mut(), other);
+
+    prepare(&mut app, &map, ResidentScenePreparation::WarmReady);
+    {
+        let mut assets = app.world_mut().resource_mut::<Assets<SceneMotionAsset>>();
+        if let Some(unrelated) = unrelated.as_ref() {
+            // 真实修改占满本帧128条采集额度，随后同一共享源的更新仍通过原生通道到达。
+            for _ in 0..128 { assets.get_mut(unrelated).unwrap().authoritative ^= true; }
+        }
+        assets.get_mut(&motion).unwrap().authoritative = true;
+    }
+    app.update(); // PostUpdate 发布真实 Modified，随后暖采用帧的 PreUpdate 把它记入原场景回放。
+    app.world_mut().resource_mut::<ActiveDynamicScene>().select(map.clone());
+    arm_resident_scene_transition(app.world_mut());
+    app.world_mut().resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Active);
+    app.update();
+    let candidate_root = |app: &App| {
+        app.world().resource::<ScenePlacementRuntimeState>().staging.as_ref().map(|staging| staging.root)
+    };
+    let first = candidate_root(&app);
+    assert_eq!(first.is_some(), delayed_capture, "预算外消息应直达，已采集修改由暖回放接管");
+    app.update();
+    let candidate = first.or_else(|| candidate_root(&app)).expect("热更必须创建一次真实隐藏候选");
+    app.update();
+    assert_eq!(app.world().resource::<ScenePlacementRuntimeState>().active.as_ref().unwrap().root, candidate,
+        "暖采用期的一次真实变更必须采用最初启动的隐藏候选");
+    assert_eq!(app.world().resource::<ScenePlacementRuntimeStatus>().attempt_revision, attempt + 1);
+
+    // 同一句柄的下一条原生消息拥有新序号，不能被暖采用水位永久屏蔽。
+    app.world_mut().resource_mut::<Assets<SceneMotionAsset>>().get_mut(&motion).unwrap().authoritative = false;
+    for _ in 0..3 { app.update(); }
+    assert_eq!(app.world().resource::<ScenePlacementRuntimeStatus>().attempt_revision, attempt + 2);
+    assert_ne!(app.world().resource::<ScenePlacementRuntimeState>().active.as_ref().unwrap().root, candidate);
+}
+
+#[test]
 fn placement_paths_stay_inside_assets_and_use_scene_formats() {
     assert!(validate_asset_path("gltf/树木/tree.glb"));
     assert!(validate_asset_path("scenes/MAP-1/private.gltf"));

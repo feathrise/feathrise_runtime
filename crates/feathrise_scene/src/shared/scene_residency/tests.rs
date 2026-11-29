@@ -79,12 +79,17 @@ fn update_actors(mut actors: Query<&mut SceneActor>) {
 
 fn fixture() -> App {
     let mut app = App::new();
+    install_fixture(&mut app);
+    app
+}
+
+fn install_fixture(app: &mut App) {
     app.add_plugins((MinimalPlugins, AssetPlugin::default(), StatesPlugin))
         .init_state::<ScenePhase>()
         .init_resource::<ActiveDynamicScene>()
         .init_resource::<Assets<Image>>()
         .init_resource::<ConstructionCounts>();
-    install(&mut app);
+    install(app);
     app.world_mut()
         .resource_mut::<SceneResidencyActivity>()
         .enabled = true;
@@ -92,7 +97,6 @@ fn fixture() -> App {
         .add_systems(OnEnter(ScenePhase::Active), cold_enter)
         .add_systems(OnExit(ScenePhase::Active), cold_exit)
         .add_resident_systems(Update, update_actors);
-    app
 }
 
 #[test]
@@ -777,6 +781,117 @@ fn shared_image_without_scene_path_replays_only_real_changes_to_dormant_runtime(
         app.update();
     }
     assert_eq!(app.world().resource::<ImageChanges>().0, vec![1]); // 未修改的下一次切回不伪造热重载。
+}
+
+#[test]
+fn dormant_scene_replays_motion_and_voxel_source_changes_once() {
+    use bevy::asset::io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}};
+    use bevy::ecs::message::MessageCursor;
+    use feathrise_scene_content::{SCENE_SCHEMA_VERSION, SceneContentPlugin,
+        SceneMotionAsset, SceneVoxelTerrainSource};
+    use feathrise_scene_core::residency::{ResidentAssetEventReader, SceneRuntimeScope, install_instance_asset_journal};
+    use std::{path::Path, time::{Duration, Instant}};
+
+    #[derive(Resource, Default)]
+    struct Adopted {
+        root: [usize; 2],
+        other_root: [usize; 2],
+        child_volume: usize,
+    }
+
+    let (a, b) = (id("MAP-author-source-a"), id("MAP-author-source-b"));
+    let manifest_path = format!("scenes/{a}/scene.scene_manifest.json");
+    let voxel_path = format!("scenes/{a}/terrains/box/volume.scene_voxel_source.json");
+    let files = Dir::default();
+    files.insert_asset(Path::new(&manifest_path), serde_json::to_vec(&serde_json::json!({
+        "schema_version": SCENE_SCHEMA_VERSION, "id": a, "display_name": "驻留回归",
+        "runtime_scene": "data_driven", "world_min": [0, 0], "world_max": [10, 10],
+        "default_spawn": [0, 0, 0]
+    })).unwrap());
+    files.insert_asset(Path::new(&voxel_path), serde_json::to_vec(&serde_json::json!({
+        "schema_version": SCENE_SCHEMA_VERSION, "scene_id": a, "terrain_id": "box",
+        "cell_size_meters": 0.25, "min": [0, 0, 0], "max": [2, 2, 2]
+    })).unwrap());
+
+    let mut app = App::new();
+    app.register_asset_source(AssetSourceId::from("resident-fixture"), AssetSourceBuilder::new(move || {
+        Box::new(MemoryAssetReader { root: files.clone() })
+    }));
+    install_fixture(&mut app);
+    app.add_plugins(SceneContentPlugin).init_resource::<Adopted>().init_resource::<SceneRuntimeScope>()
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)));
+    install_instance_asset_journal::<SceneVoxelTerrainSource>(&mut app);
+    let server = app.world().resource::<AssetServer>();
+    // 只请求标签，避免同时单独请求父清单产生第二份首载通知。
+    let motion = server.load::<SceneMotionAsset>(format!("resident-fixture://{manifest_path}#SceneMotion"));
+    let volume = server.load::<SceneVoxelTerrainSource>(format!("resident-fixture://{voxel_path}"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(app.world().resource::<Assets<SceneMotionAsset>>().contains(motion.id())
+        && app.world().resource::<Assets<SceneVoxelTerrainSource>>().contains(volume.id())) {
+        assert!(Instant::now() < deadline, "正式资产加载器必须使用本轮夹具");
+        app.update();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for _ in 0..4 { app.update(); } // 场景消费者尚未安装，初始事件结清后再统计故意发布的变更。
+    let (motion_id, volume_id) = (motion.id(), volume.id());
+    app.add_resident_systems(Update, {
+        let a = a.clone();
+        move |active: Res<ActiveDynamicScene>, mut adopted: ResMut<Adopted>,
+              mut motions: ResidentAssetEventReader<SceneMotionAsset>,
+              mut volumes: ResidentAssetEventReader<SceneVoxelTerrainSource>| {
+            let motion_updates = motions.read_invalidations().filter(|event| event.is_modified(motion_id)).count();
+            let volume_updates = volumes.read_invalidations().filter(|event| event.is_modified(volume_id)).count();
+            let counts = if active.scene_id.as_ref() == Some(&a) {
+                &mut adopted.root
+            } else {
+                &mut adopted.other_root
+            };
+            counts[0] += motion_updates;
+            counts[1] += volume_updates;
+        }
+    });
+    let instance = app.world_mut().spawn_empty().id();
+    let mut child = Schedule::default();
+    child.add_systems(move |mut volumes: ResidentAssetEventReader<SceneVoxelTerrainSource>,
+        mut adopted: ResMut<Adopted>| {
+        adopted.child_volume += volumes.read_invalidations().filter(|event| event.is_modified(volume_id)).count();
+    });
+    app.add_resident_systems(Update, {
+        let a = a.clone();
+        move |world: &mut World| {
+            if world.resource::<ActiveDynamicScene>().scene_id.as_ref() == Some(&a) {
+                world.resource_mut::<SceneRuntimeScope>().instance = Some(instance);
+                child.run(world);
+                world.resource_mut::<SceneRuntimeScope>().instance = None;
+            }
+        }
+    });
+
+    let root = enter_first(&mut app, &a);
+    prepare(&mut app, &b);
+    adopt(&mut app, &b, false);
+    // A 停放时使用真实 AssetMut，等原通知期过后再从原暖恢复入口回到 A。
+    app.world_mut().resource_mut::<Assets<SceneMotionAsset>>()
+        .get_mut(&motion).unwrap().authoritative = true;
+    app.world_mut().resource_mut::<Assets<SceneVoxelTerrainSource>>()
+        .get_mut(&volume).unwrap().cell_size_meters = 0.5;
+    for _ in 0..4 { app.update(); }
+    assert!(MessageCursor::default().is_empty(app.world().resource::<Messages<AssetEvent<SceneMotionAsset>>>()));
+    assert!(MessageCursor::default().is_empty(app.world().resource::<Messages<AssetEvent<SceneVoxelTerrainSource>>>()));
+    assert_eq!(app.world().resource::<Adopted>().root, [0, 0]);
+    assert_eq!(app.world().resource::<Adopted>().other_root, [1, 1],
+        "B 的运行时已推进原生游标，A 仍必须取得自己驻留期间的变更");
+    for _ in 0..2 {
+        assert_eq!(prepare(&mut app, &a), ResidentScenePreparation::WarmReady);
+        adopt(&mut app, &a, true);
+        assert_eq!(app.world().resource::<Adopted>().child_volume, 1, "暖采用当帧的子域从轮转日志取得失效");
+        for _ in 0..4 { app.update(); }
+        assert!(app.world().get::<SceneActor>(root).is_some());
+        assert_eq!(app.world().resource::<Adopted>().root, [1, 1]);
+        assert_eq!(app.world().resource::<Adopted>().child_volume, 1, "后续场景回放不能重复触发子域构建");
+        prepare(&mut app, &b);
+        adopt(&mut app, &b, true);
+    }
 }
 
 

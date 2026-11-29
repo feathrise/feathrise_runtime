@@ -20,6 +20,67 @@ fn source_advance_and_pose_schedules_initialize_without_ecs_access_conflicts() {
 }
 
 #[test]
+fn rotated_instance_receives_motion_changes_after_native_messages_expire() {
+    use bevy::asset::io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}};
+    use bevy::ecs::message::MessageCursor;
+    use bevy::world_serialization::WorldAsset;
+    use feathrise_scene_core::residency::{ResidentAssetEventReader, SceneResidencyActivity,
+        SceneResidencyResourcePlugin, SceneRuntimeScope};
+    use std::{path::Path, time::{Duration, Instant}};
+
+    #[derive(Resource, Default)]
+    struct Observed(Vec<bool>);
+
+    let path = "scenes/MAP-rotated-motion/scene.scene_manifest.json";
+    let files = Dir::default();
+    files.insert_asset(Path::new(path), serde_json::to_vec(&serde_json::json!({
+        "schema_version": SCENE_SCHEMA_VERSION, "id": "MAP-rotated-motion", "display_name": "轮转回归",
+        "runtime_scene": "data_driven", "world_min": [0, 0], "world_max": [10, 10],
+        "default_spawn": [0, 0, 0]
+    })).unwrap());
+    let mut app = App::new();
+    app.register_asset_source(AssetSourceId::from("rotated-fixture"), AssetSourceBuilder::new(move || {
+        Box::new(MemoryAssetReader { root: files.clone() })
+    }));
+    app.add_plugins((MinimalPlugins, AssetPlugin::default(), SceneContentPlugin, SceneResidencyResourcePlugin))
+        .init_asset::<Image>().init_asset::<Mesh>().init_asset::<WorldAsset>()
+        .init_resource::<Observed>()
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)));
+    install(&mut app);
+    // 其余场景域保持停放，原资产系统和正式实例日志继续运行。
+    app.world_mut().resource_mut::<SceneResidencyActivity>().switching = true;
+    let server = app.world().resource::<AssetServer>();
+    // 直接请求标签，Bevy 由此只启动一次父清单加载并保留标签强句柄。
+    let motion = server.load::<SceneMotionAsset>(format!("rotated-fixture://{path}#SceneMotion"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !app.world().resource::<Assets<SceneMotionAsset>>().contains(motion.id()) {
+        assert!(Instant::now() < deadline, "场景清单应通过正式加载器发布运动标签资产");
+        app.update();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let motion_id = motion.id();
+    let mut schedule = Schedule::default();
+    schedule.add_systems(move |mut events: ResidentAssetEventReader<SceneMotionAsset>,
+        assets: Res<Assets<SceneMotionAsset>>, mut observed: ResMut<Observed>| {
+        for _ in events.read_invalidations().filter(|event| event.is_modified(motion_id)) {
+            observed.0.push(assets.get(motion_id).unwrap().authoritative);
+        }
+    });
+    let instance = app.world_mut().spawn_empty().id();
+    for value in [true, false] {
+        app.world_mut().resource_mut::<Assets<SceneMotionAsset>>()
+            .get_mut(&motion).unwrap().authoritative = value;
+        for _ in 0..4 { app.update(); } // 子域未取得准备席位，原生消息寿命已经结束。
+        assert!(MessageCursor::default().is_empty(app.world().resource::<Messages<AssetEvent<SceneMotionAsset>>>()));
+        app.world_mut().resource_mut::<SceneRuntimeScope>().instance = Some(instance);
+        schedule.run(app.world_mut());
+        schedule.run(app.world_mut()); // 同一实例在连续轮转中只消费一次当前修订。
+        app.world_mut().resource_mut::<SceneRuntimeScope>().instance = None;
+    }
+    assert_eq!(app.world().resource::<Observed>().0, [true, false]);
+}
+
+#[test]
 fn retirement_accepts_earlier_scene_exit_and_overlapping_detached_roots_with_fixed_budget() {
     let mut world = World::new();
     let parent = world.spawn_empty().id();

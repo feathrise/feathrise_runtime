@@ -10,7 +10,7 @@ mod terrain_support; // 已采用碰撞覆盖与活动半径，不依赖角色�
 #[cfg(test)]
 mod tests;
 
-pub use asset_events::{ResidentAssetEvent, ResidentAssetEventReader};
+pub use asset_events::{ResidentAssetEvent, ResidentAssetEventReader, ResidentAssetReplayWatermark};
 pub use instance_context::*;
 pub use components::{
     ResidentSceneEntity, ResidentSceneToken, ResidentSceneActivated, ResidentSceneParking,

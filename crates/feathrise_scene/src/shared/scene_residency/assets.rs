@@ -3,13 +3,13 @@
 use super::resources::ResidentScenes;
 use bevy::{
     asset::{AssetId, UntypedAssetId},
-    ecs::message::MessageCursor,
+    ecs::message::{MessageCursor, MessageId},
     prelude::*,
 };
 use feathrise_scene_content::*;
 use feathrise_scene_core::residency::{
-    ResidentAssetEvent, ResidentSceneEntity, ResidentSceneToken, ResidentSceneActivated,
-    SceneResidencyActivity,
+    ResidentAssetEvent, ResidentAssetReplayWatermark, ResidentSceneActivated, ResidentSceneEntity,
+    ResidentSceneToken, SceneResidencyActivity,
 };
 use std::collections::{HashMap, HashSet, VecDeque, hash_set};
 
@@ -48,7 +48,7 @@ struct SceneChanges<A: Asset> {
     indexed: HashMap<AssetId<A>, usize>, // swap_remove同步更新位置，释放资产不扫描整个场景。
     pending: HashMap<AssetId<A>, AssetEvent<A>>,
     overrun: u64,
-    shared_seen: u64, // 原运行时已消费到的共享资产版本；不由切换场景输入帧提前推进。
+    native_seen: usize, // 上一次实际运行帧能消费的原生消息上界，即使该消息较晚进入驻留账目。
 }
 impl<A: Asset> Default for SceneChanges<A> {
     fn default() -> Self {
@@ -57,14 +57,14 @@ impl<A: Asset> Default for SceneChanges<A> {
             indexed: HashMap::new(),
             pending: HashMap::new(),
             overrun: 0,
-            shared_seen: 0,
+            native_seen: 0,
         }
     }
 }
 
 struct SharedAssetChange<A: Asset> {
     id: AssetId<A>,
-    changed: u64,
+    changed: usize, // 原生消息序号加一，零表示尚无实际失效。
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +75,7 @@ struct Replay {
     local_done: bool,
     shared_cursor: usize,
     shared_end: usize, // 采用时冻结登记范围，当前场景新生成的资产不能让回放永远追不上。
+    native_end: usize, // 较新的修改由活动运行时直接消费，不进入本次共享回放。
     all: bool,
 }
 
@@ -111,7 +112,8 @@ struct AssetChanges<A: Asset> {
     overrun: u64,
     shared: Vec<SharedAssetChange<A>>,
     shared_index: HashMap<AssetId<A>, usize>,
-    shared_serial: u64, // 非scenes目录下的高度/密度/材质源也必须保留真实变更，而非只识别场景根。
+    collected_through: Option<MessageId<AssetEvent<A>>>,
+    native_available: usize,
 }
 impl<A: Asset> Default for AssetChanges<A> {
     fn default() -> Self {
@@ -126,7 +128,8 @@ impl<A: Asset> Default for AssetChanges<A> {
             overrun: 0,
             shared: Vec::new(),
             shared_index: HashMap::new(),
-            shared_serial: 0,
+            collected_through: None,
+            native_available: 0,
         }
     }
 }
@@ -137,6 +140,8 @@ pub(super) fn install(app: &mut App) {
         .add_observer(register_mesh_asset);
     watch::<SceneManifestAsset>(app);
     watch::<ScenePlacementsAsset>(app);
+    watch::<SceneMotionAsset>(app);
+    watch::<SceneVoxelTerrainSource>(app);
     watch::<ScenePortalsAsset>(app);
     watch::<SceneBoundariesAsset>(app);
     watch::<SceneSurfaceAsset>(app);
@@ -157,7 +162,12 @@ pub(super) fn install(app: &mut App) {
 }
 
 fn watch<A: Asset>(app: &mut App) {
-    app.init_resource::<AssetChanges<A>>()
+    if app.world().contains_resource::<AssetChanges<A>>() {
+        return;
+    }
+    app.init_resource::<AssetCleanup>()
+        .init_resource::<AssetChanges<A>>()
+        .init_resource::<ResidentAssetReplayWatermark<A>>()
         .add_message::<ResidentAssetEvent<A>>()
         .add_observer(begin_replay::<A>)
         .add_systems(PreUpdate, (collect::<A>, replay::<A>).chain())
@@ -165,17 +175,19 @@ fn watch<A: Asset>(app: &mut App) {
             Last,
             acknowledge_active::<A>.before(super::systems::advance_scene_residency),
         );
+    // 观察某类资产时同步登记关闭回收，避免新增作者源只接入通知而遗留场景依赖。
+    app.world_mut()
+        .resource_mut::<AssetCleanup>()
+        .0
+        .push(forget_type::<A>);
 }
 
-/// 应用声明自身资产需要同一驻留热更回放与关闭回收，公共场景不枚举领域 DTO。
 #[derive(Resource, Default)]
-struct ApplicationAssetCleanup(Vec<fn(&mut World, ResidentSceneToken, &mut ResidentScenes)>);
+struct AssetCleanup(Vec<fn(&mut World, ResidentSceneToken, &mut ResidentScenes)>);
 
+/// 应用声明自身资产需要同一驻留热更回放与关闭回收，公共场景不枚举领域 DTO。
 pub fn watch_scene_application_asset<A: Asset>(app: &mut App) {
-    if app.world().contains_resource::<AssetChanges<A>>() { return; }
     watch::<A>(app);
-    app.init_resource::<ApplicationAssetCleanup>();
-    app.world_mut().resource_mut::<ApplicationAssetCleanup>().0.push(forget_type::<A>);
 }
 
 fn event_id<A: Asset>(event: &AssetEvent<A>) -> AssetId<A> {
@@ -315,10 +327,13 @@ fn collect<A: Asset>(
         retire_dependencies(&mut changes);
         return;
     };
+    // Last 只确认本帧 Update 前可见的原生消息；PostUpdate 的新修改留给下帧。
+    changes.native_available = messages.oldest_message_count() + messages.len();
     if cursor.missed_messages(&messages) != 0 {
         changes.overrun = changes.overrun.wrapping_add(1); // 突发超预算时暖恢复分帧复核全部已登记依赖，不静默丢失热更。
     }
-    for event in cursor.read(&messages).take(EVENT_BUDGET) {
+    for (event, message_id) in cursor.read_with_id(&messages).take(EVENT_BUDGET) {
+        changes.collected_through = Some(message_id);
         let id = event_id(event);
         if matches!(event, AssetEvent::Unused { .. }) {
             // 强句柄已经全部释放，不可能还有驻留图依赖；局部退役，避免动态Mesh世代积累。
@@ -357,8 +372,7 @@ fn collect<A: Asset>(
                 index
             };
             if modified {
-                changes.shared_serial += 1;
-                changes.shared[index].changed = changes.shared_serial;
+                changes.shared[index].changed = message_id.id + 1;
             }
         }
         let path_token = source_path.and_then(|path| {
@@ -378,7 +392,9 @@ fn collect<A: Asset>(
             remember(&mut changes, token, id);
             if activity.switching || activity.active != Some(token) {
                 let map = changes.scenes.get_mut(&token).unwrap();
-                retain_pending(map, *event);
+                if message_id.id >= map.native_seen {
+                    retain_pending(map, *event);
+                }
             } else {
                 // PreUpdate尚不能证明本帧能消费：Update中的标签请求可能先冻结所有场景系统。
                 changes
@@ -392,7 +408,13 @@ fn collect<A: Asset>(
     retire_dependencies(&mut changes);
 }
 
-fn begin_replay<A: Asset>(event: On<ResidentSceneActivated>, mut changes: ResMut<AssetChanges<A>>) {
+fn begin_replay<A: Asset>(
+    event: On<ResidentSceneActivated>,
+    mut changes: ResMut<AssetChanges<A>>,
+    mut watermark: ResMut<ResidentAssetReplayWatermark<A>>,
+) {
+    // PreUpdate已经记录的原生修改由本次暖回放接管；尚未采集的序号继续直达正式读者。
+    watermark.0 = changes.collected_through.map(|last| (event.0, last));
     let all = changes
         .scenes
         .get(&event.0)
@@ -406,6 +428,7 @@ fn begin_replay<A: Asset>(event: On<ResidentSceneActivated>, mut changes: ResMut
         local_done: false,
         shared_cursor: 0,
         shared_end: changes.shared.len(),
+        native_end: changes.collected_through.map_or(0, |id| id.id + 1),
         all,
     });
 }
@@ -446,10 +469,10 @@ fn acknowledge_active<A: Asset>(
         return;
     }
     if let Some(token) = activity.active {
-        let serial = changes.shared_serial;
+        let native_available = changes.native_available;
         let overrun = changes.overrun;
         let map = changes.scenes.entry(token).or_default();
-        map.shared_seen = serial;
+        map.native_seen = native_available;
         map.overrun = overrun; // 活动场景原读者已消费本帧资产，不把其正常冷载突发误判为后台丢通知。
     }
 }
@@ -508,9 +531,10 @@ fn replay<A: Asset>(
             .take(remaining)
         {
             replay.shared_cursor += 1;
-            if map.indexed.contains_key(&change.id)
-                || (!replay.all && change.changed <= map.shared_seen)
-            {
+            let changed_while_dormant =
+                map.native_seen < change.changed && change.changed <= replay.native_end;
+            // 超限以后已无法还原丢失消息的身份，按固定预算重新检查全部已登记依赖。
+            if map.indexed.contains_key(&change.id) || (!replay.all && !changed_while_dormant) {
                 continue;
             }
             let event = if assets
@@ -558,32 +582,12 @@ fn forget_type<A: Asset>(world: &mut World, token: ResidentSceneToken, scenes: &
     }
 }
 
-/// 固定类型数的回收，不留下关闭场景的通知和依赖表。
+/// 按安装时登记的资产类型释放关闭场景的通知和依赖表。
 pub(super) fn forget(world: &mut World, token: ResidentSceneToken, scenes: &mut ResidentScenes) {
-    macro_rules! forget { ($($ty:ty),*) => { $(forget_type::<$ty>(world, token, scenes);)* }; }
-    forget!(
-        SceneManifestAsset,
-        ScenePlacementsAsset,
-        ScenePortalsAsset,
-        SceneBoundariesAsset,
-        SceneSurfaceAsset,
-        SceneVegetationAsset,
-        SceneWaterAsset,
-        SceneWaterMaskAsset,
-        SceneSurfaceSourceAsset,
-        SparseHeightManifestAsset,
-        Image,
-        Mesh,
-        WorldAsset,
-        StandardMaterial,
-        feathrise_environment::terrain_surface::TerrainSurfaceMaterial,
-        crate::DynamicWaterMaterial,
-        crate::scenes::ClipmapWaterMaterial,
-        Gltf,
-        AnimationClip
-    );
-    let callbacks = world.get_resource::<ApplicationAssetCleanup>()
-        .map(|value| value.0.clone()).unwrap_or_default();
-    for cleanup in callbacks { cleanup(world, token, scenes); }
+    world.resource_scope(|world, cleanups: Mut<AssetCleanup>| {
+        for cleanup in &cleanups.0 {
+            cleanup(world, token, scenes);
+        }
+    });
     // 根/网格依赖已经随固定预算的实体Remove观察器局部回收。
 }

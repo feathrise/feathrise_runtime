@@ -99,6 +99,7 @@ pub(super) fn install(app: &mut App) {
     install_instance_asset_journal::<SceneManifestAsset>(app);
     install_instance_asset_journal::<SceneVoxelTerrainSource>(app);
     install_instance_asset_journal::<ScenePlacementsAsset>(app);
+    install_instance_asset_journal::<SceneMotionAsset>(app); // 轮转子域的隐藏摆放候选必须看到最新运动源修订。
     install_instance_asset_journal::<ScenePortalsAsset>(app);
     install_instance_asset_journal::<SceneBoundariesAsset>(app);
     install_instance_asset_journal::<SceneSurfaceAsset>(app);
