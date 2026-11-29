@@ -7,6 +7,7 @@ use bevy::ecs::{entity_disabling::Disabled, query::Allow}; // 替换可以回收
 use bevy::prelude::*; // Bevy 常用预导入
 use bevy::render::camera::TemporalJitter; // RR 活动态由时间抖动与两类预通道共同判定。
 use bevy::render::render_resource::TextureFormat; // 离屏纹理格式
+use bevy::transform::helper::TransformHelper;
 
 use crate::components::{
     BillboardCamera, BillboardTemporalGuide, BillboardText, BillboardTextHandle, BillboardTextLink,
@@ -72,11 +73,17 @@ pub fn spawn_billboard_texts(
     mut commands: Commands,            // 创建最终3D Billboard并消费请求组件。
     mut asset_stores: BillboardAssetStores, // 生成与替换共用完整资产集合，不让业务层分别回收文字资源。
     mut bake_pool: ResMut<BillboardBakePool>, // 只把新任务排队，不增加固定相机数量。
-    query: Query<(Entity, &BillboardText, &Transform, Option<&BillboardTextHandle>)>,
+    query: Query<(Entity, &BillboardText, Option<&BillboardTextHandle>), With<Transform>>,
     links: Query<&BillboardTextLink, Allow<Disabled>>, // 重发请求时查找当前实例的完整资产所有权。
+    transforms: TransformHelper,
 ) {
     // 请求消费后即被移除，所以只查询现存请求即可；驻留期间插入的请求不依赖过期的Added/Changed tick。
-    for (owner, spec, transform, previous) in query.iter() {
+    for (owner, spec, previous) in query.iter() {
+        // 请求可能在首帧产生，固定文字从当前层级冻结世界落点，不等待变换传播。
+        let Ok(anchor) = transforms.compute_global_transform(owner) else {
+            continue;
+        };
+        let position = anchor.translation() + Vec3::Y * spec.y_offset;
         if let Some(previous) = previous {
             if let Ok(link) = links.get(previous.0) {
                 // 同一锚点可重发原规格；排队、烘焙或已显示的旧实例都走TTL相同的完整回收路径。
@@ -127,7 +134,7 @@ pub fn spawn_billboard_texts(
                 Mesh3d(mesh.clone()),             // 世界空间文字平面网格。
                 MeshMaterial3d(mat.clone()),      // 世界空间文字平面材质。
                 initial_visibility,               // 裁切模式和排队阶段均由更新系统继续保持隐藏。
-                Transform::from_translation(transform.translation + Vec3::Y * spec.y_offset), // 初始位置与旧实现一致。
+                Transform::from_translation(position), // 文字平面是根实体，位置必须使用世界坐标。
                 bevy::light::NotShadowCaster, // 头顶UI不向场景投射阴影。
             ))
             .id();
@@ -379,33 +386,35 @@ fn release_temporal_guide_camera_layer(
     }
 }
 
-/// Update 系统：每帧跟随宿主、朝向相机、按距离缩放/隐藏，并在 ttl 到期或宿主消失时销毁。
+/// PostUpdate 系统：文字和引导在变换传播前同步到本帧的世界姿态，并处理裁剪与销毁。
 pub fn update_billboard_texts(
     mut commands: Commands,
     time: Res<Time>,
     mut asset_stores: BillboardAssetStores,
-    camera_query: Query<&Transform, (With<BillboardCamera>, Without<BillboardTextLink>)>,
-    owner_query: Query<&Transform, Without<BillboardTextLink>>,
-    mut tag_query: Query<(
+    camera_query: Query<
         Entity,
-        &mut BillboardTextLink,
-        &mut Transform,
-        &mut Visibility,
+        (With<BillboardCamera>, With<Transform>, Without<BillboardTextLink>),
+    >,
+    owner_query: Query<(), (With<Transform>, Without<BillboardTextLink>)>,
+    mut tag_query: Query<(Entity, &mut BillboardTextLink, &mut Visibility), With<Transform>>,
+    mut transforms: ParamSet<(
+        TransformHelper,
+        Query<&mut Transform, With<BillboardTextLink>>,
     )>,
 ) {
     let dt = time.delta_secs();
-    let camera = camera_query.iter().next();
-    for (entity, mut tag, mut transform, mut visibility) in tag_query.iter_mut() {
-        let owner_position = if tag.follow {
-            let Ok(owner_transform) = owner_query.get(tag.owner) else {
-                // 宿主在排队、烘焙或显示任意阶段消失，都立即释放Billboard资源，队列中的旧实体会被安全跳过。
-                despawn_billboard(&mut commands, &mut asset_stores, entity, &tag);
-                continue;
-            };
-            Some(owner_transform.translation) // 单次查询同时完成存在性验证和本帧位置快照。
-        } else {
-            None // 固定文字不读取宿主，保持自身当前位置。
-        };
+    // 先借用Bevy层级计算本帧姿态，再写入文字Transform，保证引导子实体也能同帧传播。
+    let camera = camera_query.iter().next().and_then(|entity| {
+        let world = transforms.p0().compute_global_transform(entity).ok()?;
+        let (_, rotation, position) = world.to_scale_rotation_translation();
+        Some((position, rotation))
+    });
+    for (entity, mut tag, mut visibility) in &mut tag_query {
+        if tag.follow && owner_query.get(tag.owner).is_err() {
+            // 宿主在排队、烘焙或显示任意阶段消失，都立即释放Billboard资源，队列中的旧实体会被安全跳过。
+            despawn_billboard(&mut commands, &mut asset_stores, entity, &tag);
+            continue;
+        }
         if !tag.bake_ready {
             if *visibility != Visibility::Hidden {
                 *visibility = Visibility::Hidden; // 排队和固定相机烘焙期间都不显示未完成纹理，TTL也不在此阶段扣减。
@@ -420,13 +429,26 @@ pub fn update_billboard_texts(
                 continue;
             }
         }
-        // 锚点位置：跟随宿主或保持原位
-        let anchor_pos = match owner_position {
-            Some(position) => position, // 跟随模式使用上方一次查询得到的稳定位置快照。
-            None => transform.translation - Vec3::Y * tag.y_offset, // 固定模式减去高度偏移还原锚点。
+        let owner_position = if tag.follow {
+            let Ok(owner_world) = transforms.p0().compute_global_transform(tag.owner) else {
+                // 层级暂未就绪时暂停显示，跟随目标恢复后由原实例继续跟随。
+                if *visibility != Visibility::Hidden {
+                    *visibility = Visibility::Hidden;
+                }
+                continue;
+            };
+            Some(owner_world.translation())
+        } else {
+            None // 固定文字保持生成时的世界落点。
         };
-        let target_pos = Vec3::new(anchor_pos.x, anchor_pos.y + tag.y_offset, anchor_pos.z);
-        let Some(cam_tf) = camera else {
+        let mut billboard_transforms = transforms.p1();
+        let Ok(mut transform) = billboard_transforms.get_mut(entity) else {
+            continue;
+        };
+        let target_pos = owner_position.map_or(transform.translation, |position| {
+            position + Vec3::Y * tag.y_offset
+        });
+        let Some((camera_position, camera_rotation)) = camera else {
             // 相机查询异常时仍保留前面的 TTL/宿主清理，只隐藏本帧显示，避免临时文字资源泄漏。
             if transform.translation != target_pos {
                 transform.translation = target_pos;
@@ -436,7 +458,7 @@ pub fn update_billboard_texts(
             }
             continue;
         };
-        let dist = cam_tf.translation.distance(target_pos);
+        let dist = camera_position.distance(target_pos);
         if dist > tag.max_distance {
             if *visibility != Visibility::Hidden {
                 *visibility = Visibility::Hidden; // 超出可见距离
@@ -458,8 +480,8 @@ pub fn update_billboard_texts(
         if transform.scale != target_scale {
             transform.scale = target_scale; // 距离缩放 × 用户倍率
         }
-        if transform.rotation != cam_tf.rotation {
-            transform.rotation = cam_tf.rotation; // 朝向相机
+        if transform.rotation != camera_rotation {
+            transform.rotation = camera_rotation; // 朝向相机
         }
     }
 }
