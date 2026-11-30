@@ -23,7 +23,7 @@ feathrise_runtime = { version = "0.2.0", path = "../feathrise_runtime" }
 
 External projects configure patches that match their SDK version. The crates in this repository declare both `version` and `path`. Local builds use the source checkout, and published archives use the corresponding registry versions.
 
-Configure rendering patches in the consuming project's root `Cargo.toml` or in an explicit Cargo configuration. A library's `[patch]` section applies only within its own workspace. The Bevy 0.20.1 source uses patches for `avian3d`, `bevy_anti_alias`, `bevy_render`, `bevy_core_pipeline`, `bevy_extract`, `wgpu-hal`, `dlss_wgpu`, and `wgpu-ffx`. With the crates.io SDK, use the Git revision of the standalone patches repository that matches the release.
+Configure rendering patches in the consuming project's root `Cargo.toml` or in an explicit Cargo configuration. A library's `[patch]` section applies only within its own workspace. The Bevy 0.20.1 source uses patches for `avian3d`, `bevy_anti_alias`, `bevy_render`, `bevy_core_pipeline`, `bevy_extract`, `wgpu-hal`, `dlss_wgpu`, and `wgpu-ffx`. The current source uses `tag = "0.3.0"` from the standalone patches repository, with the exact commit pinned in `Cargo.lock`. With the crates.io SDK, select the patches matching that release.
 
 Feathrise uses `sdk-source.toml` to select the source for scene projects. For older projects that use the registry, `version` selects the published SDK version, and `git` and `rev` select the matching patches repository and revision.
 

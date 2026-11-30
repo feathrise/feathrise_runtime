@@ -27,7 +27,7 @@ feathrise_runtime = { version = "0.2.0", path = "../feathrise_runtime" }
 
 外部工程按 SDK 版本配置配套补丁。本仓内部子库同时声明 `version` 与 `path`。本地使用源码，发布归档中的依赖转为 registry 版本。
 
-渲染补丁必须在消费工程的根 `Cargo.toml` 或显式 Cargo 配置中提供，库包自己的 `[patch]` 不会向上传递。0.20.1 源码的补丁包括 `avian3d`、`bevy_anti_alias`、`bevy_render`、`bevy_core_pipeline`、`bevy_extract`、`wgpu-hal`、`dlss_wgpu` 和 `wgpu-ffx`。使用 crates.io SDK 时，从独立补丁仓的配套 Git 提交取得该发布版本的补丁。
+渲染补丁必须在消费工程的根 `Cargo.toml` 或显式 Cargo 配置中提供，库包自己的 `[patch]` 不会向上传递。0.20.1 源码的补丁包括 `avian3d`、`bevy_anti_alias`、`bevy_render`、`bevy_core_pipeline`、`bevy_extract`、`wgpu-hal`、`dlss_wgpu` 和 `wgpu-ffx`。当前源码统一使用独立补丁仓的 `tag = "0.3.0"`，实际提交由 `Cargo.lock` 固定；使用 crates.io SDK 时选择与其发布版本配套的补丁。
 
 Feathrise 的 `sdk-source.toml` 为场景工程选择配套源码。历史工程使用 registry 时，`version` 指定已发布的 SDK 版本，`git` 和 `rev` 指定配套补丁的仓库和修订。
 
