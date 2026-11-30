@@ -18,7 +18,7 @@ cd feathrise_runtime
 
 共用的演示插件在空场景里创建一个 `PrimarySceneView`。加载已保存场景的工程应初始化场景已有的主相机，避免叠加第二台窗口相机。[共用场景](../examples/support/mod.rs)
 
-每个示例都有自己的 `Cargo.toml`、`editor-project.json`、`src/` 和 `assets/`。各自的 `assets/` 包含空场景目录及建筑、院落、植被、地表、水体和世界环境的中性配置。两个示例共用 SDK 工作区的 `Cargo.lock` 和 `target/`。
+每个示例都有自己的 `Cargo.toml`、`feathrise.toml`、`src/` 和 `assets/`。各自的 `assets/` 包含空场景目录及建筑、院落、植被、地表、水体和世界环境的中性配置。两个示例共用 SDK 工作区的 `Cargo.lock` 和 `target/`。
 
 ## 默认字体与特性
 
@@ -81,7 +81,7 @@ fn main() -> Result<(), String> {
 }
 ```
 
-`load` 从工程的 Cargo 清单目录向上最多查找 16 层 `editor-project.json`，验证 `format=2`、`game_entry={"kind":"saved-world","version":1}`、匹配的 `package` 和 `cargo_manifest`，以及 1～16 个真实资产目录与独立 `editor_data` 路径。路径不能跳出工程或经过符号链接；`name`、`id` 也必须有效。`run` 随后读取主资产根的 `scenes/catalog.scene_catalog.json`：空目录允许空世界；工程根的 startup.scene.json 保存可选启动场景。未设置时采用首个已发布场景。
+`load` 从工程的 Cargo 清单目录向上最多查找 16 层 `feathrise.toml`，验证 `format=2`、`game_entry={"kind":"saved-world","version":1}`、匹配的 `package` 和 `cargo_manifest`，以及 1～16 个真实资产目录与独立 `editor_data` 路径。SDK 仍可读取尚未经过编辑器迁移的旧 `editor-project.json`，但新工程和示例只使用 `feathrise.toml`。路径不能跳出工程或经过符号链接；`name`、`id` 也必须有效。`run` 随后读取主资产根的 `scenes/catalog.scene_catalog.json`：空目录允许空世界；工程根的 startup.scene.json 保存可选启动场景。未设置时采用首个已发布场景。
 
 两个仓内示例都通过 `ProjectContext::load` 从启动目录读取各自的工程清单。`CARGO_PKG_NAME` 在工程源码中展开，用于校验清单的 `package`。显式构造上下文的工程需要自行提供有效、规范化的工程根、非空资产根及公共目录文件。
 
