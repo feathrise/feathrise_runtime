@@ -77,11 +77,7 @@ pub(super) fn create_vegetation_root(
         ))
         .id();
     if blade_layer_count > 0 {
-        let origin = Vec3::new(
-            pending.manifest.default_spawn[0],
-            pending.manifest.terrain.base_height,
-            pending.manifest.default_spawn[2],
-        );
+        let origin = Vec3::new(0.0, pending.manifest.terrain.base_height, 0.0); // 首帧按场景原点准备植被窗口。
         // Clipmap页已经携带同版真实范围；旧v2量程仅服务GLB，不能裁掉新浮点山峰或深谷的草窗。
         let (height_min, height_max) = pending.clipmap_height.as_ref().map_or_else(
             || (pending.manifest.terrain.base_height,

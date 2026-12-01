@@ -562,7 +562,8 @@ pub struct SceneManifestAsset {
     pub world_min: [f32; 2],
     /// 旧主地形采样最大端点；新空容器保留单位占位值，实际范围由内容对象提供。
     pub world_max: [f32; 2],
-    /// 没有传送目标时的安全出生点。
+    /// 旧清单兼容字段；默认进入场景固定从原点按物理地面射线落位，保存时归零。
+    #[serde(default, deserialize_with = "deserialize_legacy_default_spawn", serialize_with = "serialize_origin_spawn")]
     pub default_spawn: [f32; 3],
     /// 可选天空盒及其可见亮度、漫反射补光、镜面反射和方向；旧清单缺省时保持无天空盒。
     #[serde(default)]
@@ -663,10 +664,21 @@ impl SceneManifestAsset {
             .then_some(Rect::from_corners(min, max))
     }
 
-    /// 返回默认出生点。
+    /// 默认进入场景只给出水平原点；玩家高度由统一地面射线确定。
     pub fn default_spawn_vec3(&self) -> Vec3 {
-        Vec3::from_array(self.default_spawn)
+        Vec3::ZERO
     }
+}
+
+fn deserialize_legacy_default_spawn<'de, D>(deserializer: D) -> Result<[f32; 3], D::Error>
+where D: serde::Deserializer<'de> {
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?; // 旧作者坐标不再影响新游戏或传送落点。
+    Ok([0.0; 3])
+}
+
+fn serialize_origin_spawn<S>(_: &[f32; 3], serializer: S) -> Result<S::Ok, S::Error>
+where S: serde::Serializer {
+    [0.0; 3].serialize(serializer) // 保留字段供旧版公开 SDK 读取，值始终是原点。
 }
 
 /// 地形源、分辨率和构建产物描述。
@@ -792,12 +804,12 @@ fn default_portal_label_customized() -> bool {
     true // 新建记录会显式写false；只有旧Serde输入走该兼容默认值。
 }
 
-/// 传送目标的稳定跨文件引用；没有传送点ID时使用目标场景清单的安全默认出生点。
+/// 传送目标的稳定跨文件引用；没有传送点ID时从目标场景原点射线落地。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenePortalTarget {
     /// 目标场景ID。
     pub scene_id: SceneId,
-    /// 目标场景内的传送点ID；`None`明确表示使用清单`default_spawn`，并兼容旧JSON中的字符串字段。
+    /// 目标场景内的传送点ID；`None`明确表示原点自动贴地，并兼容旧JSON中的字符串字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portal_id: Option<String>,
 }
@@ -811,15 +823,15 @@ impl ScenePortalTarget {
         }
     }
 
-    /// 构造指向目标场景清单安全默认出生点的引用。
+    /// 构造指向目标场景默认原点落点的引用。
     pub fn default_spawn(scene_id: SceneId) -> Self {
         Self {
-            scene_id,          // 默认出生点仍明确属于唯一目标场景。
+            scene_id,          // 默认落点仍明确属于唯一目标场景。
             portal_id: None, // 缺少传送点ID是正式语义，不使用保留字符串伪造虚拟传送点。
         }
     }
 
-    /// 返回目标是否使用场景清单中的安全默认出生点。
+    /// 返回目标是否使用场景原点自动贴地落点。
     pub fn uses_default_spawn(&self) -> bool {
         self.portal_id.is_none() // UI与运行时共享同一显式判定，避免各自约定魔法ID。
     }

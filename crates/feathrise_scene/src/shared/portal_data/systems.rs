@@ -145,10 +145,7 @@ fn resolve_target_spawn_bound(
         let arrival=target.arrival_terrain_binding.as_ref().map(|binding|resolve_binding(target_manifest,binding)).transpose()?.map_or(target.arrival,|pose|pose.translation);
         finite_vec3(arrival, &format!("目标传送点{}到达位置", target.id))?
     } else {
-        finite_vec3(
-            target_manifest.default_spawn,
-            &format!("目标场景{}默认起始位置", record.target.scene_id),
-        )? // 默认出生点是场景清单的显式安全落点，不使用几何中心猜测高度。
+        Vec3::ZERO // 默认端点只固定水平原点；玩家到场后用现有地面射线确定站立高度。
     };
     validate_position_in_scene(target_manifest, arrival, "目标到达位置")?;
     Ok((target_scene, target_display_name.to_owned(), arrival)) // 名称与出生点在同一次完整解析中采用。
@@ -665,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn target_without_portal_id_uses_manifest_default_spawn_without_portal_asset() {
+    fn target_without_portal_id_uses_origin_without_portal_asset() {
         let target_scene_id = SceneId::parse("MAP-default-arrival").expect("测试场景ID有效");
         let mut manifests = Assets::<SceneManifestAsset>::default(); // 只登记目标清单，不登记目标传送图。
         let manifest_handle = manifests.add(SceneManifestAsset {
@@ -681,7 +678,7 @@ mod tests {
             runtime_scene: "data_driven".to_owned(), // 使用已发布动态场景绑定。
             world_min: [-64.0, -64.0],                   // 默认落点位于受检范围内。
             world_max: [64.0, 64.0],                     // 提供合法二维世界边界。
-            default_spawn: [7.0, 3.5, -9.0],             // 期望玩家实际生成的安全坐标。
+            default_spawn: [7.0, 3.5, -9.0],             // 旧清单值不得覆盖默认原点。
             environment: SceneEnvironmentDescriptor::default(), // 目标解析不依赖环境资源。
             terrain: SceneTerrainDescriptor {resolved_stitches: Default::default(),
                 kind: SceneTerrainKind::Gltf, // 合法清单仍需提供完整地形描述。
@@ -732,7 +729,7 @@ mod tests {
             label_customized: true,    // 测试名称是显式作者名而非自动默认快照。
             position: [0.0, 0.0, 0.0], // 源触发位置不在本函数检查范围。
             arrival: [1.0, 0.0, 0.0],  // 源arrival只供其他场景传入。
-            target: ScenePortalTarget::default_spawn(target_scene_id.clone()), // 明确选择清单默认出生点。
+            target: ScenePortalTarget::default_spawn(target_scene_id.clone()), // 明确选择目标场景原点自动贴地。
             color_srgba: [1.0, 1.0, 1.0, 1.0],                             // 提供完整记录颜色。
             arrow_degrees: 0.0,                                            // 提供完整记录方向。
         };
@@ -744,7 +741,7 @@ mod tests {
 
         assert_eq!(scene, ScenePhase::Active); // 场景仍从目标清单解析。
         assert_eq!(display_name, "默认落点场景"); // 加载页名称来自同一清单快照。
-        assert_eq!(spawn, Vec3::new(7.0, 3.5, -9.0)); // 玩家最终生成在default_spawn而不是几何中心。
+        assert_eq!(spawn, Vec3::ZERO); // 玩家随后按物理地面射线确定实际站立高度。
         // 同一目标以新公共名称保存时，传送结果不变；未知类型仍明确失败。
         manifests.get_mut(&manifest_handle).unwrap().runtime_scene = "data_driven".into();
         let public = resolve_target_spawn(&record, &registry, &manifests, &portal_assets, None).unwrap();

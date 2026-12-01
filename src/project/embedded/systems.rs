@@ -380,13 +380,13 @@ fn publish_snapshot(world: &mut World, runtime: &mut Runtime) -> Result<(), Stri
         ..default()
     });
     if scene_changed {
-        world.resource_mut::<crate::project::ProjectViewOrigin>().0 = Vec3::from_array(value.spawn);
+        world.resource_mut::<crate::project::ProjectViewOrigin>().0 = Vec3::ZERO;
         world
             .resource_mut::<ActiveDynamicScene>()
             .select(value.scene_id.clone());
         let mut destination = world.resource_mut::<feathrise_portal::PortalDestination>();
         destination.dynamic_scene_id = Some(value.scene_id.0.clone());
-        destination.spawn_pos = Some(Vec3::from_array(value.spawn));
+        destination.spawn_pos = Some(Vec3::ZERO); // 热切换默认从原点按地面射线落位。
         world.insert_resource(
             PendingSceneTransition::named(ScenePhase::Active, &value.name).with_fresh_world(),
         );

@@ -19,8 +19,7 @@ use std::{
 pub(crate) struct SavedGameStartup {
     pub scene_id: SceneId,
     pub name: String,
-    pub spawn: Vec3,
-    // 仅显式运行验收需要目录条目核对来源；正式启动只保留场景身份、名称与出生点。
+    // 仅显式运行验收需要目录条目核对来源；默认玩家位置由原点射线求得。
     #[cfg(feature = "validation")]
     pub entry: SceneCatalogEntry,
 }
@@ -100,14 +99,10 @@ fn resolve_startup(
     if manifest.world_bounds().is_none() {
         return Err(format!("启动场景{}的世界范围无效：{}", entry.id, path.display()));
     }
-    if !manifest.default_spawn.iter().all(|value| value.is_finite()) {
-        return Err("启动场景起始位置包含非有限数值".into());
-    }
     check()?;
     Ok(Some(SavedGameStartup {
         scene_id: entry.id.clone(),
         name: manifest.display_name,
-        spawn: Vec3::from_array(manifest.default_spawn),
         #[cfg(feature = "validation")]
         entry,
     }))

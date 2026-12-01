@@ -25,7 +25,7 @@ pub use author_preview::{AuthorRuntimePreview, AuthorRuntimePreviewScene, Author
 pub use feathrise_scene_core::view::PrimarySceneView;
 pub use feathrise_scene::SceneRuntimeObserver;
 
-/// 本次显式保存场景的起始参考点；工程可据此选择自己的视图，不代表角色实例。
+/// 工程视图以场景原点为初始参考点；观察角度由工程设置决定，不代表角色最终贴地高度。
 #[derive(bevy::prelude::Resource)]
 pub struct ProjectViewOrigin(pub bevy::prelude::Vec3);
 /// 工程的初始观察角度；两者均为3D，后续导航由工程自己的相机控制器决定。
