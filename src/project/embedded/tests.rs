@@ -328,7 +328,6 @@ fn scene_tree_queries_wait_for_the_new_scene_to_be_active() {
             generation: 2,
             scene_id: next.clone(),
             name: "新场景".into(),
-            spawn: [0.0; 3],
             files: default(),
             paths: default(),
             reload_paths: default(),

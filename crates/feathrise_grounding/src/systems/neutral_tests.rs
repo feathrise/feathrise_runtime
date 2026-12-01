@@ -33,6 +33,19 @@ fn assert_y(app: &App, entity: Entity, expected: f32) {
 }
 
 #[test]
+fn origin_request_uses_ray_height_instead_of_initial_y() {
+    let mut app = physics_app();
+    app.world_mut().spawn((
+        Transform::from_xyz(0.0, 2.5, 0.0),
+        RigidBody::Static,
+        Collider::cuboid(10.0, 1.0, 10.0),
+    )); // 原点正上方的真实地表顶面位于 Y=3，不能把玩家留在请求高度零。
+    let actor = app.world_mut().spawn((Transform::IDENTITY, GroundSnap::new(0.5))).id();
+    tick(&mut app);
+    assert_y(&app, actor, 3.5); // 射线命中高度加上角色根的既有离地偏移。
+}
+
+#[test]
 fn shared_plugin_needs_no_game_state_and_obeys_application_collision_readiness() {
     #[derive(Resource, Default)]
     struct CollisionReady(bool);

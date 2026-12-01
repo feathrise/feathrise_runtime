@@ -371,16 +371,7 @@ pub(in crate::scenes::dynamic_scene) fn drive_dynamic_mesh_residency(
         }
     }
     let mut resident_changed = false; // 只在块增删时额外触发一次近场物理核对。
-    let fallback = state
-        .pending
-        .as_ref()
-        .map(|pending| {
-            Vec2::new(
-                pending.manifest.default_spawn[0],
-                pending.manifest.default_spawn[2],
-            )
-        })
-        .unwrap_or(Vec2::ZERO); // 相机尚未出现的首帧从正式出生点准备最近块。
+    let fallback = Vec2::ZERO; // 相机尚未出现的首帧从默认原点准备最近块。
     let focus = cameras
         .single()
         .map(|camera| frame.to_local(camera.translation).xz())

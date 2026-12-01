@@ -126,9 +126,7 @@ fn prepare_project_app(
         .insert_resource(project.clone())
         .init_resource::<StartupDisplayPreferences>()
         .init_resource::<StartupWindowPolicy>()
-        .insert_resource(crate::project::ProjectViewOrigin(
-            startup.as_ref().map(|value| value.spawn).unwrap_or_default(),
-        ));
+        .insert_resource(crate::project::ProjectViewOrigin(Vec3::ZERO)); // 工程视口从场景原点观察。
     if let Some(startup) = startup {
         app.insert_resource(startup);
     } else {
@@ -177,7 +175,7 @@ fn enter_saved_scene(
 ) {
     active.select(startup.scene_id.clone());
     destination.dynamic_scene_id = Some(startup.scene_id.0.clone());
-    destination.spawn_pos = Some(startup.spawn);
+    destination.spawn_pos = Some(Vec3::ZERO); // 玩家随后由统一地面射线求实际站立高度。
     // false保留明确启动场景及工程配置，不经原游戏菜单选择或重置。
     commands.insert_resource(
         PendingSceneTransition::named(ScenePhase::Active, &startup.name)

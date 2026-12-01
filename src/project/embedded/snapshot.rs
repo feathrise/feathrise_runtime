@@ -13,7 +13,6 @@ pub(super) struct PreparedSnapshot {
     pub generation: u64,
     pub scene_id: SceneId,
     pub name: String,
-    pub spawn: [f32; 3],
     pub files: Arc<Files>,
     pub paths: Vec<String>,
     pub reload_paths: Vec<String>,
@@ -48,14 +47,6 @@ pub(super) fn prepare(
         || !snapshot.manifest.is_data_driven()
     {
         return Err("作者快照的场景、版本或运行类型不一致".into());
-    }
-    if !snapshot
-        .manifest
-        .default_spawn
-        .iter()
-        .all(|value| value.is_finite())
-    {
-        return Err("作者快照起始位置无效".into());
     }
     let mut files = snapshot.asset_overrides;
     // 未保存目录只存在内存，保留本工程其他场景条目和正式路径。读取/编码均在后台。
@@ -247,7 +238,6 @@ pub(super) fn prepare(
         generation,
         scene_id: id,
         name: snapshot.manifest.display_name,
-        spawn: snapshot.manifest.default_spawn,
         paths,
         reload_paths,
         reads,

@@ -269,6 +269,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_default_spawn_is_ignored_and_saved_as_origin() {
+        let source = serde_json::json!({
+            "schema_version": SCENE_SCHEMA_VERSION, "id": "MAP-ORIGIN", "display_name": "原点场景",
+            "runtime_scene": "data_driven", "world_min": [-32.0, -32.0], "world_max": [32.0, 32.0],
+            "default_spawn": [21.0, 7.0, -13.0]
+        });
+        let mut manifest: SceneManifestAsset = serde_json::from_value(source.clone()).unwrap();
+        assert_eq!(manifest.default_spawn_vec3(), Vec3::ZERO);
+        assert_eq!(manifest.default_spawn, [0.0; 3]); // 旧文件的作者坐标在加载边界被丢弃。
+        manifest.default_spawn = [4.0, 5.0, 6.0];
+        let saved = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(saved["default_spawn"], serde_json::json!([0.0, 0.0, 0.0])); // 旧SDK仍能读取兼容字段。
+        let mut without_spawn = source;
+        without_spawn.as_object_mut().unwrap().remove("default_spawn");
+        assert_eq!(serde_json::from_value::<SceneManifestAsset>(without_spawn).unwrap().default_spawn, [0.0; 3]);
+    }
+
+    #[test]
     fn legacy_collision_modes_migrate_to_single_shared_lod_format() {
         let mut terrain: SceneTerrainDescriptor = serde_json::from_value(serde_json::json!({
             "kind": "sparse_clipmap",

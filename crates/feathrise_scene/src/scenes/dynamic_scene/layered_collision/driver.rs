@@ -103,7 +103,7 @@ pub(crate) fn drive_layered_collision(
         .iter()
         .next()
         .map(|player| frame.to_local(player.translation).xz())
-        .unwrap_or(Vec2::new(map.default_spawn[0], map.default_spawn[2])); // 首载用出生点，不跟相机或F12。
+        .unwrap_or(Vec2::ZERO); // 首载先准备原点附近碰撞，供默认玩家落点射线查询。
     if region.center != center {
         region.center = center;
         region.revision = region.revision.wrapping_add(1);

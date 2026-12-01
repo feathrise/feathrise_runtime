@@ -260,7 +260,6 @@ mod tests {
             generation: 1,
             scene_id: scene.clone(),
             name: "修复后的场景".into(),
-            spawn: [0.0; 3],
             files: files(b"repaired"),
             paths: vec![SOURCE.into()],
             reload_paths: vec![SOURCE.into()],

@@ -17,7 +17,7 @@ pub struct PortalVisualMeshes {
 /// 玩家碰触判定与角色落点解释由游戏适配器拥有，公共库不安装这些策略。
 #[derive(Resource, Default, Debug)] // 资源 + 调试 + 默认值支持
 pub struct PortalDestination {
-    pub spawn_pos: Option<Vec3>, // 目标出生坐标（None 表示使用场景默认位置）
+    pub spawn_pos: Option<Vec3>, // 显式到达位置；None 时由玩家入口从场景原点请求贴地。
     pub dynamic_scene_id: Option<String>, // DynamicSceneRoot进入前保存目标SceneId，静态场景保持None。
 }
 
