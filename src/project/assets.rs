@@ -23,13 +23,17 @@ use std::{
 pub(super) fn install(app: &mut App, project: &ProjectContext) -> Result<AssetPlugin, String> {
     let overlay = app.world().get_resource::<crate::project::embedded::asset_overlay::AssetOverlay>().cloned();
     let first = project.asset_roots.first().ok_or("工程未登记默认资产根")?;
+    #[cfg(feature = "asset_pak")]
+    let asset_base = super::delivery::asset_base(project)?;
+    #[cfg(not(feature = "asset_pak"))]
+    let asset_base = project.root.clone();
     let mut sources = Vec::with_capacity(project.asset_roots.len());
     for (index, root) in project.asset_roots.iter().enumerate() {
         // 沿清单登记路径检查每级目录，避免把更换后的链接目标当作原资产根。
         let relative = root
-            .strip_prefix(&project.root)
+            .strip_prefix(&asset_base)
             .map_err(|_| format!("工程资产根不属于当前工程：{}", root.display()))?;
-        let root = checked_existing(&project.root, relative, true)
+        let root = checked_existing(&asset_base, relative, true)
             .map_err(|error| format!("工程资产根不可用：{}：{error}", root.display()))?;
         let root = Arc::<Path>::from(root);
         // 保留生产FileWatcher，替换的reader只负责来源归属，不再检查图片尺寸/GLB节点/文件容量。
