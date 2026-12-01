@@ -6,6 +6,8 @@ pub mod author_visuals;
 mod assets;
 mod config;
 mod context;
+#[cfg(feature = "asset_pak")]
+mod delivery;
 pub mod embedded;
 // 运行验收需显式编译开启，普通工程不带截图/作者探测实现。
 #[cfg(feature = "validation")]

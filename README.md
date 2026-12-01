@@ -57,6 +57,8 @@ Feathrise 的 `sdk-source.toml` 为场景工程选择配套源码。历史工程
 | --- | --- |
 | `raytracing`（默认） | 编入光追能力，实际启用取决于工程设置和设备支持 |
 | `default_font`（默认） | 内嵌 Noto Sans CJK 默认字体与 OFL 文本 |
+| `asset_pak` | 读取编辑器导出的 PAK 基础包及增量资产快照 |
+| `embedded_assets` | 通过 `bevy_embedded_assets` 将本次导出资产编入程序，同时启用 `asset_pak` |
 | `dlss`、`dlss_frame_generation`、`rtx_rendering` | DLSS、Vulkan 与光追集成组合，[构建前提](crates/feathrise_frame_generation/README.md)分别覆盖 NGX 与 Streamline |
 | `fsr`、`fsr3_upscaling`、`fsr3_frame_generation` | FSR 超分和帧生成组合；帧生成需显式提供原生 ZIP，或用包内脚本显式源码准备 |
 | `test_panel` | 供工程启用的调试特性 |
@@ -64,6 +66,8 @@ Feathrise 的 `sdk-source.toml` 为场景工程选择配套源码。历史工程
 | `validation` | 启用工程验收及报告 |
 
 需要验收报告的工程构建启用 `feathrise_runtime/validation`。工程启动和公共运行装配分别位于根包的 `project`、`app` 模块，沿用同一功能开关。
+
+编辑器按导出选择启用 `feathrise_runtime/asset_pak` 或 `feathrise_runtime/embedded_assets`，普通外置资产无需额外特性。两者在 Bevy 启动前将完整快照校验并展开到系统临时目录，之后仍使用同一文件资产源；首次启动需要可写缓存和快照对应的磁盘空间。固定旧 Git 修订的工程需要同时更新 SDK 提交与工程锁文件，不能仅增加构建参数。
 
 启用 `default_font` 时，运行库通过 crates.io 依赖 `feathrise_font` 总包。总包在编译期拼回原件并校验 SHA-256。OFL 原文随字体包及运行库提供。`DefaultFontPlugin` 在 Bevy `DefaultPlugins` 后安装，只替换 Bevy 自带默认字体，保留工程已提供的默认字体与控件显式字体。字体编入程序，运行时不读取源码目录。需要自定字体的工程可设置 `default-features = false`，再按需开启 `raytracing` 等特性。
 

@@ -64,7 +64,7 @@ impl ProjectContext {
         for _ in 0..16 {
             let Some(root) = ancestor else { break };
             if let Some(descriptor) = Self::find_descriptor(root)? {
-                return Self::from_descriptor(root, &descriptor, Some(&manifest), package);
+                return Self::from_descriptor(root, &descriptor, Some(&manifest), package, root);
             }
             ancestor = root.parent();
         }
@@ -86,7 +86,15 @@ impl ProjectContext {
         }
         let expected_id = text(&marker, "project_id", 128)?;
         let descriptor = Self::find_descriptor(&root)?.ok_or("导出包缺少工程清单")?;
-        let project = Self::from_descriptor(&root, &descriptor, None, package)?;
+        let mode = marker["asset_mode"].as_str().unwrap_or("external");
+        #[cfg(feature = "asset_pak")]
+        let asset_base = super::delivery::prepare(&root, &marker)?;
+        #[cfg(not(feature = "asset_pak"))]
+        let asset_base = if mode == "external" { root.clone() } else {
+            return Err("当前工程 SDK 未编入所选资产交付方式，请更新 SDK 后重新导出".into());
+        };
+        if !matches!(mode, "external" | "pak" | "embedded") { return Err("不支持的资产交付方式".into()); }
+        let project = Self::from_descriptor(&root, &descriptor, None, package, &asset_base)?;
         if project.id != expected_id {
             return Err("工程导出标记与运行描述的工程身份不一致".into());
         }
@@ -97,7 +105,7 @@ impl ProjectContext {
         &self.asset_roots[0]
     }
 
-    fn from_descriptor(root: &Path, descriptor: &Path, manifest: Option<&Path>, package: &str) -> Result<Self, String> {
+    fn from_descriptor(root: &Path, descriptor: &Path, manifest: Option<&Path>, package: &str, asset_base: &Path) -> Result<Self, String> {
         let relative = descriptor.strip_prefix(root).map_err(|_| "工程清单不属于当前工程")?;
         let path = checked_existing(root, relative, false)?;
         let value = read_descriptor_file(&path)?;
@@ -140,7 +148,7 @@ impl ProjectContext {
                 return Err("工程相对路径不能为空".into());
             }
             // 启动读取和 Bevy 资产源绑定同一真实目录，接受 Windows 下有效的大小写别名。
-            let root = checked_existing(root, relative, true)?;
+            let root = checked_existing(asset_base, relative, true)?;
             if contains(&root, &data) || contains(&data, &root) {
                 return Err("资产根与作者数据目录不得相互包含".into());
             }
@@ -207,7 +215,7 @@ pub(crate) fn read_small_file(path: &Path, limit: u64) -> Result<Vec<u8>, String
     Ok(bytes)
 }
 
-fn validate_relative(relative: &Path, allow_empty: bool) -> Result<(), String> {
+pub(super) fn validate_relative(relative: &Path, allow_empty: bool) -> Result<(), String> {
     if !allow_empty && relative.as_os_str().is_empty() {
         return Err("工程相对路径不能为空".into());
     }

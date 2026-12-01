@@ -53,6 +53,8 @@ At the project root, `startup.scene.json` uses format version 2 to store the pro
 | --- | --- |
 | `raytracing` (default) | Compiles in ray tracing support. Activation depends on project settings and device support. |
 | `default_font` (default) | Embeds the default Noto Sans CJK font and its OFL license text. |
+| `asset_pak` | Loads base PAK archives and incremental asset snapshots exported by the editor. |
+| `embedded_assets` | Embeds the current export's assets through `bevy_embedded_assets`; also enables `asset_pak`. |
 | `dlss`, `dlss_frame_generation`, `rtx_rendering` | Integrate DLSS with Vulkan and ray tracing. [NGX and Streamline build requirements](crates/feathrise_frame_generation/README.md) |
 | `fsr`, `fsr3_upscaling`, `fsr3_frame_generation` | Enable FSR upscaling and frame generation. Frame generation requires an explicitly supplied native ZIP or a native package explicitly built from source with the bundled scripts. |
 | `test_panel` | Provides debugging tools that projects can enable. |
@@ -60,6 +62,8 @@ At the project root, `startup.scene.json` uses format version 2 to store the pro
 | `validation` | Enables project validation and reporting. |
 
 Enable `feathrise_runtime/validation` in project builds that need validation reports. The root crate's `project` and `app` modules share this flag for project startup and shared runtime setup, respectively.
+
+The editor enables `feathrise_runtime/asset_pak` or `feathrise_runtime/embedded_assets` for the selected export mode. External assets need neither feature. Both modes verify and extract a complete snapshot into the system temporary directory before Bevy starts, then reuse the existing file asset source. First launch requires writable cache space for that snapshot. Projects pinned to an older Git revision must update both the SDK revision and their Cargo lockfile; adding a build flag alone is insufficient.
 
 With `default_font` enabled, the runtime depends on the `feathrise_font` package from crates.io. That package reconstructs the original font at compile time and verifies its SHA-256 hash. The original OFL text ships with the font package and the runtime. Install `DefaultFontPlugin` after Bevy's `DefaultPlugins`. It replaces only Bevy's built-in default font and respects project-provided defaults and fonts set explicitly on widgets. The font is embedded in the executable and available independently of the source directory. Projects that supply their own font can set `default-features = false` and then enable features such as `raytracing` as needed.
 

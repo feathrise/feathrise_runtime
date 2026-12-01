@@ -23,6 +23,7 @@ serde_json = "=1.0.154"
 toml = "1.1.4"
 sha2 = { version = "=0.11.0" } # 嵌入握手独立核对当前真实EXE，不复述宿主提供的构建身份。
 subsecond = { version = "=0.7.9", optional = true } # 与已验证dx固定版本一致；旧补丁库保留到进程退出。
+bevy_embedded_assets = { version = "=0.17.0", features = ["default-source"], optional = true } # 导出专用：由本次 BEVY_ASSET_PATH 冻结资产快照。
 feathrise_editor_protocol = { version = "0.2.0", path = "crates/feathrise_editor_protocol" }
 feathrise_ui_widgets = { version = "0.2.0", path = "crates/feathrise_ui_widgets" } # 预览工具条与编辑器共用现代拾取三态。
 raw-window-handle = "=0.6.2"
@@ -58,6 +59,8 @@ default = ["raytracing", "default_font"]
 default_font = ["dep:feathrise_font"]
 validation = ["dep:feathrise_vegetation"] # 作者探测与截图只进入显式验收构建。
 function_hotpatch = ["bevy/hotpatching", "dep:subsecond"]
+asset_pak = [] # 独立交付资产快照；启动前展开到按摘要隔离的用户缓存，复用现有文件资产源。
+embedded_assets = ["asset_pak", "dep:bevy_embedded_assets"]
 dynamic_linking = ["bevy/dynamic_linking"] # 原公共装配的显式开发选项，原生插件保持可自行选择。
 raytracing = ["dep:feathrise_raytracing"]
 dlss = ["dlss_frame_generation"]
