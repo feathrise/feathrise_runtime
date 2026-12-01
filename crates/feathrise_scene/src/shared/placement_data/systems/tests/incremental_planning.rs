@@ -41,7 +41,7 @@ fn asset_id<A: Asset>(value: u128) -> AssetId<A> {
 /// 构造一条位于测试Rect内的普通placement。
 fn record(index: usize) -> ScenePlacementRecord {
     ScenePlacementRecord {
-        mesh_lod: None,
+        collision_layer: Default::default(), mesh_lod: None,
         terrain_binding: None,
         editor: Default::default(),
         terrain_patch: None,
@@ -267,7 +267,8 @@ fn water_bindings_use_a_budget_independent_from_record_count() {
 
 #[test]
 fn mesh_lod_policy_enters_complete_plan_and_mid_record_policy_change_rejects_partial_source() {
-    for change_policy in [false, true] {
+    let layer = feathrise_scene_content::CollisionLayerId(5);
+    for (change_policy, change_layer) in [(false,false), (true,false), (false,true)] {
         let map = SceneId::parse("MAP-lod-plan").unwrap();
         let policy = feathrise_scene_content::MeshLodPolicy {
             display: feathrise_scene_content::MeshLodMode::Override(feathrise_scene_content::MeshDisplayLodSettings { max_error_pixels: 0.5, ..Default::default() }),
@@ -275,9 +276,11 @@ fn mesh_lod_policy_enters_complete_plan_and_mid_record_policy_change_rejects_par
         };
         let mut first = record(0);
         first.mesh_lod = Some(policy);
+        first.collision_layer = layer;
         first.water_surfaces = (0..32).map(water_surface).collect();
         let mut second = record(1);
         second.mesh_lod = Some(policy);
+        second.collision_layer = layer;
         second.water_surfaces = (0..64).map(|index| water_surface(100 + index)).collect();
         let mut document = ScenePlacementsAsset { schema_version: feathrise_scene_content::SCENE_SCHEMA_VERSION, scene_id: map.clone(), placements: vec![first, second] };
         let mut work = planning::begin_planning(1, 1, map, 1, TEST_BUILDING_PRESET_REVISION,
@@ -286,6 +289,7 @@ fn mesh_lod_policy_enters_complete_plan_and_mid_record_policy_change_rejects_par
         let registry = empty_building_registry();
         let mut load = |value: &ScenePlacementRecord| {
             assert_eq!(value.mesh_lod, Some(policy));
+            assert_eq!(value.collision_layer, layer);
             (Handle::<WorldAsset>::default(), None)
         };
         let first_frame = planning::advance_planning(&mut work, &document, &registry, &mut load).unwrap();
@@ -293,8 +297,9 @@ fn mesh_lod_policy_enters_complete_plan_and_mid_record_policy_change_rejects_par
         assert_eq!(work.plans.len(), 1);
         assert_eq!(work.plans[0].record.mesh_lod, Some(policy));
         if change_policy { document.placements[1].mesh_lod = None; }
+        if change_layer { document.placements[1].collision_layer = Default::default(); }
         let second_frame = planning::advance_planning(&mut work, &document, &registry, &mut load);
-        if change_policy {
+        if change_policy || change_layer {
             assert!(second_frame.unwrap_err().contains("换代"));
         } else {
             assert!(second_frame.unwrap().complete);

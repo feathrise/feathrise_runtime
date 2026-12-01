@@ -56,6 +56,9 @@ pub struct CourtyardPresetDescriptor {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CourtyardMemberDescriptor {
+    /// 院落重复盖印时保留成员对工程碰撞层的引用。
+    #[serde(default, skip_serializing_if = "crate::CollisionLayerId::is_world")]
+    pub collision_layer: crate::CollisionLayerId,
     /// 保存所选实例为模板时保留其LOD覆盖；旧目录缺项继续继承全局。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_lod: Option<crate::MeshLodPolicy>,

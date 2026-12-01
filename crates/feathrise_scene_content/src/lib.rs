@@ -22,6 +22,8 @@ mod boundary_assets; // 场景私有区域边界、正式校验与碰撞线段�
 mod building_presets; // 全局建筑预设、占地、正门、地基与植被净空语义。
 mod celestial_lighting; // 全局太阳/月光基础值、场景逐字段覆盖与热加载注册表。
 mod environment_library; // 工程环境套装、场景来源与唯一有效值解析。
+mod collision_layers;
+pub use collision_layers::*;
 mod collision_lods;
 mod constants; // 稳定目录、文件名和格式版本。 // 新模式默认配置及编辑器和运行时共用校验。
 pub use collision_lods::*; // 避免编辑器和物理接入各自解释倍率。
@@ -125,6 +127,7 @@ pub struct SceneContentPlugin;
 
 impl Plugin for SceneContentPlugin {
     fn build(&self, app: &mut App) {
+        collision_layers::install(app);
         scene_instances::install(app);
         scene_motion::install_gltf_motion(app);
         app.init_asset::<SceneCatalogAsset>()

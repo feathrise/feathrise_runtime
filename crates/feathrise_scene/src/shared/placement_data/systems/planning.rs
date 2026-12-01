@@ -225,7 +225,7 @@ pub(super) fn advance_planning_bound(
                 .ok_or_else(|| "单个场景整网格水体绑定总数计算溢出".to_owned())?;
             planning.total_water_surfaces = next_total; // 只在当前记录基础门通过后累计。
             let mut record = ScenePlacementRecord {
-                mesh_lod: source.mesh_lod, // 完整候选复制实例策略，不因姿态/水绑定分帧计划退回全局。
+                collision_layer: source.collision_layer, mesh_lod: source.mesh_lod, // 完整候选复制实例策略，不因姿态/水绑定分帧计划退回全局。
                 terrain_binding: source.terrain_binding.clone(),
                 editor: source.editor.clone(), // 共享作者元数据，否则会把姿态余量还原为纯 Y。
                 terrain_patch: source.terrain_patch.clone(), // 有界元数据随同一实例冻结，不在强句柄准备时丢失洞口。
@@ -263,6 +263,7 @@ pub(super) fn advance_planning_bound(
         let source = &document.placements[planning.next_record]; // 源记录仍位于冻结文档索引。
         let source_matches = source.editor.participates()
             && source.id == current.record.id
+            && source.collision_layer == current.record.collision_layer
             && source.mesh_lod == current.record.mesh_lod
             && source.terrain_patch == current.record.terrain_patch
             && source.asset_path == current.record.asset_path

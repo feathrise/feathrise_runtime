@@ -12,6 +12,7 @@ fn preset(id: &str) -> CourtyardPresetDescriptor {
         id: id.to_owned(),          // 测试调用方控制组合稳定身份。
         label: format!("院落{id}"), // 中文展示名与技术 ID 独立。
         members: vec![CourtyardMemberDescriptor {
+            collision_layer: Default::default(),
             mesh_lod: None,
             id: "main-house".to_owned(), // 后续局部覆盖可追踪的成员身份。
             asset_path: "gltf/buildings/house.glb".to_owned(), // 相对 assets 根的完整场景来源。

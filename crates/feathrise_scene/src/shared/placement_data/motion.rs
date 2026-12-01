@@ -78,7 +78,7 @@ pub(super) fn spawn(
     let collider = motion.first_track().collider_for(record).map(|shape| {
         let size = shape.half_extents * 2.0;
         root.commands().spawn((
-            Name::new("场景动画碰撞"),
+            Name::new("场景动画碰撞"), record.collision_layer,
             Collider::cuboid(size.x, size.y, size.z),
             Transform::from_translation(shape.center / transform.scale).with_scale(transform.scale.recip()),
             ChildOf(body),

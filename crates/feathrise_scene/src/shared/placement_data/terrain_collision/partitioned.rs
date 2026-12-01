@@ -65,8 +65,9 @@ pub(super) fn prepare(
             // 先给 Avian 精确单位尺度，再让 Transform 传播恢复世界位姿。
             commands.queue(move |world: &mut World| {
                 if world.get::<PartitionColliderBody>(body).is_some() {
+                    let layer = world.get::<ScenePlacementInstance>(placement).map(|p| p.collision_layer).unwrap_or_default();
                     world.spawn((
-                        TerrainPhysicsProxy,
+                        layer, TerrainPhysicsProxy,
                         PlacementColliderOwner { placement, lod },
                         Transform::IDENTITY,
                         GlobalTransform::IDENTITY,
