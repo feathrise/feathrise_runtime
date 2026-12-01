@@ -33,6 +33,7 @@ pub(crate) struct GroundSnapQueries<'w, 's> {
 pub struct ActiveGroundColliders<'w, 's> {
     owners: Query<'w, 's, &'static feathrise_scene_core::residency::SceneInstanceOwner>,
     parents: Query<'w, 's, &'static ChildOf>,
+    sensors: Query<'w, 's, (), With<avian3d::prelude::Sensor>>,
     disabled: Query<'w, 's, (), With<avian3d::prelude::RigidBodyDisabled>>,
 }
 
@@ -40,6 +41,7 @@ impl ActiveGroundColliders<'_, '_> {
     pub fn is_active(&self, entity: Entity) -> bool { self.owner(entity).is_some() }
     /// 外层None表示禁用/异常层级，内层None表示父场景；不得把两者混为同一来源。
     pub fn owner(&self, entity: Entity) -> Option<Option<Entity>> {
+        if self.sensors.contains(entity) { return None; }
         let mut cursor = entity;
         let mut owner = None;
         for _ in 0..256 {

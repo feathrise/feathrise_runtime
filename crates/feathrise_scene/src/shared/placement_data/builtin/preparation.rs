@@ -260,6 +260,7 @@ fn finish(world: &mut World, root: Entity, request: Request, result: Result<Prep
         world.despawn(old);
     }
     let hidden = world.get::<Visibility>(root) == Some(&Visibility::Hidden);
+    let layer = world.get::<ScenePlacementInstance>(root).map(|p| p.collision_layer).unwrap_or_default();
     let mut child = world.spawn((
         Name::new(if matches!(request.geometry, BuiltinGeometryKey::Cuboid(_)) { "内置立方体网格" } else { "可编辑网格" }),
         BuiltinPlacementVisual,
@@ -273,7 +274,7 @@ fn finish(world: &mut World, root: Entity, request: Request, result: Result<Prep
         ChildOf(root),
     ));
     if let Some(collider) = collider {
-        child.insert(collider);
+        child.insert((collider, layer));
         if hidden { child.insert(ColliderDisabled); } // 结果准备期间发生的显隐操作优先。
     }
     let visual = child.id();

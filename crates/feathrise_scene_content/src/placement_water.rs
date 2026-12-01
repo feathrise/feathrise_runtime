@@ -293,7 +293,7 @@ mod tests {
     #[test] // 四个各含六十四项的placement合法，第257项必须由文档级公共预算拒绝。
     fn placement_document_accepts_global_water_surfaces_beyond_the_old_budget() {
         let placement_with_surfaces = |id: &str, count: usize| ScenePlacementRecord {
-            mesh_lod: None,
+            collision_layer: Default::default(), mesh_lod: None,
             terrain_binding: None,
             editor: Default::default(),
             terrain_patch: None,

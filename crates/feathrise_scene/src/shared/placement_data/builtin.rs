@@ -187,6 +187,15 @@ pub fn builtin_placement_visual_ready(world: &World, root: Entity) -> bool {
         && collision_ready
 }
 
+/// 只换已登记碰撞体的归属，几何和材质继续复用。
+pub fn set_builtin_collision_layer(commands: &mut Commands, root: Entity, layer: feathrise_scene_content::CollisionLayerId) {
+    commands.queue(move |world: &mut World| {
+        if let Some(visual) = builtin_visual_for_root(world, root) && world.get::<Collider>(visual).is_some() {
+            world.entity_mut(visual).insert(layer);
+        }
+    });
+}
+
 /// 单节点地址仅表达查找，不授予他人子树写入权；重挂、删除或去标记后立即失败关闭。
 fn builtin_visual_for_root(world: &World, root: Entity) -> Option<Entity> {
     let visual = world.get::<BuiltinPlacementVisualRoot>(root)?.0;

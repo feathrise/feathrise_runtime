@@ -1157,6 +1157,9 @@ impl ScenePlacementsAsset {
 /// 编辑器直接摆放的一个稳定场景实例。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)] // 院落整组采用前可按完整作者快照复核原成员未变化。
 pub struct ScenePlacementRecord {
+    /// 省略时沿用工程默认环境。改名与物理位复用不改变已保存对象的身份。
+    #[serde(default, skip_serializing_if = "crate::CollisionLayerId::is_world")]
+    pub collision_layer: crate::CollisionLayerId,
     /// 实例显示与碰撞的独立简化策略；不属于编辑器显隐或锁定元数据。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_lod: Option<crate::MeshLodPolicy>,

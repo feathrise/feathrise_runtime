@@ -11,7 +11,7 @@ const TEST_BUILDING_PRESET_REVISION: u64 = 17; // 联合门夹具固定到一份
 /// 为联合门测试构造一条普通非建筑 Scene0 记录。
 fn ordinary_record(id: &str) -> ScenePlacementRecord {
     ScenePlacementRecord {
-        mesh_lod: None,
+        collision_layer: Default::default(), mesh_lod: None,
         terrain_binding: None,
         editor: Default::default(),
         terrain_patch: None,

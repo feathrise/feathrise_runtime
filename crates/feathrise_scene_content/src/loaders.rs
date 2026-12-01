@@ -137,6 +137,7 @@ json_asset_loader!(
     VegetationPresetCatalogAsset,
     "vegetation_presets.json"
 );
+json_asset_loader!(CollisionCatalogLoader, crate::CollisionCatalog, "collision_layers.json");
 json_asset_loader!(
     SurfacePresetCatalogLoader,
     SurfacePresetCatalogAsset,

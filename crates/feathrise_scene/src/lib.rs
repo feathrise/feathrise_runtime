@@ -3,6 +3,8 @@
 
 use feathrise_scene_core::residency::SceneResidencyAppExt;
 
+mod collision_layers;
+pub use collision_layers::CollisionSensorOwner;
 mod application;
 pub mod animation_retarget; // SDK作者预览与游戏共享跨GLB骨架映射和骨长保护，不依赖应用角色类型。
 pub mod character_animation; // 角色控制器的作者数据、规则求值和实际骨骼播放共用一套接口。
@@ -137,7 +139,7 @@ pub use shared::large_scene::{
 }; // 编辑器与动态场景共用湖、河、急流和瀑布的正式GPU水面实现，不复制预览Shader。
 pub use shared::placement_data::{
     ATTRIBUTE_AUTHORING_WIRE, DeferredTerrainPreviewCollider, ScenePlacementInstance, ScenePlacementPrimitiveVisual,
-    BuiltinVisualPrepared, builtin_placement_visual_ready, editable_cuboid_mesh, editable_mesh_mesh, spawn_builtin_placement_visual, set_builtin_placement_collision_enabled, set_builtin_placement_collision_enabled_world, set_builtin_placement_batch_enabled, set_builtin_placement_batch_enabled_world,
+    BuiltinVisualPrepared, builtin_placement_visual_ready, editable_cuboid_mesh, editable_mesh_mesh, spawn_builtin_placement_visual, set_builtin_collision_layer, set_builtin_placement_collision_enabled, set_builtin_placement_collision_enabled_world, set_builtin_placement_batch_enabled, set_builtin_placement_batch_enabled_world,
     SceneMotionAction, SceneMotionCommand, SceneMotionDirection, SceneMotionFinished, SceneMotionTriggerHit, SceneMotionTriggerTrace,
     sample_placement_clip,
     ScenePlacementRebuildRequest, ScenePlacementRuntimePhase, ScenePlacementRuntimeStatus,
@@ -177,6 +179,7 @@ impl Plugin for GameScenePlugin {
         }
     }
     fn build(&self, app: &mut App) {
+        collision_layers::install(app);
         app.configure_sets(Update, (SceneApplicationSet::PublishSource, SceneApplicationSet::PublishReadiness, SceneApplicationSet::CompleteStartup).chain());
         app.init_resource::<SceneViewLayers>()
             .init_resource::<ScenePhysicsPolicy>()

@@ -80,6 +80,7 @@ pub struct ScenePlacementInstance {
     asset_target: ScenePlacementAssetTarget, // Scene0或Mesh/Primitive/Material数字组合必须参与保存证明。
     building_preset_id: Option<String>,    // 建筑身份变化必须重建或重施根证据，普通资产保持None。
     terrain_patch: Option<feathrise_scene_content::ScenePlacementTerrainPatch>, // 洞口与真实碰撞一起参与保存证明。
+    pub(crate) collision_layer: feathrise_scene_content::CollisionLayerId,
     mesh_lod: Option<feathrise_scene_content::MeshLodPolicy>, // 显式网格策略属于作者身份，换策略不能借用旧根证明。
     translation: [f32; 3], // 保存证明比较原始JSON平移，不用归一化后的Transform猜作者值。
     rotation: Quat,        // 三轴变换的任意一轴变化都必须有新候选证据。
@@ -99,6 +100,7 @@ impl ScenePlacementInstance {
             asset_target: record.asset_target.clone(), // 作者网格只共享不可变来源；保存和恢复保持同一子资产。
             building_preset_id: record.building_preset_id.clone(), // 预览根冻结创建时的规范建筑身份。
             terrain_patch: record.terrain_patch.clone(),
+            collision_layer: record.collision_layer,
             mesh_lod: record.mesh_lod,
             translation: record.translation, // 数组是Copy，不产生额外堆分配。
             rotation: record.rotation(),
@@ -122,6 +124,7 @@ impl ScenePlacementInstance {
             asset_target: record.asset_target.clone(), // 直接primitive不能借用同文件Scene0旧根的Ready信用。
             building_preset_id: record.building_preset_id.clone(), // 正式候选保留同修订建筑语义。
             terrain_patch: record.terrain_patch.clone(),
+            collision_layer: record.collision_layer,
             mesh_lod: record.mesh_lod,
             translation: record.translation, // 精确保留计划生成前的作者平移。
             rotation: record.rotation(),
@@ -146,6 +149,9 @@ impl ScenePlacementInstance {
     pub fn asset_target(&self) -> ScenePlacementAssetTarget {
         self.asset_target.clone() // 可编辑网格只增加共享引用，不复制作者点面。
     }
+
+    /// 当前摆放记录上稳定的工程碰撞身份。
+    pub fn collision_layer(&self) -> feathrise_scene_content::CollisionLayerId { self.collision_layer }
 
     /// 通用表面后台读取与显示根共用同一来源路径，避免碰撞关闭后丢失种植几何。
     pub fn asset_path(&self) -> &str { &self.asset_path }
@@ -188,7 +194,7 @@ impl ScenePlacementInstance {
     pub fn with_updated_transform_record(&self, record: &ScenePlacementRecord) -> Option<Self> {
         if self.id != record.id || self.asset_path != record.asset_path
             || self.asset_target != record.asset_target || self.building_preset_id != record.building_preset_id
-            || self.terrain_patch != record.terrain_patch || self.mesh_lod != record.mesh_lod {
+            || self.terrain_patch != record.terrain_patch || self.mesh_lod != record.mesh_lod || self.collision_layer != record.collision_layer {
             return None;
         }
         let mut updated = Self::new_pending(&self.scene_id, record, self.gate.clone());
@@ -247,6 +253,7 @@ impl ScenePlacementInstance {
             && self.asset_target == record.asset_target // 文件内Scene0或子资产目标同样必须一致。
             && self.building_preset_id == record.building_preset_id // 建筑分类和空间语义不能借用普通资产旧根证明。
             && self.terrain_patch == record.terrain_patch
+            && self.collision_layer == record.collision_layer
             && self.mesh_lod == record.mesh_lod
             && self.translation == record.translation // 平移变化必须由对应预览或正式候选证明。
             && self.rotation == record.rotation() // 旋转变化不能借用旧根Ready。

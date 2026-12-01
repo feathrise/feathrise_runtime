@@ -40,7 +40,7 @@ fn primitive_plan_spawns_exact_mesh_and_material_without_world_scene_root() {
                 .spawn((PlacementStagingRoot, Visibility::Hidden))
                 .id();
             let record = ScenePlacementRecord {
-                mesh_lod: None,
+                collision_layer: Default::default(), mesh_lod: None,
                 terrain_binding: None,
                 editor: Default::default(),
                 terrain_patch: None,
@@ -168,7 +168,7 @@ fn skinned_primitive_plan_is_rejected_before_direct_mesh_spawn() {
                 .spawn((PlacementStagingRoot, Visibility::Hidden)) // 模拟正式隐藏事务根。
                 .id(); // 冻结父实体身份。
             let record = ScenePlacementRecord {
-                mesh_lod: None,
+                collision_layer: Default::default(), mesh_lod: None,
                 terrain_binding: None,
                 editor: Default::default(),
                 terrain_patch: None,

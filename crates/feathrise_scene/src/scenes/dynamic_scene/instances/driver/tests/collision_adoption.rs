@@ -124,7 +124,7 @@ fn seed_assets() -> Dir {
                 asset_path: asset_path.into(), asset_target: ScenePlacementAssetTarget::Scene { collision: true, animation_controller: None },
                 translation: [0.; 3], yaw_degrees: 0., scale: [1.; 3], height_mode: ScenePlacementHeightMode::FixedHeight,
                 terrain_offset: 0., building_preset_id: None, courtyard: None, terrain_patch: None,
-                terrain_binding: None, mesh_lod: None, editor: Default::default(), water_surfaces: Vec::new(),
+                terrain_binding: None, collision_layer: Default::default(), mesh_lod: None, editor: Default::default(), water_surfaces: Vec::new(),
             }).collect()
         } else { Vec::new() };
         let path = entry.placements_path();
