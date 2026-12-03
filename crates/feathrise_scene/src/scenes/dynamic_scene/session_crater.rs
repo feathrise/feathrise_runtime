@@ -8,14 +8,14 @@ use bevy::asset::{AssetEvent, AssetId, LoadState};
 use bevy::prelude::*; // 消息、资源和世界空间射线。
 use feathrise_scene_core::residency::TerrainCollisionRegion; // 外扩碰撞块不能赋予范围外技能物理地面。
 use feathrise_scene_content::{
-    ActiveDynamicScene, SceneId, SceneSurfaceAsset, SceneSurfaceSourceAsset, SparseHeightCraterRequest,
-    SparseHeightSessionCrater, SurfaceCraterResponse, SurfacePresetRegistry,
+    ActiveDynamicScene, SceneId, SceneManifestAsset, SceneSurfaceAsset, SceneSurfaceSourceAsset,
+    SparseHeightCraterRequest, SparseHeightSessionCrater, SurfaceCraterResponse, SurfacePresetRegistry,
     SurfaceSourceDefinitionHasher,
 };
 use feathrise_scene_core::residency::{
     EntitySceneScope, InstanceFrame, InstanceRes, InstanceResMut, SceneSourceFrame,
 }; // 每个子场景借用独立状态，父图保留原资源。
-use std::sync::Arc; // 运行时覆盖与作者草稿独立。 // 建筑和角色不得冒充可破坏地面。
+use std::{collections::BTreeSet, sync::Arc}; // 运行时覆盖与作者草稿独立。 // 建筑和角色不得冒充可破坏地面。
 
 use super::surface::DynamicSurfaceAuthorPreview;
 
@@ -82,6 +82,7 @@ struct RoutedCrater {
 #[derive(Resource, Default)]
 pub(super) struct CraterSurfaceSource {
     identity: Option<CraterSourceIdentity>,
+    disabled: Option<Arc<BTreeSet<String>>>, // 只采用正式清单的参与位，编辑器眼睛不会改变技能响应。
     indices: Option<Handle<SceneSurfaceSourceAsset>>,
     weights: Option<Handle<SceneSurfaceSourceAsset>>,
     snapshot: Option<Arc<SurfaceCraterResponse>>,
@@ -97,6 +98,7 @@ pub(super) fn prepare_crater_surface(
     registry: crate::scenes::dynamic_scene::sources::SceneRuntimeCatalog,
     presets: Res<SurfacePresetRegistry>,
     definitions: Res<Assets<SceneSurfaceAsset>>,
+    manifests: Res<Assets<SceneManifestAsset>>,
     sources: Res<Assets<SceneSurfaceSourceAsset>>,
     server: Res<AssetServer>,
     pages: InstanceRes<SparseHeightPageRuntime>,
@@ -135,6 +137,8 @@ pub(super) fn prepare_crater_surface(
         .instance()
         .and_then(|entity| ownership.1.get(entity).ok())
         .map(|object| &object.definition.id);
+    let disabled = registry.published_manifest(scene_id, &manifests)
+        .and_then(|manifest| manifest.surface_disabled_layers(terrain_id));
     let checking_saved_source = author.saving
         && author.scene_id.as_ref() == Some(scene_id)
         && author.matches_terrain(terrain_id)
@@ -176,6 +180,7 @@ pub(super) fn prepare_crater_surface(
                 state.pending.clear();
             }
             state.identity = Some(identity);
+            state.disabled = None;
             state.indices = None;
             state.weights = None;
             state.last_error = None;
@@ -202,7 +207,9 @@ pub(super) fn prepare_crater_surface(
         preset_revision: presets.revision,
         bounds,
     };
-    if state.identity.as_ref() != Some(&identity) || definition_changed {
+    if state.identity.as_ref() != Some(&identity) || definition_changed
+        || state.disabled.as_ref().map(Arc::as_ptr) != disabled.map(Arc::as_ptr)
+    {
         if state
             .identity
             .as_ref()
@@ -215,6 +222,7 @@ pub(super) fn prepare_crater_surface(
         state.indices = Some(indices);
         state.weights = Some(weights);
         state.identity = Some(identity);
+        state.disabled = disabled.cloned();
         state.snapshot = None;
         state.verified_saved_source_ticket = None;
         state.last_error = None;
@@ -269,11 +277,15 @@ pub(super) fn prepare_crater_surface(
         return;
     };
     let mut definition_hash = SurfaceSourceDefinitionHasher::new(definition);
+    let mut excluded = disabled.map(|_| Vec::with_capacity(definition.layers.len()));
     let coefficients = definition
         .layers
         .iter()
         .map(|layer| {
             definition_hash.push_layer(layer); // 复用原有冻结循环，正式采用只比摘要，不另扫层表或像素。
+            if let (Some(disabled), Some(excluded)) = (disabled, &mut excluded) {
+                excluded.push(disabled.contains(&layer.id));
+            }
             presets
                 .resolve(&layer.preset_id)
                 .map(|preset| preset.crater_response)
@@ -290,6 +302,7 @@ pub(super) fn prepare_crater_surface(
             Arc::clone(weights.bytes()),
             coefficients,
         )
+        .map(|snapshot| snapshot.with_disabled_layers(excluded.unwrap_or_default()))
     });
     match result {
         Ok(snapshot) => {

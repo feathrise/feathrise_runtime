@@ -176,6 +176,7 @@ pub struct SurfaceCraterResponse {
     indices: SurfaceCraterBytes,
     weights: SurfaceCraterBytes,
     coefficients: Vec<f32>,
+    disabled_layers: Vec<bool>,
 }
 
 impl SurfaceCraterResponse {
@@ -247,7 +248,14 @@ impl SurfaceCraterResponse {
             indices,
             weights,
             coefficients,
+            disabled_layers: Vec::new(),
         })
+    }
+
+    /// 冻结参与状态；同一局部索引仍指向原画布，恢复参与时可直接复用原始权重。
+    pub fn with_disabled_layers(mut self, disabled: Vec<bool>) -> Self {
+        self.disabled_layers = disabled;
+        self
     }
 
     /// 与地表 Shader 同样读取四邻像素的四槽，按非零贡献混合玩法系数。
@@ -287,6 +295,10 @@ impl SurfaceCraterResponse {
                             .try_into()
                             .expect("四槽长度已校验"),
                     );
+                    // 停用层不占前四名额，较小的参与贡献仍可成为实际层。
+                    if self.disabled_layers.get(index as usize) == Some(&true) {
+                        continue;
+                    }
                     if let Some((_, contribution)) = candidates[..candidate_count]
                         .iter_mut()
                         .find(|(candidate, _)| *candidate == index)
@@ -438,10 +450,12 @@ mod tests {
             indices,
             weights,
             (0..16)
-                .map(|index| if index < 4 { 0.1 } else { 1.0 })
+                .map(|index| if index < 4 { 0.1 } else { 0.4 })
                 .collect(),
         )
         .unwrap();
         assert!((response.sample(Vec2::ONE) - 0.1).abs() < 0.001); // 同权重时与Shader一样取低ID的四层。
+        assert!((response.clone().with_disabled_layers(vec![true; 4]).sample(Vec2::ONE) - 0.4).abs() < 0.001);
+        assert_eq!(response.with_disabled_layers(vec![true; 16]).sample(Vec2::ONE), 1.0);
     }
 }

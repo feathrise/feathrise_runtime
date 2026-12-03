@@ -13,7 +13,8 @@ use feathrise_environment::terrain_surface::{
     TerrainSurfaceRenderStats, TerrainSurfaceTextureProbe, TerrainSurfaceWarmup, terrain_surface_warmup_can_finalize,
 };
 use feathrise_scene_content::{
-    ActiveDynamicScene, SceneManifestAsset, SceneSurfaceAsset, SurfacePresetRegistry,
+    ActiveDynamicScene, SceneManifestAsset, SceneSurfaceAsset, SceneSurfaceLayerPreviewState,
+    SurfacePresetRegistry,
 };
 use feathrise_scene_core::state::ScenePhase;
 
@@ -63,12 +64,41 @@ pub(crate) fn observe_dynamic_surface_assets(
     mut state: InstanceResMut<DynamicSurfaceState>,
     mut stats: InstanceResMut<TerrainSurfaceRenderStats>,
     mut author: crate::scenes::dynamic_scene::author_sources::TerrainAuthorResMut<DynamicSurfaceAuthorPreview>, // 保存门只能由本次真实文件事件解除。
+    visibility: (
+        InstanceRes<ActiveDynamicScene>,
+        Res<ActiveDynamicScene>,
+        feathrise_scene_core::residency::InstanceFrame,
+        Query<&super::super::instances::TerrainObjectInstance>,
+        Res<Assets<SceneManifestAsset>>,
+        Option<Res<SceneSurfaceLayerPreviewState>>,
+    ),
 ) {
     if registry
         .as_deref()
         .is_some_and(|registry| registry.revision != state.catalog_revision)
     {
         state.definition_dirty = true;
+    }
+    let (active, root, frame, terrains, manifests, preview) = visibility;
+    if let Some(scene) = active.scene_id.as_ref() {
+        let terrain = frame.instance().and_then(|entity| terrains.get(entity).ok())
+            .map(|instance| &instance.definition.id);
+        let author_view = preview.as_deref().filter(|preview|
+            root.scene_id.as_ref() == Some(scene) && preview.scene_id() == scene);
+        let (disabled, eyes) = if let Some(preview) = author_view {
+            let (disabled, eyes) = preview.visibility_snapshot(terrain);
+            (disabled, Some(eyes))
+        } else {
+            let disabled = registry.as_ref().and_then(|registry| registry.published_manifest(scene, &manifests))
+                .and_then(|manifest| manifest.surface_disabled_layers(terrain));
+            (disabled, None)
+        };
+        if state.layer_mask.update(terrain, disabled, eyes) {
+            if state.warmup_entity.is_some() {
+                state.reload_requested = false; // 已提交的候选持有旧层表，必须通过新修订废弃。
+            }
+            state.request_reload();
+        }
     }
     if surface_presets
         .as_deref()
@@ -662,6 +692,7 @@ pub(crate) fn install_dynamic_surface(
         &mut layer_tables,
         state.world_min,
         state.world_max,
+        state.layer_mask.sets(),
     ) {
         Ok(candidate) => candidate,
         Err(error) => {

@@ -122,8 +122,18 @@ pub struct TerrainSurfaceIndexedLayer {
     pub base_color: Vec4, // 线性 RGBA 乘色。
     /// x=粗糙度、y=金属度、z=平铺米数、w=全局数组切片。
     pub pbr_and_texture: Vec4,
-    /// x=法线强度、y=高度混合强度、z=投影编码、w=法线 Y 翻转。
+    /// x=法线强度、y=高度混合强度、z=投影及作者层参与编码、w=法线 Y 翻转。
     pub normal_height_projection: Vec4,
+}
+
+impl TerrainSurfaceIndexedLayer {
+    /// 只控制二维作者权重的混合，保留同一预设供三维材质使用。
+    pub fn set_enabled(&mut self, enabled: bool) {
+        let projection = &mut self.normal_height_projection.z;
+        if (*projection >= 0.0) != enabled {
+            *projection = -*projection - 1.0; // 两种投影可逆地映射为 -1/-2，GPU 层表布局无需改变。
+        }
+    }
 }
 
 /// 通用地表材质的固定GPU参数。
@@ -132,7 +142,7 @@ struct TerrainSurfaceUniform {
     world_bounds: Vec4, // xy/zw分别为权重纹理世界X/Z最小与最大值。
     counts: Vec4,       // 旧路径的x层数、y权重图数、z残余层、w草土层；索引路径层数读取存储表长度。
     appearance: Vec4,   // x草土微法线强度、y噪声格米数、z为动态地形光追元数据开关，w保留扩展。
-    shading: Vec4,      // x为平直着色开关，y为子场景积水绑定，z为本来源遮罩启用；不增加材质变体。
+    shading: Vec4,      // x平直着色，y子场景积水绑定，z本来源遮罩启用，w存在不参与的二维作者层。
     volume_shading: Vec4, // x为体积三向投影，y为体积权重查表；与子场景积水开关独立。
     source_to_world: bevy::math::Mat4,
     world_to_source: bevy::math::Mat4,
@@ -357,6 +367,11 @@ impl TerrainSurfaceExtension {
     pub fn flat_shading_enabled(&self) -> bool {
         self.params.shading.x > 0.5 // 只读取F1专用分量，不耦合地表模式或光追元数据。
     } // 完成大场景着色模式读取。
+
+    /// 仅存在停用或隐藏的作者层时，索引权重聚合才查询层表。
+    pub fn set_indexed_layer_masked(&mut self, masked: bool) {
+        self.params.shading.w = if masked { 1.0 } else { 0.0 };
+    }
 
     /// 体积接管面沿用地表涂绘；仅陡壁自动三向投影，朝上的缓坡保持原预设投影。
     pub fn set_volume_projection(&mut self, enabled: bool) {

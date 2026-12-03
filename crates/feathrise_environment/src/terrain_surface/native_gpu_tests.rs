@@ -85,7 +85,9 @@ fn write_native_weights(offset: u32, value: mat2x4<f32>) {
     native_results[162]=nearer.puddles; native_results[163]=select(0.0,1.0,nearer.found);
 }
 @compute @workgroup_size(1) fn verify_native_indexed_duplicates() {
-    write_native_merge(128u,sample_indexed_surface_weights(vec2<f32>(0.5),vec2<f32>(0.0),vec2<f32>(0.0)));
+    // 同一物理权重与层表在关闭、打开显示掩码时分别回读。
+    let offset=select(128u,164u,terrain_surface.shading.w>0.5);
+    write_native_merge(offset,sample_indexed_surface_weights(vec2<f32>(0.5),vec2<f32>(0.0),vec2<f32>(0.0)));
 }
 "#;
 
@@ -275,7 +277,7 @@ fn native_surface_gpu_pipeline_and_field_queries() {
         contents: &lookup_bytes,
         usage: wgpu::BufferUsages::STORAGE,
     });
-    let result_size = 164 * 4; // 包含同格不同朝向和同向最近样本的回读。
+    let result_size = 172 * 4; // 包含同格材质及停用层后重新混合的回读。
     let output = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("native_field_results"),
         size: result_size,
@@ -305,6 +307,10 @@ fn native_surface_gpu_pipeline_and_field_queries() {
                 resource: wgpu::BindingResource::TextureView(&indexed.indices),
             },
             wgpu::BindGroupEntry {
+                binding: 112,
+                resource: indexed.layers.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
                 binding: 113,
                 resource: layers.as_entire_binding(),
             },
@@ -322,13 +328,13 @@ fn native_surface_gpu_pipeline_and_field_queries() {
             },
         ],
     });
-    let duplicate_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("native_indexed_duplicate_bindings"),
+    let indexed_group = |label, uniform: &wgpu::Buffer| device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
         layout: &duplicate_compute.get_bind_group_layout(0),
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 100,
-                resource: indexed.uniform.as_entire_binding(),
+                resource: uniform.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 101,
@@ -339,11 +345,17 @@ fn native_surface_gpu_pipeline_and_field_queries() {
                 resource: wgpu::BindingResource::TextureView(&indexed.duplicate_indices),
             },
             wgpu::BindGroupEntry {
+                binding: 112,
+                resource: indexed.layers.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
                 binding: 118,
                 resource: output.as_entire_binding(),
             },
         ],
     });
+    let duplicate_group = indexed_group("native_indexed_duplicate_bindings", &indexed.uniform);
+    let masked_group = indexed_group("native_indexed_masked_bindings", &indexed.masked_uniform);
     let mut encoder = device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -352,6 +364,8 @@ fn native_surface_gpu_pipeline_and_field_queries() {
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&duplicate_compute);
         pass.set_bind_group(0, &duplicate_group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_bind_group(0, &masked_group, &[]);
         pass.dispatch_workgroups(1, 1, 1);
     }
     encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, result_size);

@@ -39,14 +39,14 @@ var puddle_sampler: sampler; // 使用显式梯度保证条件分支内合法采
 struct TerrainSurfaceIndexedLayer {
     base_color: vec4<f32>, // 线性乘色。
     pbr_and_texture: vec4<f32>, // x粗糙度、y金属度、z平铺米数、w全局数组切片。
-    normal_height_projection: vec4<f32>, // x法线强度、y高度混合、z投影编码、w翻转法线Y。
+    normal_height_projection: vec4<f32>, // x法线强度、y高度混合、z投影及参与编码、w翻转法线Y。
 }
 
 struct TerrainSurfaceParams {
     world_bounds: vec4<f32>, // xy/zw分别为权重图对应的世界X/Z最小与最大边界。
     counts: vec4<f32>, // x有效层数、y权重图数、z残余层编号、w草土层编号。
     appearance: vec4<f32>, // x草土微法线强度、y世界变化格米数、z为动态地形光追元数据开关、w索引模式。
-    shading: vec4<f32>, // x大于0.5时使用片元导数得到逐三角形几何法线，否则保留作者平滑法线。
+    shading: vec4<f32>, // x平直法线，y子场景积水绑定，z本来源遮罩启用，w存在不参与的二维作者层。
     volume_shading: vec4<f32>, // 三维投影与来源积水绑定分别保存，避免互相覆盖。
     source_to_world: mat4x4<f32>,
     world_to_source: mat4x4<f32>,
@@ -442,6 +442,11 @@ fn sample_indexed_surface_weights(
                     continue;
                 }
                 let material = indexed_channel(texel_indices, slot);
+                // 在前四层排序前跳过隐藏贡献，较弱的可见层仍能进入混合。
+                if terrain_surface.shading.w > 0.5 && material < arrayLength(&indexed_layers)
+                    && indexed_layers[material].normal_height_projection.z < 0.0 {
+                    continue;
+                }
                 var found = 16u;
                 for (var candidate = 0u; candidate < candidate_count; candidate = candidate + 1u) {
                     if indexed_candidate_index(candidate_first, candidate_second, candidate_third, candidate_fourth, candidate) == material {
@@ -529,16 +534,18 @@ fn sample_indexed_layer(
     let tile_meters = max(layer.pbr_and_texture.z, 0.01);
     let slice = i32(layer.pbr_and_texture.w + 0.5);
     let flip_y = layer.normal_height_projection.w > 0.5;
+    let projection_code = layer.normal_height_projection.z;
+    let projection = select(projection_code, -projection_code - 1.0, projection_code < 0.0);
     var base: vec4<f32>;
     var arm_height: vec4<f32>;
     var mapped_normal: vec3<f32>;
     // 【功能设计】挖洞不能把接管列的地表变成白模；朝上的缓坡仍与Clipmap使用同一预设UV。
     // 陡壁及倒扣才自动使用世界三向投影，避免原world_xz纹理沿洞壁拉伸；作者triplanar预设始终保留。
     let volume_wall = terrain_surface.volume_shading.x > 0.5 && geometry_normal.y < 0.70710678;
-    if layer.normal_height_projection.z > 0.5 || volume_wall {
+    if projection > 0.5 || volume_wall {
         var axis_weights = pow(abs(geometry_normal), vec3<f32>(4.0));
         axis_weights = axis_weights / max(axis_weights.x + axis_weights.y + axis_weights.z, 0.0001);
-        if layer.normal_height_projection.z <= 0.5 {
+        if projection <= 0.5 {
             // 从缓坡的原XZ投影连续过渡到竖壁三向投影，不能在45度边缘出现纹理跳变。
             let wall_blend = 1.0 - smoothstep(0.0, 0.70710678, geometry_normal.y);
             axis_weights = mix(vec3<f32>(0.0, 1.0, 0.0), axis_weights, wall_blend);

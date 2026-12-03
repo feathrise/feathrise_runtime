@@ -3,6 +3,8 @@ use wgpu::util::DeviceExt;
 
 pub(super) struct Resources {
     pub(super) uniform: wgpu::Buffer,
+    pub(super) masked_uniform: wgpu::Buffer,
+    pub(super) layers: wgpu::Buffer,
     pub(super) weights: wgpu::TextureView,
     pub(super) indices: wgpu::TextureView,
     pub(super) duplicate_indices: wgpu::TextureView,
@@ -33,6 +35,21 @@ pub(super) fn resources(device: &wgpu::Device, queue: &wgpu::Queue, source: &str
         label: Some("native_indexed_test_bounds"),
         contents: &uniform_bytes,
         usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let shading = members.iter().find(|member| member.name.as_deref() == Some("shading")).unwrap();
+    let masked = shading.offset as usize + 12;
+    uniform_bytes[masked..masked + 4].copy_from_slice(&1_f32.to_le_bytes());
+    let masked_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("native_indexed_masked_bounds"),
+        contents: &uniform_bytes,
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let mut entries: [super::super::TerrainSurfaceIndexedLayer; 16] = bytemuck::Zeroable::zeroed();
+    entries[4].set_enabled(false); // 重复索引夹具中权重最高的层，停用后应由原第五项补入。
+    let layers = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("native_indexed_layers"),
+        contents: bytemuck::cast_slice(&entries),
+        usage: wgpu::BufferUsages::STORAGE,
     });
     // 行序为(0,0)、(1,0)、(0,1)、(1,1)，与正式先Y后X的双线性循环一致。
     let unique: [u32; 16] = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 11, 10, 15, 14, 13, 12];
@@ -67,6 +84,8 @@ pub(super) fn resources(device: &wgpu::Device, queue: &wgpu::Queue, source: &str
     );
     Resources {
         uniform,
+        masked_uniform,
+        layers,
         weights,
         indices,
         duplicate_indices,
@@ -141,5 +160,9 @@ pub(super) fn assert_queries(values: &[f32]) {
                 "十六候选案例{case}的权重槽{slot}错误"
             );
         }
+    }
+    assert_eq!(&values[164..168], &[5., 6., 3., 7.]);
+    for (value, expected) in values[168..172].iter().zip([9. / 26., 7. / 26., 6. / 26., 4. / 26.]) {
+        assert!((value - expected).abs() < 0.00001, "屏蔽最强层后必须重新归一化可见层");
     }
 }

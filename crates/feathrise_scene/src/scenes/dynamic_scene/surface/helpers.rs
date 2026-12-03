@@ -172,6 +172,7 @@ pub(super) fn build_surface_material(
     buffers: &mut Assets<ShaderBuffer>,
     world_min: Vec2,
     world_max: Vec2,
+    layer_mask: [Option<&BTreeSet<String>>; 2],
 ) -> Result<(TerrainSurfaceMaterial, Handle<ShaderBuffer>), String> {
     white.base_color = Color::WHITE;
     white.base_color_texture = None;
@@ -187,6 +188,7 @@ pub(super) fn build_surface_material(
     let mut preset_indices = std::collections::BTreeMap::new();
     let mut volume_soil = None;
     let mut volume_rock = None;
+    let mut layer_masked = false;
     for layer in &surface.layers {
         let preset = presets.resolve(&layer.preset_id).ok_or_else(|| {
             format!(
@@ -205,7 +207,7 @@ pub(super) fn build_surface_material(
             preset.base_color_srgba[3],
         )
         .to_linear();
-        table.push(TerrainSurfaceIndexedLayer {
+        let mut entry = TerrainSurfaceIndexedLayer {
             base_color: Vec4::new(linear.red, linear.green, linear.blue, linear.alpha),
             pbr_and_texture: Vec4::new(
                 preset.perceptual_roughness,
@@ -219,7 +221,12 @@ pub(super) fn build_surface_material(
                 preset.projection.code() as f32,
                 if preset.normal_y_flip { 1.0 } else { 0.0 },
             ),
-        });
+        };
+        if layer_mask.iter().flatten().any(|ids| ids.contains(&layer.id)) {
+            entry.set_enabled(false);
+            layer_masked = true;
+        }
+        table.push(entry); // 局部槽位保留，重启图层无需改画布及配对 Mip。
         let index = (table.len() - 1) as u32;
         volume_entries.push((preset.id.clone(), index));
         preset_indices.entry(preset.id.clone()).or_insert(index);
@@ -330,6 +337,7 @@ pub(super) fn build_surface_material(
             zero_weight: fallback.zero_weight.clone(),
         }),
     };
+    material.extension.set_indexed_layer_masked(layer_masked);
     material.extension.set_volume_lookup(lookup);
     Ok((material, layer_table))
 }
@@ -381,6 +389,7 @@ mod tests {
             &mut buffers,
             Vec2::ZERO,
             Vec2::ONE,
+            [None, None],
         )
         .unwrap(); // 空预设目录也应成功构造。
         assert!(buffers.get(&table).is_some()); // 零作者层仍有合法非空哨兵绑定。

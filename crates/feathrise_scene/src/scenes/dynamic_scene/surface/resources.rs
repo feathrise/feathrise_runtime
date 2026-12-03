@@ -4,7 +4,11 @@ use bevy::asset::AssetId;
 use bevy::prelude::*;
 use bevy::render::storage::ShaderBuffer;
 use feathrise_environment::terrain_surface::TerrainSurfaceMaterial;
-use feathrise_scene_content::{SceneId, SceneSurfaceAsset};
+use feathrise_scene_content::{SceneId, SceneManifestAsset, SceneSurfaceAsset, TerrainId};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// 索引、权重与三张全局 PBR 数组组成不可拆分纹理组。
 #[derive(Clone, Debug)]
@@ -15,6 +19,85 @@ pub(super) struct DynamicSurfaceTextures {
     pub(super) base_color_array: Handle<Image>,
     pub(super) normal_array: Handle<Image>,
     pub(super) arm_height_array: Handle<Image>,
+}
+
+type HiddenSurfaceLayers = Arc<BTreeMap<Option<TerrainId>, BTreeSet<String>>>;
+
+/// 参与和编辑器眼睛只影响当前来源的层表。稳定帧比较共享身份，无需复制作者权重。
+#[derive(Default)]
+pub(super) struct SurfaceLayerMask {
+    terrain: Option<TerrainId>,
+    disabled: Option<Arc<BTreeSet<String>>>,
+    eyes: Option<HiddenSurfaceLayers>,
+}
+
+impl SurfaceLayerMask {
+    pub(super) fn update(
+        &mut self,
+        terrain: Option<&TerrainId>,
+        disabled: Option<&Arc<BTreeSet<String>>>,
+        eyes: Option<&HiddenSurfaceLayers>,
+    ) -> bool {
+        let terrain = SceneManifestAsset::surface_layer_owner(terrain);
+        if self.terrain.as_ref() == terrain
+            && self.disabled.as_ref().map(Arc::as_ptr) == disabled.map(Arc::as_ptr)
+            && self.eyes.as_ref().map(Arc::as_ptr) == eyes.map(Arc::as_ptr)
+        {
+            return false;
+        }
+        let terrain = terrain.cloned();
+        let changed = self.sets()
+            != [disabled.map(Arc::as_ref), eyes.and_then(|eyes| eyes.get(&terrain))];
+        self.terrain = terrain;
+        self.disabled = disabled.cloned();
+        self.eyes = eyes.cloned();
+        changed // 只有当前来源的内容变化才重建材质，其他网格眼睛不会换代。
+    }
+
+    pub(super) fn sets(&self) -> [Option<&BTreeSet<String>>; 2] {
+        [
+            self.disabled.as_deref(),
+            self.eyes.as_ref().and_then(|eyes| eyes.get(&self.terrain)),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_visibility_only_changes_its_own_sources_and_restores_saved_participation() {
+        let terrain = TerrainId::parse("terrain-a").unwrap();
+        let sibling = TerrainId::parse("terrain-b").unwrap();
+        let disabled = Arc::new(BTreeSet::from(["inactive".into()]));
+        let sibling_eyes = Arc::new(BTreeMap::from([(Some(sibling), BTreeSet::from(["soil".into()]))]));
+        let eyes = Arc::new(BTreeMap::from([(Some(terrain.clone()), BTreeSet::from(["soil".into()]))]));
+        let mut mask = SurfaceLayerMask::default();
+
+        assert!(mask.update(Some(&terrain), Some(&disabled), None));
+        assert!(!mask.update(Some(&terrain), Some(&disabled), Some(&sibling_eyes)));
+        assert!(mask.update(Some(&terrain), None, Some(&eyes)));
+        assert!(mask.sets()[0].is_none()); // 草稿参与状态覆盖保存状态。
+        assert!(mask.sets()[1].unwrap().contains("soil"));
+        assert!(mask.update(Some(&terrain), Some(&disabled), None));
+        assert!(mask.sets()[1].is_none()); // 退出作者预览时，独立恢复正式参与集合。
+        assert!(mask.sets()[0].unwrap().contains("inactive"));
+        assert!(!mask.update(Some(&terrain), Some(&disabled), None));
+    }
+
+    #[test]
+    fn surface_visibility_keeps_legacy_root_during_primary_claim() {
+        let primary = TerrainId::legacy();
+        let disabled = Arc::new(BTreeSet::from(["inactive".into()]));
+        let eyes = Arc::new(BTreeMap::from([(None, BTreeSet::from(["soil".into()]))]));
+        let mut mask = SurfaceLayerMask::default();
+
+        assert!(mask.update(None, Some(&disabled), Some(&eyes)));
+        assert!(!mask.update(Some(&primary), Some(&disabled), Some(&eyes)));
+        assert!(mask.sets()[0].unwrap().contains("inactive"));
+        assert!(mask.sets()[1].unwrap().contains("soil"));
+    }
 }
 
 impl DynamicSurfaceTextures {
@@ -46,6 +129,7 @@ pub(crate) struct DynamicSurfaceState {
     pub(super) world_min: Vec2,
     pub(super) world_max: Vec2,
     pub(super) textures: Option<DynamicSurfaceTextures>,
+    pub(super) layer_mask: SurfaceLayerMask,
     pub(super) texture_probe: Option<Entity>,
     pub(super) source_entity: Option<Entity>,
     pub(super) white_material: Option<Handle<StandardMaterial>>,
