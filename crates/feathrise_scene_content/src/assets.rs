@@ -510,7 +510,7 @@ impl SceneLayerCategorySettings {
     }
 }
 
-/// 场景自身的水域、植被分类。被引用的场景实例沿用自己源场景的设置。
+/// 场景自身的水域、植被分类和作者层设置。被引用的场景实例沿用自己源场景的设置。
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SceneLayerCategories {
@@ -520,11 +520,13 @@ pub struct SceneLayerCategories {
     pub vegetation: SceneLayerCategorySettings,
     #[serde(skip_serializing_if = "crate::SceneStillWaterSettings::is_empty")]
     pub still_water: std::sync::Arc<crate::SceneStillWaterSettings>,
+    #[serde(skip_serializing_if = "crate::SceneAuthorLayerSettings::is_empty")]
+    pub surface: std::sync::Arc<crate::SceneAuthorLayerSettings>,
 }
 
 impl SceneLayerCategories {
     fn is_default(&self) -> bool {
-        self.water.is_default() && self.vegetation.is_default() && self.still_water.is_empty()
+        self.water.is_default() && self.vegetation.is_default() && self.still_water.is_empty() && self.surface.is_empty()
     }
 }
 

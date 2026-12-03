@@ -4,6 +4,7 @@
 //! 从而让正式场景运行时与F12编辑器共享完全相同的文件格式。
 
 mod assets; // 场景目录、单图清单、传送图和摆放实例资产。
+mod author_layer_settings; // 地表与静水共用逐层参与、锁定及会话预览协议。
 #[cfg(test)]
 mod runtime_kind_tests; // 场景运行类型与落盘身份回归。
 #[cfg(test)]
@@ -76,6 +77,7 @@ mod water_assets; // R8覆盖、水位、流向与动态水材质作者参数。
 mod water_presets; // 全局水色、四组风浪、两组微法线与稳定引用。
 
 pub use assets::*; // 运行时和编辑器共享所有作者数据结构。
+pub use author_layer_settings::{SceneAuthorLayerSettings, SceneStillWaterPreviewState, SceneStillWaterSettings, SceneSurfaceLayerPreviewState};
 pub use scene_instances::*; // 父图保存引用，运行时与编辑器共享独立实例身份。
 pub use author_preview::{SceneAuthorPreview, SceneAuthorPreviewHandles};
 pub use authoring_io::{ContentAuthorLock, content_hash}; // 共享作者入口。

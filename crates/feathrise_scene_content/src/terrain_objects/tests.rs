@@ -283,3 +283,65 @@ fn still_water_controls_keep_same_id_sources_independent_and_default_fields_spar
     reopened.set_still_water_layer_state(Some(&terrain), "lake", true, false);
     assert!(serde_json::to_value(reopened).unwrap().get("scene_layers").is_none());
 }
+
+#[test]
+fn surface_layer_controls_preserve_old_maps_and_distinguish_sources() {
+    let terrain = TerrainId::parse("surface-private").unwrap();
+    let primary = TerrainId::legacy();
+    let mut old = blank();
+    old.set_still_water_layer_state(None, "mud", false, true);
+    old.set_still_water_layer_state(Some(&primary), "mud", true, true);
+    let old_json = serde_json::to_value(&old).unwrap();
+    assert!(old_json["scene_layers"].get("surface").is_none());
+    let mut scene: SceneManifestAsset = serde_json::from_value(old_json).unwrap();
+    assert!(scene.supports_surface_layers());
+    assert_eq!(scene.surface_layer_state(None, "mud"), (true, false));
+
+    scene.set_surface_layer_state(None, "mud", false, false);
+    let disabled = scene.surface_disabled_layers(None).unwrap().clone();
+    scene.set_surface_layer_state(Some(&primary), "mud", false, true);
+    scene.set_surface_layer_state(Some(&terrain), "mud", true, true);
+    assert!(std::sync::Arc::ptr_eq(&disabled, scene.surface_disabled_layers(Some(&primary)).unwrap()));
+    assert!(scene.surface_disabled_layers(Some(&terrain)).is_none());
+
+    let saved = serde_json::to_value(&scene).unwrap();
+    assert_eq!(saved["scene_layers"]["surface"]["root"]["disabled"], serde_json::json!(["mud"]));
+    let mut reopened: SceneManifestAsset = serde_json::from_value(saved).unwrap();
+    assert_eq!(reopened.surface_layer_state(None, "mud"), (false, true));
+    assert_eq!(reopened.surface_layer_state(Some(&primary), "mud"), (false, true));
+    assert_eq!(reopened.surface_layer_state(Some(&terrain), "mud"), (true, true));
+    reopened.set_surface_layer_state(Some(&primary), "mud", true, false);
+    reopened.set_surface_layer_state(Some(&terrain), "mud", true, false);
+    assert_eq!(reopened.still_water_layer_state(None, "mud"), (false, true));
+    assert_eq!(reopened.still_water_layer_state(Some(&primary), "mud"), (true, true));
+    assert!(serde_json::to_value(reopened).unwrap()["scene_layers"].get("surface").is_none());
+}
+
+#[test]
+fn surface_layer_preview_is_source_scoped_and_leaves_still_water_installed() {
+    use bevy::prelude::World;
+    use crate::{SceneId, SceneStillWaterPreviewState, SceneSurfaceLayerPreviewState};
+    use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
+
+    let terrain = TerrainId::parse("surface-private").unwrap();
+    let primary = TerrainId::legacy();
+    let mut scene = blank();
+    scene.set_surface_layer_state(None, "mud", false, false);
+    let hidden = Arc::new(BTreeMap::from([
+        (None, BTreeSet::from(["root-eye".into()])),
+        (Some(terrain.clone()), BTreeSet::from(["mud".into()])),
+    ]));
+    let mut world = World::new();
+    SceneManifestAsset::set_still_water_preview_state(&mut world, Some(&scene), Arc::default());
+    SceneManifestAsset::set_surface_layer_preview_state(&mut world, Some(&scene), hidden.clone());
+    let preview = world.resource::<SceneSurfaceLayerPreviewState>();
+    let (disabled, root_hidden) = preview.hidden(&scene.id, None).unwrap();
+    assert!(disabled.unwrap().contains("mud"));
+    assert!(root_hidden.unwrap().contains("root-eye"));
+    assert_eq!(preview.hidden(&scene.id, Some(&primary)), Some((disabled, root_hidden)));
+    assert_eq!(preview.hidden(&scene.id, Some(&terrain)), Some((None, hidden.get(&Some(terrain.clone())))));
+    assert!(preview.hidden(&SceneId::parse("different-map").unwrap(), None).is_none());
+    SceneManifestAsset::set_surface_layer_preview_state(&mut world, None, hidden);
+    assert!(!world.contains_resource::<SceneSurfaceLayerPreviewState>());
+    assert!(world.contains_resource::<SceneStillWaterPreviewState>());
+}

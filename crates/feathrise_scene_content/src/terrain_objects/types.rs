@@ -9,13 +9,16 @@ use crate::{SceneId, ScenePuddleDescriptor, SceneTerrainDescriptor};
 pub struct TerrainId(String);
 
 impl TerrainId {
+    const LEGACY_ID: &str = "primary";
+
     pub fn parse(value: impl Into<String>) -> Result<Self, String> {
         let value = value.into();
         SceneId::parse(value.clone()).map_err(|_| "地形ID必须为1至64个ASCII字母、数字、短横线或下划线".to_owned())?;
         Ok(Self(value))
     }
     pub fn as_str(&self) -> &str { &self.0 }
-    pub fn legacy() -> Self { Self("primary".into()) }
+    pub fn legacy() -> Self { Self(Self::LEGACY_ID.into()) }
+    pub(crate) fn is_legacy(&self) -> bool { self.as_str() == Self::LEGACY_ID }
 }
 
 /// 缩放作用于完整源坐标系；作者格距保持不变，世界LOD距离与碰撞需换算。
