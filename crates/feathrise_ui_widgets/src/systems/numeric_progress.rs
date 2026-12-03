@@ -18,7 +18,7 @@ use crate::components::{
 };
 use crate::helpers::normalize_numeric_value; // 外部赋值和首帧都共享正式边界语义。
 use crate::resources::ActiveNumericInputScrub;
-use crate::types::{NumericInputScrubMapping, NumericValue}; // 支持U32、I32和F32三种显示值。
+use crate::types::{NumericInputScrubMapping, NumericValue}; // 所有数值类型都能提供进度反馈。
 
 /// 右拖在独立提示中显示当前真实倍率，业务值和单位保持可见，不改输入模型或提交消息。
 pub(crate) fn sync_numeric_scrub_sensitivity_feedback(
@@ -133,6 +133,7 @@ pub(crate) fn position_numeric_scrub_sensitivity_feedback(
 fn scalar(value: NumericValue) -> f64 {
     match value {
         NumericValue::U32(value) => f64::from(value), // u32可被f64精确表示。
+        NumericValue::U64(value) => value as f64, // 进度条只需要比例，实际输入仍保留整数精度。
         NumericValue::I32(value) => f64::from(value), // i32可被f64精确表示且保留负号。
         NumericValue::F32(value) => f64::from(value), // 进度计算使用更宽中间精度。
     }

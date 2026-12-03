@@ -7,7 +7,7 @@ use crate::UiInteraction;
 use super::*; // 复用数字输入根查询、格式化、提交消息与显示文本刷新入口。
 use bevy::ui::RelativeCursorPosition; // 字段归一化坐标换算为物理像素拖动距离。
 
-use crate::types::{NumericInputBoundaryMode, NumericInputSpec, NumericValue, NumericValueKind}; // 左拖映射复用三种公共数值和钳制或循环规格。
+use crate::types::{NumericInputBoundaryMode, NumericInputSpec, NumericValue, NumericValueKind}; // 左拖映射复用公共数值和钳制或循环规格。
 
 mod ordered_pointer;
 pub(super) use ordered_pointer::OrderedPointer;
@@ -138,6 +138,7 @@ fn candidate_from_drag(snapped: f64, input: NumericInputSpec) -> NumericValue {
             }
             NumericValue::U32(snapped.round().clamp(0.0, f64::from(u32::MAX)) as u32)
         }
+        NumericValueKind::U64 => NumericValue::U64(snapped.round() as u64),
         NumericValueKind::I32 => {
             if input.boundary_mode == NumericInputBoundaryMode::Wrap
                 && let (Some(minimum), Some(maximum)) = (
@@ -194,7 +195,7 @@ fn ui_path_is_interactable(
     false // 异常循环或超深层级失败关闭，不能让损坏UI吞玩法输入。
 }
 
-/// 从按下时数值和总位移计算本帧左拖完成值；U32、I32和F32共享此入口。
+/// 从按下时数值和总位移计算本帧左拖完成值。
 fn value_from_drag(
     start: NumericValue,             // 按下左键时冻结的规范化数字输入值。
     delta_pixels: f32,               // 从按下点累计的物理像素位移。
@@ -203,10 +204,35 @@ fn value_from_drag(
 ) -> NumericValue {
     let start_scalar = match start {
         NumericValue::U32(value) => f64::from(value), // 无符号离散量以宽精度进入统一连续计算。
+        NumericValue::U64(value) => value as f64, // 只有计算指数变化量时使用浮点近似。
         NumericValue::I32(value) => f64::from(value), // I32全范围仍能保留一单位差异。
         NumericValue::F32(value) => f64::from(value), // 浮点值提升后减少累计映射误差。
     };
     let sensitivity = f64::from(sanitize_sensitivity(scrub.sensitivity, scrub)); // 左拖始终使用当前受检字段倍率。
+    if let NumericValue::U64(start) = start {
+        use crate::types::NumericInputScrubMapping::{Exponential, Linear};
+        let pixels = f64::from(delta_pixels) * sensitivity;
+        let offset = match scrub.mapping {
+            Linear { units_per_pixel } => pixels * f64::from(units_per_pixel),
+            Exponential { exponent_per_pixel } if start > 0 =>
+                start_scalar * (pixels * f64::from(exponent_per_pixel)).exp_m1(),
+            Exponential { .. } => 0.0,
+        };
+        // 只把相对位移转回整数；将种子本身转成 f64 后再加会丢失逐单位拖动。
+        let mut candidate = i128::from(start).saturating_add(offset.round() as i128);
+        let minimum = scrub.minimum.min(scrub.maximum).round() as i128;
+        let maximum = scrub.minimum.max(scrub.maximum).round() as i128;
+        let clamp = input.boundary_mode == NumericInputBoundaryMode::Clamp;
+        if clamp { candidate = candidate.clamp(minimum, maximum); }
+        let step = i128::from((scrub.drag_step.round() as u64).max(1));
+        let remainder = candidate % step;
+        candidate -= remainder;
+        if remainder.abs() * 2 >= step {
+            candidate = candidate.saturating_add(remainder.signum() * step);
+        }
+        if clamp { candidate = candidate.clamp(minimum, maximum); }
+        return NumericValue::U64(crate::helpers::bound_u64(candidate, input));
+    }
     let raw = match scrub.mapping {
         crate::types::NumericInputScrubMapping::Linear { units_per_pixel } => {
             start_scalar + f64::from(delta_pixels) * f64::from(units_per_pixel) * sensitivity // 百分比、整数和水位按相对业务单位线性变化。

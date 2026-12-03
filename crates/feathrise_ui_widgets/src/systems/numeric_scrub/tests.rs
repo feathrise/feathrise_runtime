@@ -128,6 +128,20 @@ fn signed_integer_scrub_keeps_single_steps_near_i32_max() {
 }
 
 #[test]
+fn unsigned_64_exact_input_and_drag_keep_the_last_digit() {
+    let spec = NumericInputSpec::u64();
+    let start = NumericValue::U64(u64::MAX - 1);
+    let text = (u64::MAX - 1).to_string();
+    assert_eq!(format_numeric_value(start, spec), text);
+    assert_eq!(crate::parse_numeric_buffer(&text, spec), Some(start));
+    assert_eq!(crate::parse_numeric_buffer("18446744073709551616", spec), None);
+
+    let config = NumericInputScrubConfig::linear(1.0, 1.0, 0.0, u64::MAX as f32, 1.0);
+    assert_eq!(value_from_drag(start, -1.0, &config, spec), NumericValue::U64(u64::MAX - 2));
+    assert_eq!(value_from_drag(start, 2.0, &config, spec), NumericValue::U64(u64::MAX));
+}
+
+#[test]
 fn wrapped_float_scrub_crosses_angle_seam() {
     let mut config = linear_config(1.0); // 复用标准灵敏度范围。
     config.mapping = crate::types::NumericInputScrubMapping::Linear {

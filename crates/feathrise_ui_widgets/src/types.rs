@@ -21,6 +21,7 @@ pub struct UiButtonVisual {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumericValueKind {
     U32, // 无符号离散量继续用于既有数量输入。
+    U64, // 种子与大整数预算保留全部有效位。
     I32, // 有符号离散量允许优先级等作者参数直接复用公共控件。
     F32, // 连续量继续使用受小数位约束的浮点输入。
 }
@@ -56,6 +57,7 @@ pub(crate) enum NumericInputScrubButton {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NumericValue {
     U32(u32), // 无符号整数业务值。
+    U64(u64), // 不借用浮点表示，大种子仍可逐单位调整。
     I32(i32), // 有符号整数业务值。
     F32(f32), // 单精度浮点业务值。
 }
@@ -64,6 +66,7 @@ impl NumericValue {
     pub fn kind(self) -> NumericValueKind {
         match self {
             Self::U32(_) => NumericValueKind::U32,
+            Self::U64(_) => NumericValueKind::U64,
             Self::I32(_) => NumericValueKind::I32, // 有符号整数保持独立类型身份。
             Self::F32(_) => NumericValueKind::F32,
         }
@@ -72,7 +75,14 @@ impl NumericValue {
     pub fn as_u32(self) -> Option<u32> {
         match self {
             Self::U32(value) => Some(value),
-            Self::I32(_) | Self::F32(_) => None, // 不做可能丢失符号或精度的隐式转换。
+            _ => None, // 不做可能丢失符号或精度的隐式转换。
+        }
+    }
+
+    pub fn as_u64(self) -> Option<u64> {
+        match self {
+            Self::U64(value) => Some(value),
+            _ => None,
         }
     }
 
@@ -80,14 +90,14 @@ impl NumericValue {
     pub fn as_i32(self) -> Option<i32> {
         match self {
             Self::I32(value) => Some(value),     // 保留完整有符号离散值。
-            Self::U32(_) | Self::F32(_) => None, // 跨类型转换统一交给输入规范化边界。
+            _ => None, // 跨类型转换统一交给输入规范化边界。
         }
     }
 
     pub fn as_f32(self) -> Option<f32> {
         match self {
-            Self::U32(_) | Self::I32(_) => None, // 整数不会在读取辅助函数中悄悄转为浮点。
             Self::F32(value) => Some(value),
+            _ => None, // 整数不会在读取辅助函数中悄悄转为浮点。
         }
     }
 }
@@ -122,6 +132,14 @@ impl NumericInputSpec {
             live_update: false,
             replace_on_first_key: false,
             decimals: 0,
+        }
+    }
+
+    pub const fn u64() -> Self {
+        Self {
+            kind: NumericValueKind::U64,
+            step: Some(NumericValue::U64(1)),
+            ..Self::u32()
         }
     }
 

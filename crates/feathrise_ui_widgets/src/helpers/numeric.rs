@@ -5,6 +5,7 @@ use super::*;
 pub fn format_numeric_value(value: NumericValue, spec: NumericInputSpec) -> String {
     match normalize_numeric_value(value, spec) {
         NumericValue::U32(value) => value.to_string(),
+        NumericValue::U64(value) => value.to_string(),
         NumericValue::I32(value) => value.to_string(), // 有符号整数保留首位负号且不显示小数。
         // 极小或极大的旧作者值使用可往返的紧凑写法，避免长串零占满字段。
         NumericValue::F32(value) if spec.is_exact_float() => format!("{value:?}"),
@@ -18,14 +19,25 @@ pub fn normalize_numeric_value(value: NumericValue, spec: NumericInputSpec) -> N
         NumericValueKind::U32 => {
             let converted = match value {
                 NumericValue::U32(value) => value, // 同类型值不丢失任何位。
+                NumericValue::U64(value) => value.min(u64::from(u32::MAX)) as u32,
                 NumericValue::I32(value) => value.max(0) as u32, // 负有符号值在无符号边界安全归零。
                 NumericValue::F32(value) => value.max(0.0).round() as u32, // 外部浮点赋值按最近整数进入离散域。
             };
             NumericValue::U32(normalize_u32(converted, spec)) // 所有来源最终共享同一边界语义。
         }
+        NumericValueKind::U64 => {
+            let converted = match value {
+                NumericValue::U32(value) => u64::from(value),
+                NumericValue::U64(value) => value,
+                NumericValue::I32(value) => value.max(0) as u64,
+                NumericValue::F32(value) => value.round() as u64,
+            };
+            NumericValue::U64(bound_u64(i128::from(converted), spec))
+        }
         NumericValueKind::I32 => {
             let converted = match value {
                 NumericValue::U32(value) => value.min(i32::MAX as u32) as i32, // 过大无符号值饱和到i32上界。
+                NumericValue::U64(value) => value.min(i32::MAX as u64) as i32,
                 NumericValue::I32(value) => value, // 同类型值不做多余转换。
                 NumericValue::F32(value) => value.round() as i32, // 浮点作者值按最近整数进入优先级等离散域。
             };
@@ -34,11 +46,30 @@ pub fn normalize_numeric_value(value: NumericValue, spec: NumericInputSpec) -> N
         NumericValueKind::F32 => {
             let converted = match value {
                 NumericValue::U32(value) => value as f32, // 公开外部赋值允许整数进入浮点字段。
+                NumericValue::U64(value) => value as f32,
                 NumericValue::I32(value) => value as f32, // 有符号整数转换时保留符号。
                 NumericValue::F32(value) => value,        // 同类型值保持原始连续量。
             };
             NumericValue::F32(normalize_f32(converted, spec)) // 小数位与边界只在一个入口维护。
         }
+    }
+}
+
+/// 候选保留有符号宽整数，步进和拖动跨越类型边界后仍能按显式范围循环。
+pub(crate) fn bound_u64(value: i128, spec: NumericInputSpec) -> u64 {
+    let min = spec.min.and_then(NumericValue::as_u64);
+    let max = spec.max.and_then(NumericValue::as_u64);
+    let first = i128::from(min.unwrap_or(0));
+    let second = i128::from(max.unwrap_or(u64::MAX));
+    let (lower, upper) = (first.min(second), first.max(second));
+    if spec.boundary_mode == NumericInputBoundaryMode::Wrap
+        && min.is_some() && max.is_some() && upper > lower
+    {
+        let span = upper - lower;
+        let offset = (value.rem_euclid(span) - lower.rem_euclid(span)).rem_euclid(span);
+        (lower + offset) as u64
+    } else {
+        value.clamp(lower, upper) as u64
     }
 }
 
@@ -139,6 +170,10 @@ pub fn parse_numeric_buffer(buffer: &str, spec: NumericInputSpec) -> Option<Nume
             .parse::<u32>()
             .ok()
             .map(|value| normalize_numeric_value(NumericValue::U32(value), spec)),
+        NumericValueKind::U64 => buffer
+            .parse::<u64>()
+            .ok()
+            .map(|value| NumericValue::U64(bound_u64(i128::from(value), spec))),
         NumericValueKind::I32 => buffer
             .parse::<i32>() // 正式支持负优先级等有符号离散作者参数。
             .ok()
@@ -160,6 +195,7 @@ pub fn step_numeric_value(
 ) -> NumericValue {
     let step = spec.step.unwrap_or(match spec.kind {
         NumericValueKind::U32 => NumericValue::U32(1),
+        NumericValueKind::U64 => NumericValue::U64(1),
         NumericValueKind::I32 => NumericValue::I32(1), // 有符号整数默认一步一个单位。
         NumericValueKind::F32 => NumericValue::F32(1.0),
     });
@@ -173,6 +209,10 @@ pub fn step_numeric_value(
                 let next = candidate.clamp(0, i64::from(u32::MAX)) as u32; // 普通边界先饱和到类型域。
                 normalize_numeric_value(NumericValue::U32(next), spec) // 再服从业务端点。
             }
+        }
+        (NumericValueKind::U64, NumericValue::U64(current), NumericValue::U64(step)) => {
+            let candidate = i128::from(current) + i128::from(step) * direction.signum() as i128;
+            NumericValue::U64(bound_u64(candidate, spec))
         }
         (NumericValueKind::I32, NumericValue::I32(current), NumericValue::I32(step)) => {
             let magnitude = i64::from(step.saturating_abs()); // 负的错误步长按正幅度处理。
@@ -225,7 +265,7 @@ fn wrap_i32_candidate(candidate: i64, spec: NumericInputSpec) -> i32 {
 
 pub fn push_numeric_char(buffer: &mut String, ch: char, spec: NumericInputSpec) -> bool {
     match spec.kind {
-        NumericValueKind::U32 => {
+        NumericValueKind::U32 | NumericValueKind::U64 => {
             if ch.is_ascii_digit() {
                 buffer.push(ch);
                 true
