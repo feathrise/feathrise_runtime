@@ -251,6 +251,9 @@ pub fn numeric_input_system(
                     Key::Enter => {
                         should_finish = true;
                     }
+                    Key::Tab if config.is_exact_float() => {
+                        should_finish = true;
+                    }
                     Key::Escape => {
                         restore_previous = true;
                         should_finish = true;
@@ -281,6 +284,9 @@ pub fn numeric_input_system(
                             input_changed |= pop_numeric_text_input(&mut edit_state);
                         }
                         KeyCode::Enter | KeyCode::NumpadEnter => {
+                            should_finish = true;
+                        }
+                        KeyCode::Tab if config.is_exact_float() => {
                             should_finish = true;
                         }
                         KeyCode::Escape => {

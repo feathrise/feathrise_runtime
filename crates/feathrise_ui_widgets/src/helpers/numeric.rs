@@ -6,6 +6,8 @@ pub fn format_numeric_value(value: NumericValue, spec: NumericInputSpec) -> Stri
     match normalize_numeric_value(value, spec) {
         NumericValue::U32(value) => value.to_string(),
         NumericValue::I32(value) => value.to_string(), // 有符号整数保留首位负号且不显示小数。
+        // 极小或极大的旧作者值使用可往返的紧凑写法，避免长串零占满字段。
+        NumericValue::F32(value) if spec.is_exact_float() => format!("{value:?}"),
         NumericValue::F32(value) => format!("{:.*}", spec.decimals as usize, value),
     }
 }
@@ -121,6 +123,9 @@ fn bound_f32(value: f32, spec: NumericInputSpec) -> f32 {
 /// 浮点规范化先应用边界再舍入，并再次应用边界避免舍入产生周期最大端点。
 fn normalize_f32(value: f32, spec: NumericInputSpec) -> f32 {
     let bounded = bound_f32(value, spec); // 先把任意外部值收进正式业务域。
+    if spec.is_exact_float() {
+        return bounded; // 连续作者值不经过固定小数位舍入。
+    }
     let rounded = round_to_decimals(bounded, spec.decimals); // 显示值和模型值保持相同精度。
     bound_f32(rounded, spec) // 例如359.99舍入为360时仍应循环回0。
 }
@@ -138,10 +143,13 @@ pub fn parse_numeric_buffer(buffer: &str, spec: NumericInputSpec) -> Option<Nume
             .parse::<i32>() // 正式支持负优先级等有符号离散作者参数。
             .ok()
             .map(|value| normalize_numeric_value(NumericValue::I32(value), spec)),
-        NumericValueKind::F32 => buffer
-            .parse::<f32>()
-            .ok()
-            .map(|value| normalize_numeric_value(NumericValue::F32(value), spec)),
+        NumericValueKind::F32 => {
+            let value = buffer.parse::<f32>().ok()?;
+            if spec.is_exact_float() && !value.is_finite() {
+                return None; // 指数溢出应拒绝，不能经边界钳制变成另一个材质值。
+            }
+            Some(normalize_numeric_value(NumericValue::F32(value), spec))
+        }
     }
 }
 
@@ -226,6 +234,7 @@ pub fn push_numeric_char(buffer: &mut String, ch: char, spec: NumericInputSpec) 
             }
         }
         NumericValueKind::I32 => push_signed_integer_char(buffer, ch), // 有符号整数只允许首位负号和数字。
+        NumericValueKind::F32 if spec.is_exact_float() => push_exact_float_char(buffer, ch),
         NumericValueKind::F32 => push_float_char(buffer, ch, spec.decimals),
     }
 }
@@ -271,6 +280,23 @@ fn push_float_char(buffer: &mut String, ch: char, decimals: u8) -> bool {
     true
 }
 
+fn push_exact_float_char(buffer: &mut String, ch: char) -> bool {
+    let exponent = buffer.split_once(['e', 'E']);
+    // 编辑过程允许暂缺指数或尾数，提交时统一由 f32 解析完整语法。
+    let allowed = match (ch, exponent) {
+        ('0'..='9', _) => true,
+        ('+' | '-', None) => buffer.is_empty(),
+        ('+' | '-', Some((_, exponent))) => exponent.is_empty(),
+        ('.', None) => !buffer.contains('.'),
+        ('e' | 'E', None) => buffer.bytes().any(|ch| ch.is_ascii_digit()),
+        _ => false,
+    };
+    if allowed {
+        buffer.push(ch);
+    }
+    allowed
+}
+
 pub fn round_to_decimals(value: f32, decimals: u8) -> f32 {
     let factor = 10_f32.powi(decimals as i32);
     (value * factor).round() / factor
@@ -279,6 +305,26 @@ pub fn round_to_decimals(value: f32, decimals: u8) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_float_preserves_old_author_values_and_rejects_overflow() {
+        let spec = NumericInputSpec::f32_exact();
+        for text in ["+1.23456789E-7", "3.4028235e38", "0.123456789", "1e-45"] {
+            let mut buffer = String::new();
+            for ch in text.chars() {
+                assert!(push_numeric_char(&mut buffer, ch, spec));
+            }
+            let value = NumericValue::F32(text.parse().unwrap());
+            assert_eq!(parse_numeric_buffer(&buffer, spec), Some(value));
+            assert_eq!(
+                parse_numeric_buffer(&format_numeric_value(value, spec), spec),
+                Some(value)
+            );
+        }
+        for text in ["1e+", "1e100", "NaN"] {
+            assert_eq!(parse_numeric_buffer(text, spec), None);
+        }
+    }
 
     #[test]
     fn u32_parse_and_clamp() {

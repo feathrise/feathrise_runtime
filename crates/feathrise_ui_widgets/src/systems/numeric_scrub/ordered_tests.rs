@@ -69,6 +69,55 @@ fn numeric_scrub_ordered_press_outside_cannot_start_from_frame_final_hover() {
 }
 
 #[test]
+fn numeric_scrub_ordered_finds_field_under_a_large_stack_of_hidden_panels() {
+    let (mut app, root, window) = fixture();
+    let world = app.world_mut();
+    let camera = world.get::<UiTargetCamera>(root).unwrap().clone();
+    let transform = *world.get::<UiGlobalTransform>(root).unwrap();
+    // 工作台的未展开面板仍留在布局栈里。它们数量再多也不应使原窗口滑块失去输入。
+    let covers: Vec<Entity> = world
+        .spawn_batch((0..9_000).map(|_| {
+            (
+                Node { display: Display::None, ..default() },
+                InheritedVisibility::HIDDEN,
+                Visibility::Hidden,
+                ComputedNode::default(),
+                transform,
+                camera.clone(),
+                bevy::ui::FocusPolicy::Block,
+            )
+        }))
+        .collect();
+    let blocker = *covers.last().unwrap();
+    let mut stack = world.resource_mut::<UiStack>();
+    stack.uinodes.extend(covers);
+    stack.partition[0].end = stack.uinodes.len();
+
+    cursor(&mut app, window, 100.0);
+    button(&mut app, window, ButtonState::Pressed);
+    cursor(&mut app, window, 200.0);
+    button(&mut app, window, ButtonState::Released);
+    app.update();
+    assert_eq!(app.world().get::<NumericInputValue>(root).unwrap().0, NumericValue::F32(11.0));
+    assert_eq!(app.world().resource::<FeedbackMessages>().business_committed.len(), 1);
+
+    // 同一栈顶面板真正打开时，继续阻挡下面字段的开始和提交。
+    app.world_mut().entity_mut(blocker).insert((
+        Node::default(),
+        InheritedVisibility::VISIBLE,
+        Visibility::Visible,
+        ComputedNode { size: Vec2::splat(120.0), ..default() },
+    ));
+    cursor(&mut app, window, 100.0);
+    button(&mut app, window, ButtonState::Pressed);
+    cursor(&mut app, window, 200.0);
+    button(&mut app, window, ButtonState::Released);
+    app.update();
+    assert_eq!(app.world().get::<NumericInputValue>(root).unwrap().0, NumericValue::F32(11.0));
+    assert_eq!(app.world().resource::<FeedbackMessages>().business_committed.len(), 1);
+}
+
+#[test]
 fn numeric_scrub_ordered_escape_restores_once_and_late_release_cannot_commit() {
     let (mut app, root, window) = fixture();
     cursor(&mut app, window, 100.);
