@@ -69,6 +69,52 @@ fn numeric_scrub_ordered_press_outside_cannot_start_from_frame_final_hover() {
 }
 
 #[test]
+fn numeric_scrub_ordered_large_ui_stack_preserves_hit_and_modal_occlusion() {
+    let (mut app, root, window) = fixture();
+    let world = app.world_mut();
+    let camera = world.get::<UiTargetCamera>(root).unwrap().0;
+    let cover = world.spawn((
+        Node::default(),
+        ComputedNode { size: Vec2::splat(100.), ..default() },
+        UiGlobalTransform::from_xy(100., 100.),
+        UiTargetCamera(camera),
+        InheritedVisibility::VISIBLE,
+        bevy::ui::FocusPolicy::Block,
+    )).id();
+    // 真实工作台有约一万一千个节点排在笔刷字段前，隐藏页签仍出现在 UiStack 中。
+    let hidden: Vec<_> = world.spawn_batch((0..11_000).map(|_| (
+        Node { display: Display::None, ..default() },
+        UiTargetCamera(camera),
+    ))).collect();
+    let mut stack = world.resource_mut::<UiStack>();
+    stack.uinodes.push(cover);
+    stack.uinodes.extend(hidden);
+    stack.partition[0].end = stack.uinodes.len();
+
+    cursor(&mut app, window, 100.);
+    button(&mut app, window, ButtonState::Pressed);
+    cursor(&mut app, window, 140.);
+    button(&mut app, window, ButtonState::Released);
+    app.update();
+    assert!(app.world().resource::<FeedbackMessages>().business_committed.is_empty());
+
+    app.world_mut().entity_mut(cover).insert(InheritedVisibility::HIDDEN);
+    cursor(&mut app, window, 100.);
+    button(&mut app, window, ButtonState::Pressed);
+    cursor(&mut app, window, 140.);
+    button(&mut app, window, ButtonState::Released);
+    app.update();
+    assert_eq!(app.world().get::<NumericInputValue>(root).unwrap().0, NumericValue::F32(5.));
+    assert_eq!(app.world().resource::<FeedbackMessages>().business_committed.len(), 1);
+
+    cursor(&mut app, window, 100.);
+    button(&mut app, window, ButtonState::Pressed);
+    button(&mut app, window, ButtonState::Released);
+    app.update();
+    assert_eq!(app.world().resource::<ActiveNumericInput>().entity, Some(root));
+}
+
+#[test]
 fn numeric_scrub_ordered_escape_restores_once_and_late_release_cannot_commit() {
     let (mut app, root, window) = fixture();
     cursor(&mut app, window, 100.);

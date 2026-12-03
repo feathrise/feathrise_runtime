@@ -6,7 +6,6 @@ use bevy::{prelude::*, ecs::system::SystemParam, camera::RenderTarget,
 use crate::{components::{NumericInputFieldButton, NumericInputDisabled}, types::NumericInputScrubButton};
 
 const EVENT_BUDGET: usize = 256;
-const HIT_BUDGET: usize = 8192;
 
 #[derive(Default)]
 struct Capture {
@@ -148,7 +147,9 @@ fn hit(location: &Location, stack: Option<&UiStack>, nodes: &Nodes,
     fields: &Query<&NumericInputFieldButton, Without<NumericInputDisabled>>,
     cameras: &Query<(&Camera, &RenderTarget)>, primary: Option<Entity>) -> Option<(Entity, Entity, f32)> {
     let stack = stack?;
-    for &entity in stack.uinodes.iter().rev().take(HIT_BUDGET) {
+    // 隐藏页签也占据绘制栈位置。按下和单击松手时沿原层序找到首个目标或遮挡，
+    // 已捕获的拖动直接按字段实体计算位移，避免每次移动重新查询层序。
+    for &entity in stack.uinodes.iter().rev() {
         let Ok((node, transform, visible, policy, computed, explicit, clip)) = nodes.get(entity) else { continue; };
         if !visible.is_some_and(|value| value.get()) || node.is_empty() { continue; }
         let Some(camera) = computed.and_then(ComputedUiTargetCamera::get).or_else(|| explicit.map(|value| value.0)) else { continue; };
