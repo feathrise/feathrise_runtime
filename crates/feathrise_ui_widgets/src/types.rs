@@ -103,10 +103,13 @@ pub struct NumericInputSpec {
     pub show_step_buttons: bool,                 // 旧式数值行是否显示加减按钮。
     pub live_update: bool,                       // 字符缓冲解析成功时是否发布即时变化。
     pub replace_on_first_key: bool,              // 聚焦后首个字符是否覆盖原显示值。
-    pub decimals: u8,                            // 浮点格式化和录入允许的小数位数。
+    pub decimals: u8,                            // 固定小数位数，或完整浮点精度模式的标记。
 }
 
 impl NumericInputSpec {
+    // 超出 f32 可用的固定小数位数，保留原规格布局和已支持的小数位语义。
+    const EXACT_FLOAT: u8 = u8::MAX;
+
     pub const fn u32() -> Self {
         Self {
             kind: NumericValueKind::U32,
@@ -151,6 +154,15 @@ impl NumericInputSpec {
             replace_on_first_key: false,
             decimals,
         }
+    }
+
+    /// 保留作者浮点的完整精度，允许科学计数法与 Tab 提交。
+    pub const fn f32_exact() -> Self {
+        Self::f32(Self::EXACT_FLOAT)
+    }
+
+    pub(crate) const fn is_exact_float(self) -> bool {
+        matches!(self.kind, NumericValueKind::F32) && self.decimals == Self::EXACT_FLOAT
     }
 
     pub const fn with_min(mut self, min: NumericValue) -> Self {

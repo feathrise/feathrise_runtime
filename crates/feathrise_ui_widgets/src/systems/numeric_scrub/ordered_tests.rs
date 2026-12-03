@@ -81,10 +81,15 @@ fn numeric_scrub_ordered_large_ui_stack_preserves_hit_and_modal_occlusion() {
         InheritedVisibility::VISIBLE,
         bevy::ui::FocusPolicy::Block,
     )).id();
-    // 真实工作台有约一万一千个节点排在笔刷字段前，隐藏页签仍出现在 UiStack 中。
+    // 工作台的隐藏面板仍留在 UiStack 中，并保留参与命中检测的组件。
     let hidden: Vec<_> = world.spawn_batch((0..11_000).map(|_| (
         Node { display: Display::None, ..default() },
+        ComputedNode::default(),
+        UiGlobalTransform::from_xy(100., 100.),
         UiTargetCamera(camera),
+        InheritedVisibility::HIDDEN,
+        Visibility::Hidden,
+        bevy::ui::FocusPolicy::Block,
     ))).collect();
     let mut stack = world.resource_mut::<UiStack>();
     stack.uinodes.push(cover);
@@ -96,6 +101,7 @@ fn numeric_scrub_ordered_large_ui_stack_preserves_hit_and_modal_occlusion() {
     cursor(&mut app, window, 140.);
     button(&mut app, window, ButtonState::Released);
     app.update();
+    assert_eq!(app.world().get::<NumericInputValue>(root).unwrap().0, NumericValue::F32(1.));
     assert!(app.world().resource::<FeedbackMessages>().business_committed.is_empty());
 
     app.world_mut().entity_mut(cover).insert(InheritedVisibility::HIDDEN);
