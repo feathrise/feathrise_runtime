@@ -18,8 +18,8 @@ pub struct GpuBladeProfile {
     pub tip_color: Vec4,         // xyz为线性尖端综合色，w保留给未来粗糙度参数。
     pub cool_tint: Vec4,         // xyz为单株冷色扰动倍率，w表示粗级原型是否按LOD格距扩大XZ覆盖。
     pub warm_tint: Vec4, // xyz为单株暖色扰动倍率，w表示LOD3是否复用只覆盖四乘四母格的远景网格。
-    pub motion: Vec4,    // x为驱动类型（零风、一水流），yz为水流方向，w为水流动画速度。
-    pub motion_params: Vec4, // x为水流草尖摆幅，y为世界波形空间倍率，zw保留。
+    pub motion: Vec4,    // x为驱动类型（零风、一水流），yz为水流方向，w为预设动画速度。
+    pub motion_params: Vec4, // x为草尖摆幅上限，y为水流波形空间倍率，zw保留。
 }
 
 impl GpuBladeProfile {
@@ -33,8 +33,8 @@ impl GpuBladeProfile {
         tip_color: Vec4::new(0.060, 0.160, 0.025, 0.0), // 白色回退纹理下形成可读亮绿色叶尖。
         cool_tint: Vec4::new(0.91, 1.01, 1.08, 0.0),  // 阴影侧提供轻微冷色个体变化。
         warm_tint: Vec4::new(1.12, 0.98, 0.80, 0.0),  // 日晒侧提供轻微暖色个体变化。
-        motion: Vec4::ZERO, // 默认驱动类型零读取世界统一风场，保持全部旧内容行为。
-        motion_params: Vec4::new(0.0, 1.0, 0.0, 0.0), // 风驱动不读取摆幅，空间倍率保持安全非零默认。
+        motion: Vec4::new(0.0, 0.0, 0.0, 1.10), // 中性叶片默认由统一风场驱动。
+        motion_params: Vec4::new(0.28, 1.0, 0.0, 0.0),
     };
 
     /// 使用完整 GPU 字段构造消费者自定义 profile。
@@ -58,8 +58,7 @@ impl GpuBladeProfile {
             tip_color,                                    // 保留消费者提供的线性尖色。
             cool_tint,                                    // 保留消费者提供的冷色扰动和覆盖标志。
             warm_tint,                                    // 保留消费者提供的暖色扰动和LOD3标志。
-            motion: Vec4::ZERO, // 既有八参数构造器继续明确创建世界风驱动内容。
-            motion_params: Vec4::new(0.0, 1.0, 0.0, 0.0), // 预留水流参数保持确定安全值。
+            ..Self::DEFAULT // 自定义几何与颜色仍可共享中性风动参数。
         } // 完成与 WGSL 固定 profile 布局一一对应的纯值构造。
     }
 
@@ -76,11 +75,11 @@ impl GpuBladeProfile {
         self // 返回仍可作为 const 项目外观使用的完整 profile。
     }
 
-    /// 把当前外观恢复为读取世界统一风场的驱动。
-    pub const fn with_wind(mut self) -> Self {
-        self.motion = Vec4::ZERO; // 驱动零让 WGSL 读取当前与上一帧全局风向、强度和速度。
-        self.motion_params = Vec4::new(0.0, 1.0, 0.0, 0.0); // 清除旧水流摆幅并保留安全空间倍率。
-        self // 颜色、几何和局部交互响应保持不变。
+    /// 使用统一风场驱动预设的时间倍率与米制摆幅，所有 LOD 共用这份外观。
+    pub const fn with_wind(mut self, swing_speed: f32, max_tip_displacement: f32) -> Self {
+        self.motion = Vec4::new(0.0, 0.0, 0.0, swing_speed);
+        self.motion_params = Vec4::new(max_tip_displacement, 1.0, 0.0, 0.0);
+        self
     }
 
     /// 返回当前 profile 是否使用独立水流而非世界风场。

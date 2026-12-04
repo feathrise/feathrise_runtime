@@ -109,9 +109,9 @@ pub(super) fn cloud_curtain_profile(
     let opacity = smoothstep(coverage) * CLOUD_MAX_OPACITY; // 首尾零导数避免天气过渡跳变。
     let (top_color, bottom_color, horizon_color) =
         cloud_palette(output.tint, final_sky_color, coverage); // 颜色保持昼夜相对亮度并加入云底层次。
-    let wind = finite_unit(output.wind, 0.0); // 风力只接受零至一有限值。
+    let wind = output.wind_strength(); // 与雨和植被共享归一化风速，静风时停止漂移。
     let direction = safe_wind_direction(output.wind_direction); // 风向损坏时回退默认+X风向。
-    let scroll_speed = 0.003 + wind * 0.019; // 阴天缓慢漂移，暴雨明显移动但不快速闪烁。
+    let scroll_speed = wind * 0.022; // 最高风级仍沿用云幕原有最大漂移速度。
     CloudCurtainProfile {
         visible: gameplay_scene && opacity > CLOUD_OPACITY_EPSILON, // 晴天不生成灰膜或透明绘制。
         coverage,      // Shader 用它改变云洞阈值而非整体铺一层灰色。

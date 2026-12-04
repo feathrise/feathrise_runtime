@@ -6,7 +6,7 @@
 // position_world_to_clip在方向光阴影视图中继续读取group0 binding0。
 // 风摆阴影仍需读取与主画面相同的全局时间。
 import bevy_pbr::render::view_transformations::position_world_to_clip;
-import feathrise_vegetation::wind::field::{VegetationWindSample, sample_vegetation_wind};
+import feathrise_vegetation::wind::field::{sample_vegetation_wind, wind_response};
 @if(GPU_GRASS_SHADOW) import bevy_pbr::render::mesh_view_bindings::view;
 @if(GPU_GRASS_SHADOW) import bevy_render::globals::Globals;
 @if(!GPU_GRASS_SHADOW && GPU_GRASS_PREPASS) import bevy_pbr::render::mesh_view_bindings::view;
@@ -33,9 +33,7 @@ import feathrise_vegetation::wind::field::{VegetationWindSample, sample_vegetati
 // 完成草地预通道与主画面绑定差异隔离。
 // 完成主画面、运动矢量预通道与方向光阴影视图绑定隔离。
 
-struct GrassInteraction { // 保持与Rust GpuBladeInteraction完全相同的176字节std140布局。
-    wind: vec4<f32>, // xy为归一化世界风向，z为草尖最大风摆米数，w为动画速度。
-    wind_phase: vec4<f32>, // x补偿天气变速和Bevy一小时回绕的相位跳变。
+struct GrassInteraction { // 保持与 Rust GpuBladeInteraction 相同的 144 字节布局。
     interaction_bounds: vec4<f32>, // xy为全部局部源包围圆中心，z为半径，w为有效源数量。
     sources: array<vec4<f32>, 8>, // 每项xy为世界中心、z为半径、w为当前衰减强度。
 } // 完成全部近中远草圈共享的固定动态输入。
@@ -49,19 +47,19 @@ struct BladeVegetationProfile { // 保持与Rust GpuBladeProfile十个vec4完全
     tip_color: vec4<f32>, // xyz为线性尖端综合色，w保留。
     cool_tint: vec4<f32>, // xyz为单株冷色变化倍率，w表示粗级原型是否按LOD格距扩大XZ覆盖。
     warm_tint: vec4<f32>, // xyz为单株暖色变化倍率，w表示LOD3是否复用仅覆盖四乘四母格的作物远景网格。
-    motion: vec4<f32>, // x为驱动类型（零风、一水流），yz为水流方向，w为水流动画速度。
-    motion_params: vec4<f32>, // x为水流草尖摆幅，y为世界波形空间倍率，zw保留。
+    motion: vec4<f32>, // x为驱动类型（零风、一水流），yz为水流方向，w为预设动画速度。
+    motion_params: vec4<f32>, // x为草尖摆幅上限，y为水流波形空间倍率，zw保留。
 } // 完成单种叶片植被固定内容参数。
 
 struct BladeVegetationProfiles { // 两位实例内容编号可直接索引固定四槽表。
     profiles: array<BladeVegetationProfile, 4>, // 四槽只表达批次内通用叶片外观，不附加内容类别。
 } // 完成不会随候选或实例量增长的内容profile表。
 
-@group(3) @binding(0) var<uniform> grass_interaction: GrassInteraction; // CPU每帧只覆写一份176字节风场、相位与足迹数据。
+@group(3) @binding(0) var<uniform> grass_interaction: GrassInteraction; // 当前帧足迹输入独立于共用风场。
 @group(3) @binding(1) var grass_base_color_texture: texture_2d<f32>; // 左半原草、右半麦叶/麦穗的共享综合色图集。
 @group(3) @binding(2) var grass_base_color_sampler: sampler; // 过滤采样避免近景草片随镜头产生纹理锯齿。
 @group(3) @binding(3) var<uniform> vegetation_profiles: BladeVegetationProfiles; // 全部窗口共享固定四槽高度、颜色和形变profile。
-@group(3) @binding(4) var<uniform> previous_grass_interaction: GrassInteraction; // 上一完整渲染帧风场与足迹只用于预通道重建旧草叶姿态。
+@group(3) @binding(4) var<uniform> previous_grass_interaction: GrassInteraction; // 上一帧足迹用于预通道重建旧草叶姿态。
 
 // 以从世界Y到表面法线的最短旋转倾斜草叶；水平体素面必须与零编码室外草完全相同。
 // 不按坡度阈值切换参考轴，否则同一风场会在分块或相邻三角处突然旋转。
@@ -231,31 +229,32 @@ fn instance_color_tint(profile: BladeVegetationProfile, surface_variation: u32) 
 } // 完成独立草色变化。
 
 fn wind_tip_offset( // 为单根草计算低成本多尺度世界连续风场。
-    interaction: GrassInteraction, // 当前或上一帧完整风参数由调用方明确选择，禁止运动矢量误读本帧值。
     root_world: vec3<f32>, // 盒形风区按完整三维草根判定，波和足迹仍使用世界 X/Z。
     micro_phase_random: f32, // 已从共享变化值解包的稳定单位相位，避免在每个顶点重复完整哈希。
     flexibility: f32, // 单株柔韧度控制接受风力的比例而不改变全局滑块含义。
     profile: BladeVegetationProfile, // 当前内容独立缩放风响应，成熟麦秆不会继承软草全幅摆动。
     animation_time: f32, // 主通道传当前时间，运动矢量旧姿态传严格上一帧时间。
     previous: bool,
-) -> vec2<f32> { // 返回不超过风力滑块最大米制摆幅的动态草尖偏移。
+) -> vec2<f32> {
     let uses_water_flow = profile.motion.x >= 0.5; // 每个批次局部profile可独立选择世界风或开发者水流。
-    var wind = VegetationWindSample(profile.motion.yz, profile.motion_params.x, profile.motion.w, 0.0, 0.0);
+    var wind_vector = profile.motion.yz;
+    var tip_strength = profile.motion_params.x;
+    var seconds_offset = 0.0;
     if !uses_water_flow {
-        let fallback = VegetationWindSample(interaction.wind.xy, interaction.wind.z, interaction.wind.w, interaction.wind_phase.x, 0.0);
-        wind = sample_vegetation_wind(root_world, previous, fallback);
+        let wind = sample_vegetation_wind(root_world, previous);
+        wind_vector = wind.direction;
+        tip_strength *= wind_response(wind.strength);
+        seconds_offset = wind.seconds_offset;
     } // 水草只走原有水流输入，草和作物共用 Mesh 的盒形风场。
     let root_world_xz = root_world.xz;
-    let wind_vector = wind.direction;
     let wind_length = length(wind_vector); // 防御外部错误写入零向量，避免normalize产生NaN。
-    let tip_strength = wind.tip;
     if (wind_length <= 0.000001 || tip_strength <= 0.0) { // 无方向或无摆幅时不执行三层波动计算。
         return vec2<f32>(0.0); // 零风严格保持只有静态倾斜与玩家踩踏。
     } // 完成安全早退。
     let wind_direction = wind_vector / wind_length; // 用显式长度归一化风向。
     let cross_direction = vec2<f32>(-wind_direction.y, wind_direction.x); // 垂直风向承载阵风横摆和细碎抖动。
     let spatial_scale = select(1.0, profile.motion_params.y, uses_water_flow); // 开发者可调水流波长而不增加纹理采样。
-    let wrapped_time = (animation_time + wind.author_seconds) * wind.speed + wind.phase_offset;
+    let wrapped_time = (animation_time + seconds_offset) * profile.motion.w; // 风级只缩放摆幅，各预设速度使用同一时钟。
     let macro_wave = sin( // 大尺度波形成远处也可读的缓慢风带。
         dot(root_world_xz, wind_direction * (0.052 * spatial_scale)) + wrapped_time * 0.62,
     ); // 完成约百米尺度主风波。
@@ -274,14 +273,13 @@ fn wind_tip_offset( // 为单根草计算低成本多尺度世界连续风场。
     ); // 完成零点零八至一的有界主风强度。
     let cross_strength = gust_wave * 0.10 + micro_wave * 0.045; // 横向摆动足以打散梳齿感但不让草尖绕圈。
     var normalized_field = wind_direction * along_strength + cross_direction * cross_strength; // 合成未钳制的二维风场方向和幅度。
-    let field_length = length(normalized_field); // 横风叠加后可能略超全局最大幅度，需要恢复滑块上限契约。
+    let field_length = length(normalized_field); // 横风叠加后仍约束在预设摆幅包络内。
     if (field_length > 1.0) { // 仅在极端同相波峰时执行归一化。
         normalized_field = normalized_field / field_length; // 保持方向并把最终场幅限制为一。
     } // 完成风场单位上限。
-    return normalized_field
-        * tip_strength
-        * flexibility
-        * profile.bending.z; // 全局风力先经单株软硬，再乘当前内容风响应倍率。
+    let flexibility_scale = flexibility * profile.bending.z;
+    let response = select(clamp(flexibility_scale, 0.0, 1.0), flexibility_scale, uses_water_flow);
+    return normalized_field * tip_strength * response; // 风动柔韧度只在所设最大幅度以内变化，水流沿用原响应。
 } // 完成不新增纹理采样的宏观、阵风和单株微摆三层风场。
 
 fn interaction_tip_offset( // 只在固定足迹包围圆内计算最多八个局部源。
@@ -482,7 +480,6 @@ fn build_grass_vertex(vertex: GrassVertex) -> GrassVertexOutput { // 主画面�
     let root_world_xz = vertex.root_world.xz; // 风场和局部踩踏都以不会随窗口移动的绝对草根坐标为输入。
     let natural_lean_offset = static_tip_offset(profile, shape_variation); // 普通草与硬麦秆分别使用自己的稳定天然倾斜上限。
     let wind_offset = wind_tip_offset( // 多尺度连续风带叠加小幅单株相位差。
-        grass_interaction, // 当前主世界提取值驱动本帧主颜色、阴影和预通道轮廓。
         vertex.root_world, // 世界位置保证窗口移动后宏观风场不换相位。
         unpack_unit_channel(surface_variation, 16u), // 第三表面变化字节作为单株微摆稳定相位。
         flexibility, // 单株柔韧度缩放最大动态响应。
@@ -519,7 +516,6 @@ fn build_grass_vertex(vertex: GrassVertex) -> GrassVertexOutput { // 主画面�
     local_position.y = local_position.y + vertex.root_world.y - vertical_tip_drop * bend_shape; // 把近似叶长补偿后的局部草高加到真实地表Y。
 // 预通道始终写当前轮廓，Motion变体才额外重建历史姿态。
     @if(GPU_GRASS_PREPASS && MOTION_VECTOR_PREPASS) let previous_wind_offset = wind_tip_offset(
-        previous_grass_interaction, // RenderApp保存的上一完整渲染帧风向、强度与动画速度。
         vertex.root_world, // 紧凑实例根由世界格稳定生成；同一实例的历史仍使用同一绝对根位置。
         unpack_unit_channel(surface_variation, 16u), // 单株微摆相位必须跨帧保持一致。
         flexibility,

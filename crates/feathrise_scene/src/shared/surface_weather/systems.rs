@@ -350,7 +350,7 @@ pub(super) fn publish_surface_weather(
         wind_quality: Vec4::new(
             output.wind_direction.x,
             output.wind_direction.y,
-            output.wind,
+            output.wind_strength(),
             quality,
         ), // 河湖风雨细浪与植被同源。
         bounds: state.bounds, // 与当前强遮罩句柄同一版本。

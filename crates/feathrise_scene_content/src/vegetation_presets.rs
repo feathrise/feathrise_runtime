@@ -83,8 +83,7 @@ pub enum VegetationPresetRuntime {
         /// 当前预设使用的综合色纹理页；省略表示白纹理回退。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_color_texture_path: Option<String>,
-        /// 风或水流运动来源。
-        #[serde(default)]
+        /// 风或水流运动来源，全部距离档共用。
         motion: BladePresetMotion,
         /// 叶片保守包围和屏幕参考尺寸。
         bounds: BladePresetBounds,
@@ -184,8 +183,13 @@ pub struct BladePresetAppearance {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "driver", rename_all = "snake_case")]
 pub enum BladePresetMotion {
-    /// 读取世界统一风场与玩家交互。
-    Wind,
+    /// 读取统一风场，草尖摆幅和时间倍率由预设决定。
+    Wind {
+        /// 单位时间内的摆动速度倍率，独立于当前风级。
+        swing_speed: f32,
+        /// 满风时的草尖位移上限，单位为米。
+        max_tip_displacement: f32,
+    },
     /// 使用开发者声明的水平水流；玩家交互仍可叠加。
     WaterFlow {
         /// 归一化前的世界 X/Z 流向。
@@ -202,7 +206,10 @@ pub enum BladePresetMotion {
 
 impl Default for BladePresetMotion {
     fn default() -> Self {
-        Self::Wind // 未声明运动来源的旧目录继续响应世界风。
+        Self::Wind {
+            swing_speed: 1.10,
+            max_tip_displacement: 0.28, // 接近原满风时普通草的约二十八厘米摆幅。
+        }
     }
 }
 
@@ -509,13 +516,13 @@ pub enum MeshPresetAlphaMode {
 /// Mesh 高度权重风参数。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshPresetWind {
-    /// 该局部高度以下风权重为零。
+    /// 以植株局部坐标计，该高度以下风权重为零。
     pub root_height: f32,
-    /// 该局部高度以上达到完整权重。
+    /// 以植株局部坐标计，该高度以上达到完整权重。
     pub tip_height: f32,
-    /// 最大摆幅。
+    /// 部件弯曲幅度倍率。
     pub strength: f32,
-    /// 动画频率。
+    /// 部件摆动速度倍率，独立于当前风级。
     pub frequency: f32,
     /// 当前几何在共享风材质中的部件语义。
     #[serde(default)]

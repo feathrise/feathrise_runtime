@@ -100,6 +100,20 @@ fn catalog_protocol_rejects_removed_registered_runtime_tags() {
 }
 
 #[test]
+fn blade_wind_requires_nonnegative_finite_response_parameters() {
+    assert!(serde_json::from_value::<BladePresetMotion>(serde_json::json!({"driver": "wind"})).is_err());
+    let mut asset = fixture_catalog_asset();
+    let index = asset.presets.iter().position(|preset| preset.id == "hn01_ordinary_grass").unwrap();
+    for (swing_speed, max_tip_displacement) in [(-0.1, 0.28), (1.1, -0.01), (f32::INFINITY, 0.28)] {
+        let VegetationPresetRuntime::Blade { motion, .. } = &mut asset.presets[index].runtime else {
+            panic!("普通草夹具必须使用 Blade");
+        };
+        *motion = BladePresetMotion::Wind { swing_speed, max_tip_displacement };
+        assert!(ResolvedVegetationPresetCatalog::build(&asset).is_err());
+    }
+}
+
+#[test]
 fn catalog_has_no_artificial_preset_count_limit() {
     let template = fixture_catalog_asset()
         .presets

@@ -21,8 +21,8 @@ fn streaming_stats_default_to_an_inactive_empty_scene() {
 }
 
 #[test] // 锁定主世界、Rust编码器和WGSL共享的固定动态uniform体积。
-fn interaction_uniform_is_exactly_176_bytes() {
-    assert_eq!(std::mem::size_of::<GpuBladeInteraction>(), 176); // 三个vec4（含连续风相位）加八个vec4足迹源，仍与草株数量无关。
+fn interaction_uniform_is_exactly_144_bytes() {
+    assert_eq!(std::mem::size_of::<GpuBladeInteraction>(), 144); // 一个 vec4 包围圈加八个 vec4 足迹，统一风场另行绑定。
 }
 
 #[test] // 公共默认表不得暗含任一游戏项目的草种预设。
@@ -65,7 +65,7 @@ fn grass_profiles_support_slot_updates_and_reset() {
 
 #[test] // 验证无效源过滤、固定容量和粗包围圆不会漏掉合法玩家足迹。
 fn interaction_sources_build_a_bounded_continuous_prefix() {
-    let mut interaction = GpuBladeInteraction::default(); // 从默认微风和零局部源开始。
+    let mut interaction = GpuBladeInteraction::default();
     interaction.set_sources(&[
         GpuBladeInteractionSource::new(Vec2::new(-2.0, 1.0), 1.0, 1.0), // 左侧合法玩家源。
         GpuBladeInteractionSource::new(Vec2::new(50.0, 50.0), 0.0, 1.0), // 零半径源必须过滤。
@@ -84,11 +84,7 @@ fn interaction_sources_build_a_bounded_continuous_prefix() {
         assert!(bounds_center.distance(source_center) + source.z <= bounds_radius + 0.000_1); // 包围圆必须完整覆盖每个局部源自身半径，不能漏掉边缘单根草。
     }
     interaction.clear_sources(); // 模拟离开草场景或玩家暂时缺失。
-    assert_eq!(interaction.active_source_count(), 0); // 清理后shader必须走零源快速路径。
-    assert_eq!(
-        interaction.wind_tip_strength(),
-        GPU_GRASS_DEFAULT_WIND_TIP_STRENGTH
-    ); // 清足迹不得同时关闭或重置已经提高的默认世界风场。
+    assert_eq!(interaction, GpuBladeInteraction::default()); // 连同包围和历史足迹槽一起清空。
 }
 
 #[cfg(feature = "diagnostics")]
@@ -110,49 +106,9 @@ fn readback_stats_derive_exact_dedicated_window_buffer_bytes() {
     ); // 紧凑实例、瓦片索引、真实派发参数及隔离分类绑定的scratch必须全部且只计一次。
 }
 
-#[test] // F1和外部场景配置都必须通过同一风力安全上限且不得影响当前足迹。
-fn wind_tip_strength_is_clamped_without_clearing_sources() {
-    let mut interaction = GpuBladeInteraction::default(); // 从正式十六厘米默认风和零足迹开始。
-    interaction.set_sources(&[GpuBladeInteractionSource::new(
-        Vec2::new(2.0, 3.0), // 建立一个可验证保留的世界空间足迹中心。
-        1.0,                 // 使用合法一米影响半径。
-        0.8,                 // 使用合法八成弯曲强度。
-    )]); // 完成单个局部交互源写入。
-    interaction.set_wind_tip_strength(10.0); // 模拟越过F1轨道右端的异常外部配置。
-    assert_eq!(
-        interaction.wind_tip_strength(),
-        GPU_GRASS_MAX_WIND_TIP_STRENGTH
-    ); // 最终摆幅必须钳制在三十五厘米。
-    interaction.set_wind_tip_strength(f32::NAN); // 模拟手工配置或外部调用传入非有限值。
-    assert_eq!(interaction.wind_tip_strength(), 0.0); // NaN必须安全回退为无风，不能污染GPU uniform。
-    assert_eq!(interaction.active_source_count(), 1); // 调整世界风力不能清除玩家当前踩踏源。
-} // 结束草地风力安全接口测试。
-
-#[test] // 草地和树木必须能读取同一份经过安全归一化的世界风向。
-fn wind_direction_getter_returns_normalized_world_direction() {
-    let mut interaction = GpuBladeInteraction::default(); // 从正式默认风场开始验证公开只读接口。
-    interaction.set_wind(Vec2::new(3.0, 4.0), 0.2, 1.1); // 使用可精确判断方向的三四五向量覆盖默认值。
-    assert!(interaction.wind_direction().distance(Vec2::new(0.6, 0.8)) < 0.000_1); // 树木读取的方向必须与GPU草地实际上传方向一致。
-} // 完成统一世界风向公开接口回归。
-
-#[test] // 天气相位补偿不应覆盖当前玩家足迹或内部风速。
-fn wind_phase_offset_preserves_local_sources_and_speed() {
-    let mut interaction = GpuBladeInteraction::default(); // 从正式十六厘米和1.10倍率风场开始。
-    interaction.set_sources(&[GpuBladeInteractionSource::new(Vec2::X, 1.0, 0.5)]); // 保留一项局部踩踏。
-    interaction.set_wind_phase_offset(-2.5); // 天气变速时推进统一补偿。
-    assert_eq!(interaction.wind_phase_offset(), -2.5); // GPU草地和Mesh读取同一偏移。
-    assert_eq!(interaction.wind_speed(), 1.10); // 相位补偿不能被误当作风速。
-    assert_eq!(interaction.active_source_count(), 1); // 玩家踩踏仍然有效。
-    interaction.set_wind_phase_offset(f32::NAN); // 损坏相位不应污染顶点或历史位置。
-    assert_eq!(interaction.wind_phase_offset(), 0.0); // 非有限值按零偏移回退。
-} // 完成风相位与局部交互隔离验证。
-
-#[test] // 公开风场和交互入口不得让NaN或无穷值进入固定GPU uniform。
-fn wind_and_interaction_sources_reject_non_finite_values() {
-    let mut interaction = GpuBladeInteraction::default(); // 从全部字段有限的正式默认值开始。
-    interaction.set_wind(Vec2::new(f32::NAN, f32::INFINITY), f32::NAN, f32::INFINITY); // 同时覆盖非法方向、摆幅和动画速度。
-    assert_eq!(interaction.wind, Vec4::new(1.0, 0.0, 0.0, 0.0)); // 非法风场必须确定回退为世界X方向静止无风。
-    assert_eq!(interaction.wind_direction(), Vec2::X); // 树木等外部消费者同样只能看到安全回退方向。
+#[test] // 足迹入口拒绝非有限坐标、半径和强度。
+fn interaction_sources_reject_non_finite_values() {
+    let mut interaction = GpuBladeInteraction::default();
     interaction.set_sources(&[
         GpuBladeInteractionSource::new(Vec2::new(f32::NAN, 1.0), 1.0, 1.0), // 非有限位置整项拒绝。
         GpuBladeInteractionSource::new(Vec2::ZERO, f32::INFINITY, 1.0),     // 非有限半径整项拒绝。

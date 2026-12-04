@@ -10,7 +10,7 @@ use bevy::{
             BindGroupEntries, // 按绑定编号构造交互、纹理和共享风场。
             Buffer, BufferId,
             PipelineCache,    // 把声明式布局解析为当前设备真实绑定组布局。
-            UniformBuffer,    // 持久复用当前与上一帧两份固定176字节风场、相位与足迹GPU缓冲。
+            UniformBuffer,    // 持久复用当前与上一帧两份固定 144 字节足迹缓冲。
         },
         renderer::{RenderDevice, RenderQueue}, // 创建绑定组并排队uniform覆盖写入。
         storage::GpuShaderBuffer,
@@ -23,7 +23,7 @@ use crate::components::GpuBladeProfileBankId; // 绘制命令用会话批次身�
 use crate::resources::{
     GpuBladeInteraction, GpuBladeProfileBank, GpuBladeProfileBanks, GpuBladeProfiles,
     GpuBladeRenderAssets,
-}; // 每帧提取一份风场，并在目录变化时准备兼容批次与任意数量数据驱动批次。
+}; // 每帧提取一份足迹，并在目录变化时准备各批次。
 use crate::wind::{WIND_BOX_BUFFERS, WIND_WEATHER_BUFFER};
 
 /// RenderApp 中一个四槽 Blade 批次的持久 GPU 常量和完整 group3。
@@ -32,10 +32,10 @@ struct GpuBladeProfileBankGpu {
     bind_group: Option<BindGroup>,                      // 当前批次纹理未上传时仅跳过引用它的窗口。
 }
 
-/// RenderApp持久复用的草地风场、玩家足迹与基础颜色GPU资源。
+/// RenderApp 持久复用的草地足迹、外观和绑定组。
 #[derive(Resource)]
 pub(super) struct GpuBladeInteractionGpu {
-    pub(super) uniform: UniformBuffer<GpuBladeInteraction>, // 当前帧主颜色、阴影和预通道姿态读取固定176字节内容。
+    pub(super) uniform: UniformBuffer<GpuBladeInteraction>, // 当前帧主颜色、阴影和预通道共用足迹输入。
     previous_uniform: UniformBuffer<GpuBladeInteraction>, // 上一完整渲染帧姿态只供运动矢量旧位置重建。
     last_interaction: Option<GpuBladeInteraction>, // RenderApp本地历史避免主世界为渲染专用上一帧状态承担所有权。
     wind_buffer_ids: Option<[BufferId; 3]>, // 风场扩容会改变 backing buffer，原尺寸更新可沿用绑定组。
@@ -52,14 +52,14 @@ impl GpuBladeInteractionGpu {
 
 /// 渲染子应用启动时建立固定尺寸的全局草地交互GPU资源。
 pub(super) fn init_gpu_grass_interaction_gpu(mut commands: Commands) {
-    let mut interaction_uniform = UniformBuffer::from(GpuBladeInteraction::default()); // 在首份提取数据到达前使用安全默认微风和零足迹。
+    let mut interaction_uniform = UniformBuffer::from(GpuBladeInteraction::default()); // 首份提取到达前没有玩家足迹。
     interaction_uniform.set_label(Some("gpu_grass_interaction_uniform")); // GPU调试器可直接定位固定小缓冲。
     let mut previous_interaction_uniform = UniformBuffer::from(GpuBladeInteraction::default()); // 首帧会以真实当前值同时覆盖两份，避免无历史脉冲。
     previous_interaction_uniform.set_label(Some("gpu_grass_previous_interaction_uniform")); // GPU捕获中明确标识运动矢量历史输入。
     commands.insert_resource(GpuBladeInteractionGpu {
         uniform: interaction_uniform, // 延迟到PrepareBindGroups首帧创建真实GPU backing buffer。
         previous_uniform: previous_interaction_uniform, // 与当前缓冲同步创建，绑定组生命周期保持一致。
-        last_interaction: None, // 首份提取到达时把当前值同时作为上一帧，不能从默认风场伪造运动。
+        last_interaction: None, // 首份提取到达时同时初始化历史，避免凭空产生足迹形变速度。
         wind_buffer_ids: None,
         profile_banks: Vec::new(), // 首次准备阶段再按提取后的真实目录建立兼容及动态批次。
     }); // 完成跨帧复用的全局草地动态输入资源初始化。
@@ -72,10 +72,10 @@ fn advance_interaction_history(
 ) -> GpuBladeInteraction {
     let previous_interaction = last_interaction.unwrap_or(current_interaction); // 首帧无历史时使用当前姿态，避免虚构从默认值跳入场景的速度。
     *last_interaction = Some(current_interaction); // 先返回旧值、再保存当前值，严格维持previous/current次序。
-    previous_interaction // 调用方把该固定176字节值写入binding4。
+    previous_interaction // 调用方把该快照写入 binding4。
 }
 
-/// 每帧只覆写一次全局风场与玩家足迹uniform，并在纹理资产变化后刷新绑定组。
+/// 每帧更新足迹快照，并在纹理或风场缓冲变化后刷新绑定组。
 #[allow(clippy::too_many_arguments)] // Bevy系统参数分别承担资源变更检测与GPU对象访问，合并会隐藏调度借用。
 pub(super) fn prepare_gpu_grass_interaction_bind_group(
     interaction: Res<GpuBladeInteraction>, // ExtractResource已经取得主世界本帧最终足迹快照。
@@ -226,15 +226,16 @@ fn create_profile_bank_gpu(
 
 #[cfg(test)] // 历史推进是纯固定值逻辑，不启动RenderApp或申请GPU缓冲。
 mod tests {
-    use super::*; // 直接验证生产历史函数与内部风场值。
+    use super::*;
+    use crate::blade::GpuBladeInteractionSource;
 
     #[test] // 首帧不得伪造速度，第二帧必须精确返回第一帧完整交互。
     fn interaction_history_advances_after_returning_the_previous_snapshot() {
         let mut history = None; // 模拟RenderApp刚初始化、尚无完整渲染帧。
         let mut first = GpuBladeInteraction::default();
-        first.set_wind(Vec2::X, 0.12, 0.8); // 第一帧使用可辨认的风场值。
+        first.set_sources(&[GpuBladeInteractionSource::new(Vec2::X, 0.12, 0.8)]);
         let mut second = GpuBladeInteraction::default();
-        second.set_wind(Vec2::Y, 0.28, 1.6); // 第二帧同时改变方向、强度与速度。
+        second.set_sources(&[GpuBladeInteractionSource::new(Vec2::Y, 0.28, 0.6)]);
 
         assert_eq!(advance_interaction_history(&mut history, first), first); // 首帧历史必须等于当前，禁止初始运动脉冲。
         assert_eq!(advance_interaction_history(&mut history, second), first); // 第二帧必须返回完整第一帧值供旧姿态重建。

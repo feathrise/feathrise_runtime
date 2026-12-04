@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CelestialLightingProfile, SceneCelestialLightingOverrides, SceneEnvironmentDescriptor, SceneId,
-    SceneSkyMode, SceneWeatherDescriptor, resolve,
+    SceneSkyMode, SceneWeatherDescriptor, local_wind::valid_authored_wind_grade, resolve,
 };
 
 /// 旧工程未建立库时可引用的隐式默认套装身份。
@@ -41,15 +41,16 @@ pub struct EnvironmentSimulation {
     /// 零为自动，一至五依次对应晴、阴、小雨、大雨和薄雾。
     pub weather_mode_index: u8,
     pub weather_transition: f32,
-    /// 晴天草尖基准摆幅，单位为米。
-    pub grass_wind_tip_strength: f32,
+    /// 自定义全局风级。缺省时跟随天气，显式 0.00 级让背景静风。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wind_grade: Option<f32>,
 }
 
 impl Default for EnvironmentSimulation {
     fn default() -> Self {
         Self {
             hour: 12.0, month: 6, day: 15, paused: false,
-            weather_mode_index: 0, weather_transition: 1.0, grass_wind_tip_strength: 0.16,
+            weather_mode_index: 0, weather_transition: 1.0, wind_grade: None,
         }
     }
 }
@@ -67,11 +68,8 @@ impl EnvironmentSimulation {
         {
             return Err("环境天气模式或过渡进度无效".into());
         }
-        // 与现有草顶点风路径共用三十五厘米安全摆幅。
-        if !self.grass_wind_tip_strength.is_finite()
-            || !(0.0..=0.35).contains(&self.grass_wind_tip_strength)
-        {
-            return Err("环境草尖摆幅必须在零至三十五厘米之间".into());
+        if self.wind_grade.is_some_and(|grade| !valid_authored_wind_grade(grade)) {
+            return Err("自定义全局风级必须在 0.00 到 20.00 之间并保留最多两位小数".into());
         }
         Ok(())
     }
@@ -465,7 +463,7 @@ mod tests {
         add_profile(&mut project.library, "night", 95.0);
         project.library.profiles_mut().get_mut("dawn").unwrap().appearance.simulation =
             EnvironmentSimulation { hour: 6.0, month: 9, paused: true,
-                weather_mode_index: 3, weather_transition: 0.5, grass_wind_tip_strength: 0.3, ..Default::default() };
+                weather_mode_index: 3, weather_transition: 0.5, wind_grade: Some(6.25), ..Default::default() };
         project.library.profiles_mut().get_mut("night").unwrap().appearance.simulation.hour = 22.0;
         project.library.default_profile_id = "dawn".to_owned();
         let inherited = SceneEnvironmentDescriptor::inheriting_default();
@@ -575,7 +573,8 @@ mod tests {
             EnvironmentSimulation { month: 2, day: 31, ..Default::default() },
             EnvironmentSimulation { weather_mode_index: 6, ..Default::default() },
             EnvironmentSimulation { weather_transition: 1.1, ..Default::default() },
-            EnvironmentSimulation { grass_wind_tip_strength: 0.36, ..Default::default() }]
+            EnvironmentSimulation { wind_grade: Some(20.01), ..Default::default() },
+            EnvironmentSimulation { wind_grade: Some(1.001), ..Default::default() }]
         {
             assert!(invalid.validate().is_err());
         }

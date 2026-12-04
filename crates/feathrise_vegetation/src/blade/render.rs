@@ -111,7 +111,7 @@ impl Plugin for GpuBladePlugin {
             ExtractComponentPlugin::<crate::components::GpuBladeSourceRevision>::default(), // 回读保留实际参与Compute的作者修订。
             ExtractComponentPlugin::<crate::components::GpuBladeVolumeSource>::default(), // 密度纹理只提取强句柄，不复制像素。
             ExtractComponentPlugin::<GpuBladeView>::default(), // 只让明确标记的玩法相机进入草地排队。
-            ExtractResourcePlugin::<GpuBladeInteraction>::default(), // 每帧只提取固定176字节风场、连续相位与足迹。
+            ExtractResourcePlugin::<GpuBladeInteraction>::default(), // 每帧提取固定 144 字节足迹数据。
             ExtractResourcePlugin::<GpuBladeProfiles>::default(), // 每帧提取固定四槽高度、颜色、图集和弯曲参数。
             ExtractResourcePlugin::<GpuBladeProfileBanks>::default(), // 目录只在内容变更时触发任意数量批次重建。
             ExtractResourcePlugin::<GpuBladeRenderAssets>::default(), // 只提取可选强句柄，纹理像素仍由 RenderAssets 持有。

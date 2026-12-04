@@ -126,7 +126,7 @@ pub(crate) fn sync_weather_rain(
         .as_ref()
         .map_or_else(RainShelterGpu::default, |state| state.gpu); // 复制固定大小快照，不扫描场景几何。
     let precipitation = finite_unit(inputs.output.precipitation, 0.0); // 损坏雨量安全回退为停雨。
-    let wind = finite_unit(inputs.output.wind, 0.0); // 损坏风力安全回退为垂直落雨。
+    let wind = inputs.output.wind_strength(); // 损坏风级安全回退为垂直落雨。
     let wind_direction = inputs.output.wind_direction; // 复制同帧风向，后续可独立借用可变GPU资产容器。
     let effects_quality = inputs
         .settings

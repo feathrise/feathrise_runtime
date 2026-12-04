@@ -21,24 +21,15 @@ use super::{
     upload::{LocalWindUpload, WindUpload},
 };
 
-/// 天气风的原始输入和时钟，场景同步器每帧可设置一次。
+/// 背景风和共享动画时钟，草、网格植被及风声读取同一风强。
 #[derive(Resource, Default, Clone, Copy, PartialEq)]
 pub struct LocalWindWeather {
     /// 背景天气的世界 X/Z 单位风向。
     pub direction: Vec2,
-    /// 未转换为摆幅的零至一风强。
+    /// 背景风速相对于 20 级的比例。
     pub strength: f32,
-    /// 晴天基线草尖摆幅，单位为米。
-    pub tip_baseline: f32,
-    /// 已按天气换算的背景摆幅。盒外沿用相同结果，并跳过逐顶点风强曲线。
-    pub background_tip: f32,
-    /// 背景风的动画倍率和天气变速、虚拟时间回绕的相位补偿。
-    pub background_speed: f32,
-    pub background_phase_offset: f32,
-    /// 局部风独立以晴天倍率推进，补偿虚拟时间回绕。
-    pub local_phase_offset: f32,
-    /// 作者模式累计附加到植被动画时钟的秒数，关闭时保留，以当前姿态接续。
-    pub author_seconds: f32,
+    /// 作者实时时间和虚拟时钟回绕的累计秒数，材质先加此值再应用自身的频率。
+    pub seconds_offset: f32,
 }
 
 /// 宿主通过局部差分提交作者盒，渲染只采用完整后台结果。
@@ -255,9 +246,8 @@ impl LocalWindField {
 #[derive(Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 #[repr(C)]
 pub(super) struct GpuWeather {
-    wind: [f32; 4],       // xy 为背景世界 XZ 风向，z 为原始风强，w 为晴天基线摆幅。
-    phase: [f32; 4],      // x/y 背景时钟，z 局部相位补偿，w 为盒槽（1 或 2），3 表示纯天气。
-    background: [f32; 4], // x 为盒外摆幅，y 为作者累计秒，其余留空对齐。
+    wind: [f32; 4],  // xy 为世界 XZ 风向，z 为风速比例，w 为共享秒数偏移。
+    slot: [u32; 4], // x 为风盒槽（1 或 2），3 表示只读背景，0 为首帧未发布。
 }
 
 fn encode_weather(frames: [GpuWeather; 2]) -> ShaderBuffer {
@@ -303,19 +293,9 @@ pub(super) fn publish_wind_field(
             weather.direction.x,
             weather.direction.y,
             weather.strength,
-            weather.tip_baseline,
+            weather.seconds_offset,
         ],
-        phase: [
-            weather.background_speed,
-            weather.background_phase_offset,
-            weather.local_phase_offset,
-            if weather.direction == Vec2::ZERO {
-                0.0
-            } else {
-                slot as f32
-            },
-        ],
-        background: [weather.background_tip, weather.author_seconds, 0.0, 0.0],
+        slot: [slot as u32, 0, 0, 0],
     };
     let frames = [current, last_frames.map_or(current, |frames| frames[0])];
     if *last_frames != Some(frames) {
@@ -331,23 +311,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn author_time_is_packed_in_both_wind_weather_frames() {
+    fn clock_offset_is_packed_in_both_wind_weather_frames() {
         let mut app = App::new();
         app.add_plugins(super::super::LocalWindPlugin);
         let mut check_frame = |seconds, expected| {
             let mut weather = app.world_mut().resource_mut::<LocalWindWeather>();
             weather.direction = Vec2::X;
-            weather.author_seconds = seconds;
+            weather.seconds_offset = seconds;
             app.update();
             let assets = app.world().resource::<Assets<ShaderBuffer>>();
             let frames = assets
                 .get(&WIND_WEATHER_BUFFER)
                 .unwrap()
-                .cast_slice::<[f32; 12]>()
+                .cast_slice::<[f32; 8]>()
                 .unwrap();
-            // 共享 WESL 依次读取当前和上一帧，各帧第三个 vec4 的 y 为作者累计秒。
+            // 共享 WESL 依次读取当前和上一帧，各帧第一个 vec4 的 w 为秒数偏移。
             assert_eq!(frames.len(), 2);
-            assert_eq!([frames[0][9], frames[1][9]], expected);
+            assert_eq!([frames[0][3], frames[1][3]], expected);
         };
         check_frame(0.4, [0.4, 0.4]);
         check_frame(0.5, [0.5, 0.4]);

@@ -2,6 +2,7 @@
 
 use crate::{WorldClock, time::constants::GAME_TIME_SCALE};
 use bevy::prelude::*; // Time、Virtual、State、MessageReader、Res和ResMut用于天气ECS系统参数。
+use feathrise_scene_content::{ActiveEnvironmentSimulation, MAX_WIND_GRADE};
 use feathrise_scene_core::state::ScenePhase; // 公共生命周期只决定环境是否推进，应用独自拥有新局重置规则。
 
 use crate::weather::constants::DEFAULT_TRANSITION_GAME_SECONDS; // 未指定时长的剧情命令使用二十五游戏分钟过渡。
@@ -112,9 +113,17 @@ pub(crate) fn advance_weather_state(
 pub(crate) fn resolve_weather_output(
     weather: Res<WeatherState>,        // 读取自动天气当前、目标和过渡进度。
     debug: Res<WeatherDebugOverride>,  // 读取可选强制天气和预览比例。
+    environment: Option<Res<ActiveEnvironmentSimulation>>,
     mut output: ResMut<WeatherOutput>, // 写入光照、雾、雨、风和玩法系统共用参数。
 ) {
-    *output = resolved_weather_output(&weather, &debug); // F12只移动表现锚点，不再建立第二条天气数值覆盖。
+    let mut resolved = resolved_weather_output(&weather, &debug);
+    // 自定义风级只改变唯一输出中的背景风，雨量、自动状态机和风向继续跟随天气。
+    if let Some(grade) = environment.and_then(|active| active.configuration.and_then(|config| config.wind_grade))
+        && (0.0..=MAX_WIND_GRADE).contains(&grade)
+    {
+        resolved.wind_grade = grade;
+    }
+    *output = resolved;
 } // 结束连续天气输出解析系统。
 
 /// 返回当前场景显式登记的天气气候配置。
@@ -234,7 +243,7 @@ mod tests {
         app.insert_resource(ActiveEnvironmentSimulation::default())
             .add_systems(Update, crate::apply_environment_simulation.before(crate::WeatherSystemSet::Advance));
         app.world_mut().resource_mut::<ActiveEnvironmentSimulation>().configuration = Some(EnvironmentSimulation {
-            weather_transition: 0.25, ..default()
+            weather_transition: 0.25, wind_grade: Some(0.0), ..default()
         });
         app.update();
         app.world_mut().resource_mut::<Time<Virtual>>().advance_by(Duration::from_secs(1));
@@ -243,12 +252,19 @@ mod tests {
         let debug = app.world().resource::<WeatherDebugOverride>();
         assert!(debug.preview_override_active());
         assert_eq!(debug.preview(), 0.25);
+        assert_eq!(app.world().resource::<WeatherOutput>().wind_grade, 0.0);
         app.world_mut().resource_mut::<ActiveEnvironmentSimulation>().configuration.as_mut().unwrap().weather_transition = 1.0;
         app.update();
         assert!(!app.world().resource::<WeatherDebugOverride>().preview_override_active());
         app.world_mut().resource_mut::<ActiveEnvironmentSimulation>().configuration.as_mut().unwrap().weather_mode_index = 4;
         app.update();
         assert_eq!(app.world().resource::<WeatherDebugOverride>().forced(), Some(WeatherKind::HeavyRain));
+        let output = app.world().resource::<WeatherOutput>();
+        assert_eq!(output.precipitation, 1.0);
+        assert_eq!(output.wind_grade, 0.0); // 清零全局风时，大雨继续正常解析。
+        app.world_mut().resource_mut::<ActiveEnvironmentSimulation>().configuration.as_mut().unwrap().wind_grade = None;
+        app.update();
+        assert_eq!(app.world().resource::<WeatherOutput>().wind_grade, 7.0);
         app.world_mut().resource_mut::<ActiveEnvironmentSimulation>().clear();
         app.update();
         assert_eq!(app.world().resource::<WeatherDebugOverride>().forced(), None);

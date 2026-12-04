@@ -360,18 +360,18 @@ mod tests {
     #[test]
     fn wind_zone_ready_tracks_the_parameters_on_the_placement_root() {
         let mut world = World::new();
-        let target = ScenePlacementAssetTarget::from_wind_zone(0.75, 1.5).unwrap();
+        let target = ScenePlacementAssetTarget::from_wind_zone(12.75, 1.5).unwrap();
         let root = spawn_root(&mut world, target.clone());
         install(&mut world, root, target.clone());
 
         assert_eq!(world.get::<LocalWindZone>(root), Some(&LocalWindZone {
-            strength: 0.75,
+            wind_grade: 12.75,
             edge_fade: 1.5,
         }));
         assert!(world.get::<Collider>(root).is_none() && world.get::<Mesh3d>(root).is_none());
         assert!(builtin_placement_visual_ready(&world, root));
 
-        world.get_mut::<LocalWindZone>(root).unwrap().strength = 0.25;
+        world.get_mut::<LocalWindZone>(root).unwrap().wind_grade = 6.25;
         assert!(!builtin_placement_visual_ready(&world, root));
         install(&mut world, root, target);
         assert!(builtin_placement_visual_ready(&world, root));

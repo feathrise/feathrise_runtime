@@ -25,6 +25,7 @@ use feathrise_vegetation::blade::{
     GpuBladePatch, GpuBladePlugin, GpuBladeProfile, GpuBladeProfileSlot, GpuBladeProfiles,
     GpuBladeRenderAssets, GpuBladeView,
 }; // 示例只依赖叶片后端和无项目语义的配置API。
+use feathrise_vegetation::wind::LocalWindWeather;
 
 const PATCH_EXTENT: f32 = 64.0; // 单个静态窗口覆盖六十四米见方的程序地表。
 const GRID_SIDE: u32 = 320; // 十万级候选足够展示GPU压缩与间接绘制，同时保持示例轻量。
@@ -56,6 +57,11 @@ fn main() {
             .disable::<WinitPlugin>(); // 不创建窗口或呈现未写入的隐藏swapchain图像。
     }
     app.add_plugins((plugins, GpuBladePlugin))
+        .insert_resource(LocalWindWeather {
+            direction: Vec2::new(0.8, 0.6),
+            strength: 0.140625, // 本例约十六厘米的可见风摆，使用和场景相同的风场。
+            ..default()
+        })
         .add_systems(Startup, setup)
         .add_systems(Update, exit_public_smoke);
     if let Some(seconds) = smoke_seconds {

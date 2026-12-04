@@ -36,7 +36,7 @@ pub fn apply_environment_simulation(
     if before.is_none_or(|old| old.hour != configuration.hour) {
         clock.set_hour(configuration.hour);
     }
-    // 天空、暂停、风摆或未引用方案的修订不能把正在推进/读档后的时钟拉回初始时间。
+    // 天空、暂停、风级或未引用方案的修订不能把正在推进/读档后的时钟拉回初始时间。
     if before.is_none_or(|old| {
         (old.weather_mode_index, old.weather_transition)
             != (
@@ -90,7 +90,7 @@ mod tests {
         app.world_mut().resource_mut::<WorldClock>().set_hour(13.0); // 模拟已推进或读档恢复的时刻。
         let changed = EnvironmentSimulation {
             paused: true,
-            grass_wind_tip_strength: 0.3,
+            wind_grade: Some(6.25),
             weather_transition: 0.5,
             ..first
         };

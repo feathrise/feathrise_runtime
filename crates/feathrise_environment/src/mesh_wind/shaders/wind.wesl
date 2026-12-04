@@ -1,5 +1,5 @@
 
-import feathrise_vegetation::wind::field::{VEGETATION_WIND_MAX_TIP, VegetationWindSample, sample_vegetation_wind};
+import feathrise_vegetation::wind::field::{VegetationWindSample, sample_vegetation_wind, wind_response};
 
 // 单帧固定三个vec4；字段顺序与Rust `TreeWindGpuFrame` 完全一致。
 struct TreeWindFrame {
@@ -51,11 +51,9 @@ fn tree_wind_direction_world_to_local(
     return vec3<f32>(safe_planar.x, 0.0, safe_planar.y);
 }
 
-// 作者秒与正常游戏时间使用同一材质限速。主画面和预通道读各自帧的风场快照。
+// 预设摆动速度独立于风级。主画面和预通道分别用对应帧修正后的连续时钟。
 fn scene_mesh_wind_phase(time: f32, wind: VegetationWindSample, frequency: f32) -> f32 {
-    let speed = min(wind.speed * frequency, 8.0);
-    let offset = wind.phase_offset * frequency;
-    return (time + wind.author_seconds) * speed + select(0.0, offset, abs(offset) <= 3.402823466e+38);
+    return (time + wind.seconds_offset) * min(frequency, 8.0);
 }
 
 // 主渲染、阴影、深度、延迟和运动向量唯一共享的局部顶点位移核心。
@@ -67,10 +65,13 @@ fn displace_tree_wind_local(
     previous: bool,
 ) -> vec3<f32> {
     // 地表及其下方根须权重钳为零，树梢权重钳为一。
-    let aabb_min_y = tree_wind_uniform.root_and_min_height.w;
-    let aabb_max_y = tree_wind_uniform.height_and_profile.x;
-    let tree_height = max(aabb_max_y - aabb_min_y, 0.001);
-    let height_weight = clamp((local_position.y - aabb_min_y) / tree_height, 0.0, 1.0);
+    let root_height = tree_wind_uniform.root_and_min_height.w;
+    let tip_height = tree_wind_uniform.height_and_profile.x;
+    let height_span = tip_height - root_height; // 部件镜像时保留换算后的有向高度范围。
+    if height_span == 0.0 {
+        return local_position;
+    }
+    let height_weight = clamp((local_position.y - root_height) / height_span, 0.0, 1.0);
     if height_weight == 0.0 {
         return local_position;
     }
@@ -82,8 +83,8 @@ fn displace_tree_wind_local(
     let strength_scale = tree_wind_uniform.height_and_profile.y;
     if strength_scale >= 0.0 {
         let root_world = (world_from_local * vec4<f32>(tree_wind_uniform.root_and_min_height.xyz, 1.0)).xyz;
-        let wind = sample_vegetation_wind(root_world, previous, VegetationWindSample(vec2<f32>(1.0, 0.0), 0.0, 0.0, 0.0, 0.0));
-        let strength = clamp((wind.tip / VEGETATION_WIND_MAX_TIP) * strength_scale, 0.0, 1.0);
+        let wind = sample_vegetation_wind(root_world, previous);
+        let strength = wind_response(wind.strength) * strength_scale;
         frame.direction_strength_noise = vec4<f32>(wind.direction, frame.direction_strength_noise.z * strength, frame.direction_strength_noise.w);
         frame.motion.y *= strength;
         frame.motion.w *= strength;

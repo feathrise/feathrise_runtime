@@ -18,7 +18,7 @@ use feathrise_environment::vegetation::blade::{
     GPU_GRASS_INTERACTION_SOURCE_CAPACITY, // F3从渲染ABI读取固定踩踏源上限，不重复手写八。
     GpuBladeGpuReadbackStats,              // GPU 三缓冲异步回读的真实存活统计。
     GpuBladeGpuTimingStats,                // GPU 分阶段耗时与近中远着色器调用量。
-    GpuBladeInteraction,                   // 一份共享风场和固定容量踩踏源状态。
+    GpuBladeInteraction,                   // 固定容量踩踏源状态。
     GpuBladePatch,                         // CPU 提交的近中远候选窗口规格。
     GpuBladeProfileSlot,                   // 按普通草、麦田和后续叶片内容拆分窗口与GPU诊断。
     GpuBladeRenderStats,                   // 上一完整渲染流水线快照。
@@ -153,8 +153,6 @@ pub(super) fn build_vegetation_report(
     ); // 普通草、湿地草和作物分别解释候选、几何、耗时和调用量。
 
     let grass_interaction_sources = interaction.map_or(0, GpuBladeInteraction::active_source_count); // 显示玩家与仍在回弹期内的足迹数量。
-    let grass_wind_strength = interaction.map_or(0.0, GpuBladeInteraction::wind_tip_strength); // 零表示风场未安装或被关闭。
-    let grass_wind_speed = interaction.map_or(0.0, GpuBladeInteraction::wind_speed); // 显示三层世界风场的时间速度。
     let grass_interaction_bytes =
         interaction.map_or(0, |_| std::mem::size_of::<GpuBladeInteraction>()); // 资源存在时报告固定动态参数体积。
     let grass_streaming_phase = format_streaming_phase(streaming.phase); // 使用中文短标签区分首载等待、稳定输出与结果托底。
@@ -192,7 +190,7 @@ pub(super) fn build_vegetation_report(
         "{content_label} / GPU叶片植被\n\
          {grass_stage6_report}\n\
          {content_label}窗口 {grass_window_count} | 候选 {grass_candidate_count} | 参数 {grass_parameter_bytes}B | 增益 {grass_density_gain_report}\n\
-         草动态 风 {grass_wind_strength:.3}m×{grass_wind_speed:.2} | 踩踏源 {grass_interaction_sources}/{grass_interaction_capacity} | 参数 {grass_interaction_bytes}B\n\
+         踩踏源 {grass_interaction_sources}/{grass_interaction_capacity} | 参数 {grass_interaction_bytes}B\n\
          {grass_lod_report}\n\
          {terrain_report}\n\
          草流送 阶段 {grass_streaming_phase} | 代次 {grass_streaming_generation} | 常驻资产 {grass_resident_assets}/{grass_expected_resident_assets} | 速度 {grass_streaming_speed:.1}m/s | 预测 {grass_prediction_distance:.1}m | 锚偏 {grass_anchor_offset:.1}m | 淡入 {grass_activation_percent:.0}% | 锚更新 {grass_anchor_updates} | 旧结果 {grass_resident_reused}\n\

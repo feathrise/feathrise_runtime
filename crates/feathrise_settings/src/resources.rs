@@ -81,20 +81,18 @@ impl Default for SceneDisplaySettings {
     }
 }
 
-/// 环境预览的显式覆盖；默认保持当前作者光照、正常时钟与草尖基线。
+/// 环境预览的显式覆盖；默认保持作者光照和正常时钟。
 #[derive(Resource, Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct EnvironmentPreviewSettings {
     pub world_time_paused: bool,
     pub directional_light_brightness_multiplier: f32,
-    pub grass_wind_tip_strength: f32,
 }
 impl Default for EnvironmentPreviewSettings {
     fn default() -> Self {
         Self {
             world_time_paused: false,
             directional_light_brightness_multiplier: 1.0,
-            grass_wind_tip_strength: 0.16,
         }
     }
 }
@@ -127,10 +125,6 @@ mod tests {
             1.0
         );
         assert!(!EnvironmentPreviewSettings::default().world_time_paused);
-        assert_eq!(
-            EnvironmentPreviewSettings::default().grass_wind_tip_strength,
-            0.16
-        );
     }
     #[test]
     fn exposure_sanitizes_without_changing_valid_values() {

@@ -2,7 +2,7 @@
 
 use bevy::prelude::*;
 use feathrise_environment::vegetation::wind::{LocalWindField, WindBox};
-use feathrise_scene_content::LocalWindZone;
+use feathrise_scene_content::{LocalWindZone, wind_grade_strength};
 
 use super::super::placement_data::ScenePlacementInstance;
 
@@ -31,14 +31,16 @@ pub(super) fn sync_local_wind_zones(
     for (entity, zone, transform, visibility, placement) in &zones {
         // 原子采用会放开候选父级可见性，这个变化随可见性传播到风盒根。
         let active = visibility.get() && placement.is_none_or(ScenePlacementInstance::is_active);
-        field.set_box(
-            entity,
-            active.then_some(WindBox {
-                transform: *transform,
-                strength: zone.strength,
-                edge_fade: zone.edge_fade,
-            }),
-        );
+        field.set_box(entity, active.then(|| wind_box(zone, transform)));
+    }
+}
+
+// 运行时和采用检查使用同一份换算，风盒改变后必须等待对应风速真正发布。
+fn wind_box(zone: &LocalWindZone, transform: &GlobalTransform) -> WindBox {
+    WindBox {
+        transform: *transform,
+        strength: wind_grade_strength(zone.wind_grade),
+        edge_fade: zone.edge_fade,
     }
 }
 
@@ -56,13 +58,6 @@ impl ScenePlacementInstance {
         };
         self.is_active()
             && visibility.get()
-            && field.has_adopted_box(
-                entity,
-                WindBox {
-                    transform: *transform,
-                    strength: zone.strength,
-                    edge_fade: zone.edge_fade,
-                },
-            )
+            && field.has_adopted_box(entity, wind_box(zone, transform))
     }
 }

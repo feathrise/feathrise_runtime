@@ -240,7 +240,7 @@ fn rain_system_is_safe_without_hanabi_plugin() {
     let mut app = App::new(); // 不安装HanabiPlugin也不创建EffectAsset资源。
     let output = WeatherOutput {
         precipitation: 1.0, // 请求满强度降雨以进入资产创建路径。
-        wind: 0.9,          // 请求明显风偏以覆盖动态参数计算。
+        wind_grade: 7.0,    // 请求明显风偏以覆盖动态参数计算。
         ..default()         // 其余天气通道保持晴天默认值。
     }; // 从有效晴天输出构造强制大雨样本。
     app.insert_resource(output); // 提供降雨系统必需的天气输出。
@@ -262,7 +262,7 @@ fn rain_emitter_is_single_and_uses_weather_render_layer() {
     app.insert_resource(Assets::<EffectAsset>::default()); // 只提供延迟构建雨资产所需的容器，避免AssetServer依赖。
     let output = WeatherOutput {
         precipitation: 0.4, // 使用设计小雨雨量触发发射体创建。
-        wind: 0.45,         // 使用设计小雨风力写入初始属性。
+        wind_grade: 4.0,    // 使用设计小雨风级写入初始属性。
         ..default()         // 其余天气通道保持晴天默认值。
     }; // 从晴天结构构造小雨样本。
     app.insert_resource(output); // 提供被测连续天气输出。
