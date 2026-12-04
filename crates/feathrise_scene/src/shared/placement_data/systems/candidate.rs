@@ -162,7 +162,8 @@ fn spawn_ready_placement(
         let root = root_commands.observe(super::super::settlement::on_builtin_visual_ready).id();
         super::super::builtin::spawn_builtin_placement_visual(commands, root, plan.record.asset_target.clone());
         // 灯光组件随根的同一批命令安装；网格须等实际几何与碰撞的完成回执。
-        return Ok((root, plan.record.asset_target.local_light_parameters().is_some()));
+        let light_ready = matches!(plan.record.asset_target, feathrise_scene_content::ScenePlacementAssetTarget::Light { .. });
+        return Ok((root, light_ready));
     }
     if let Some(primitive_asset) = plan.primitive.as_ref() {
         let (mesh, primitive) = match plan.record.asset_target {

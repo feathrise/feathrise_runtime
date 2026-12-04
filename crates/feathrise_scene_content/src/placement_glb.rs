@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    SCENE_SCHEMA_VERSION, SceneId, ScenePlacementAssetTarget,
+    SCENE_SCHEMA_VERSION, SceneId, SceneLocalLight, ScenePlacementAssetTarget,
     ScenePlacementRecord, ScenePlacementsAsset,
 };
 
@@ -22,6 +22,7 @@ const PLACEMENT_FIELDS: &str = "feathrise_placement";
 const BUILTIN_RECIPE: &str = "feathrise_builtin";
 const BUILTIN_MESH: &str = "feathrise_builtin_mesh";
 const LIGHTS: &str = "KHR_lights_punctual";
+const RECT_LIGHT: &str = "feathrise_rect_light";
 
 /// 运行时、作者保存与打包检查共享同一读法，旧工程仍可读取原摆放文档。
 pub fn read_scene_placements(bytes: &[u8], asset_path: &str) -> Result<ScenePlacementsAsset, String> {
@@ -141,15 +142,21 @@ fn read_node<'a>(
     let extras = &node["extras"];
     let owned_mesh = node.get("mesh").map(index).transpose()?;
     let custom_id = extras[PLACEMENT_ID].as_str();
-    let light = node["extensions"][LIGHTS].get("light").map(index).transpose()?
+    let rect_light = extras.get(RECT_LIGHT);
+    let punctual_index = node["extensions"][LIGHTS].get("light");
+    let light = punctual_index.map(index).transpose()?
         .map(|i| document["extensions"][LIGHTS]["lights"].get(i).ok_or("GLB 灯光索引越界")).transpose()?
         .filter(|light| matches!(light["type"].as_str(), Some("point" | "spot")));
-    if owned_mesh.is_none() && custom_id.is_none() && light.is_none() {
+    let local_light = rect_light.is_some() || light.is_some();
+    if owned_mesh.is_none() && custom_id.is_none() && !local_light {
         return Ok(None); // 场景标识及 Blender 中的普通分组空节点不是可视摆放物。
     }
     let name = node["name"].as_str().filter(|name| !name.is_empty());
-    let id = placement_node_id(custom_id, name, owned_mesh.is_some() || light.is_some())
+    let id = placement_node_id(custom_id, name, owned_mesh.is_some() || local_light)
         .ok_or("新增的 GLB 网格或灯光节点需要名称")?;
+    if rect_light.is_some() && (owned_mesh.is_some() || punctual_index.is_some()) {
+        return Err(format!("节点 {id} 的矩形面光源须单独使用空节点"));
+    }
     let mut fields: Value = match extras[PLACEMENT_FIELDS].as_str() {
         Some(fields) => serde_json::from_str(fields).map_err(|error| format!("节点 {id} 的摆放属性无效：{error}"))?,
         None => json!({}),
@@ -205,11 +212,10 @@ fn read_node<'a>(
         };
         fields.as_object_mut().expect("已核对摆放字段对象").remove("asset_target");
         Some(target)
-    } else if let Some(light) = light {
+    } else if let Some(light) = read_local_light(light, rect_light)
+        .map_err(|error| format!("节点 {id} 的灯光无效：{error}"))? {
         fields["asset_path"] = json!("");
-        Some(ScenePlacementAssetTarget::Light {
-            light: serde_json::from_value(light.clone()).map_err(|error| format!("节点 {id} 的灯光无效：{error}"))?,
-        })
+        Some(ScenePlacementAssetTarget::Light { light })
     } else {
         if fields["asset_path"].as_str().is_none_or(str::is_empty) {
             return Err(format!("节点 {id} 没有网格或共享资产引用"));
@@ -224,6 +230,14 @@ fn read_node<'a>(
     record.asset_target.validate()?;
     record.set_rotation(rotation).map_err(|error| format!("节点 {id}：{error}"))?;
     Ok(Some(record))
+}
+
+fn read_local_light(punctual: Option<&Value>, rect: Option<&Value>) -> Result<Option<SceneLocalLight>, String> {
+    if let Some(rect) = rect {
+        let definition = serde_json::from_value(rect.clone()).map_err(|error| error.to_string())?;
+        return SceneLocalLight::from_rect_definition(definition).map(Some);
+    }
+    punctual.map(|value| serde_json::from_value(value.clone())).transpose().map_err(|error| error.to_string())
 }
 
 fn mesh_material(document: &Value, mesh: usize) -> Result<Option<u32>, String> {
@@ -295,7 +309,9 @@ pub fn write_scene_placements_glb(
     let mut existing_lights = ExistingLights::read(&document, existing_nodes)?;
     let previous_animation_targets = (!document["animations"].is_null()).then(|| {
         existing_nodes.iter().map(|node| placement_node_id(
-            node["extras"][PLACEMENT_ID].as_str(), node["name"].as_str(), node.get("mesh").is_some() || node["extensions"][LIGHTS].get("light").is_some(),
+            node["extras"][PLACEMENT_ID].as_str(), node["name"].as_str(),
+            node.get("mesh").is_some() || node["extensions"][LIGHTS].get("light").is_some()
+                || node["extras"].get(RECT_LIGHT).is_some(),
         )).collect::<Vec<_>>()
     });
     let authoritative_animation = existing_nodes.iter().any(|node| {
@@ -351,12 +367,17 @@ pub fn write_scene_placements_glb(
         let mut extras = json!({PLACEMENT_ID: record.id});
         let mesh = match &record.asset_target {
             ScenePlacementAssetTarget::Light { light } => {
-                node["extensions"][LIGHTS] = json!({ "light": lights.len() });
-                let mut definition = existing_lights.authored.remove(&record.id).unwrap_or_else(|| json!({}));
-                let fields = definition.as_object_mut().ok_or("GLB 灯光定义无效")?;
-                for key in ["range", "spot"] { fields.remove(key); }
-                fields.extend(json!(light).as_object().unwrap().clone());
-                lights.push(definition);
+                if let Some(rect) = light.rect_definition() {
+                    // glTF 的 KHR 扩展只承载点、聚光和方向光。矩形面光只用当前节点 extras 保存。
+                    extras[RECT_LIGHT] = json!(rect);
+                } else {
+                    node["extensions"][LIGHTS] = json!({ "light": lights.len() });
+                    let mut definition = existing_lights.authored.remove(&record.id).unwrap_or_else(|| json!({}));
+                    let fields = definition.as_object_mut().ok_or("GLB 灯光定义无效")?;
+                    for key in ["range", "spot"] { fields.remove(key); }
+                    fields.extend(json!(light).as_object().unwrap().clone());
+                    lights.push(definition);
+                }
                 None
             }
             target if target.is_builtin_mesh() => {
@@ -663,7 +684,12 @@ mod tests {
         spot.id = "door-spot".into();
         spot.asset_target = ScenePlacementAssetTarget::from_local_light([0.1, 0.5, 1.0], 450.0, None, Some([0.2, 0.7])).unwrap();
         spot.set_rotation(Quat::from_rotation_x(-0.75)).unwrap();
-        draft.placements.extend([point, spot]);
+        let mut rect = point.clone();
+        rect.id = "window-rect".into();
+        rect.translation = [1.0, 4.0, 2.0];
+        rect.set_rotation(Quat::from_rotation_x(-0.4)).unwrap();
+        rect.asset_target = ScenePlacementAssetTarget::from_rect_light([0.75, 0.5, 1.0], 1_800.0, 12.0, 2.0, 1.5).unwrap();
+        draft.placements.extend([point, spot, rect]);
 
         let mut bytes = write_scene_placements_glb(&draft, PATH, None).unwrap();
         for count in [2, 1, 0] {
@@ -677,10 +703,16 @@ mod tests {
                 assert_eq!(lights[count-1]["intensity"], 450.0);
                 assert!(lights[count-1].get("range").is_none());
             }
+            let rect = &gltf["nodes"][draft.placements.len()];
+            assert!(rect.get("mesh").is_none() && rect.get("extensions").is_none());
+            assert_eq!(rect["extras"][RECT_LIGHT], json!({
+                "color":[0.75,0.5,1.0], "intensity":1_800.0, "range":12.0, "width":2.0, "height":1.5,
+            }));
             let restored = read_scene_placements(&bytes, PATH).unwrap();
             assert_eq!(restored.placements.len(), draft.placements.len());
             for (record, expected) in restored.placements.iter().zip(&draft.placements) {
                 assert_eq!(record.asset_target, expected.asset_target);
+                assert_eq!(record.translation, expected.translation);
                 assert!(record.rotation().dot(expected.rotation()).abs() > 0.999999);
             }
             if count > 0 {
@@ -691,6 +723,18 @@ mod tests {
         for cone in [[0.5, 0.5], [-0.1, 0.5], [0.0, 2.0]] {
             assert!(ScenePlacementAssetTarget::from_local_light([1.0; 3], 1.0, None, Some(cone)).is_err());
         }
+        // 很小的正常尺寸有效，但无法用组件计算亮度的零面积、负值和舍入异常都要拒绝。
+        for [width, height] in [[0.0, 1.0], [1.0, -1.0], [1e-30, 1e-30], [f32::MAX, 2.0]] {
+            assert!(ScenePlacementAssetTarget::from_rect_light([1.0; 3], 1.0, 5.0, width, height).is_err());
+        }
+        let (mut gltf, bin) = read_chunks(&bytes).unwrap();
+        gltf["nodes"][2]["extras"][RECT_LIGHT]["height"] = json!(-1.0);
+        let invalid = write_chunks(&gltf, bin).unwrap();
+        assert!(read_scene_placements(&invalid, PATH).unwrap_err().contains("window-rect"));
+
+        draft.placements.pop();
+        let deleted = write_scene_placements_glb(&draft, PATH, Some(&bytes)).unwrap();
+        assert_eq!(read_scene_placements(&deleted, PATH).unwrap().placements, draft.placements);
     }
 
     #[test]

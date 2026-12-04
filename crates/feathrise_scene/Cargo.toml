@@ -16,7 +16,7 @@ runtime_test_support = [] # 下游无窗口交互回归构造已采用地形身�
 [dependencies]
 feathrise_author_tools = { workspace = true }
 avian3d = { workspace = true }
-bevy = { workspace = true }
+bevy = { workspace = true, features = ["area_light_luts"] } # 编辑器与普通游戏共用原生矩形面光查找表。
 bevy-tnua = { workspace = true } # 稀疏承托冻结明确排在Tnua电机之后，避免物理调度出现写速度歧义。
 # 场景碰撞热重载只登记公共暂停原因，不直接争写Avian或虚拟时间。
 feathrise_scene_core = { workspace = true }

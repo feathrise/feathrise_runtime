@@ -22,6 +22,7 @@ pub(super) struct ResourceMonitorQueries<'w, 's> {
     point_lights: Query<'w, 's, (), With<PointLight>>,           // 统计点光源。
     directional_lights: Query<'w, 's, (), With<DirectionalLight>>, // 统计方向光。
     spot_lights: Query<'w, 's, (), With<SpotLight>>,             // 统计聚光灯。
+    rect_lights: Query<'w, 's, (), With<RectLight>>,             // 统计矩形面光源。
     ui_nodes: Query<'w, 's, (), With<Node>>,                     // 统计 UI 布局节点。
     ui_texts: Query<'w, 's, (), With<Text>>,                     // 统计 UI 文本实体。
     rigid_bodies: Query<'w, 's, (), With<RigidBody>>,            // 统计物理刚体。
@@ -57,7 +58,7 @@ pub(super) struct ResourceMonitorSnapshot {
     pub(super) mesh_instances: usize,        // Mesh3d 实例数。
     pub(super) scene_roots: usize,           // SceneRoot 实例数。
     pub(super) cameras: usize,               // 相机总数。
-    pub(super) light_count: usize,           // 三类光源总数。
+    pub(super) light_count: usize,           // 场景光源总数。
     pub(super) ui_nodes: usize,              // UI Node 总数。
     pub(super) ui_texts: usize,              // UI Text 总数。
     pub(super) rigid_bodies: usize,          // 物理刚体总数。
@@ -73,7 +74,8 @@ impl ResourceMonitorQueries<'_, '_> {
     pub(super) fn snapshot(&self, assets: &ResourceMonitorAssets<'_>) -> ResourceMonitorSnapshot {
         let light_count = self.point_lights.iter().count()
             + self.directional_lights.iter().count()
-            + self.spot_lights.iter().count(); // 三类 Bevy 灯光合并为面板总数。
+            + self.spot_lights.iter().count()
+            + self.rect_lights.iter().count();
         let billboards = self.billboard_links.iter().count(); // Billboard 链接总数。
         let billboard_temporary = self
             .billboard_links
@@ -92,7 +94,7 @@ impl ResourceMonitorQueries<'_, '_> {
             mesh_instances: self.mesh_instances.iter().count(), // 捕获 Mesh3d 数。
             scene_roots: self.scene_roots.iter().count(), // 捕获 SceneRoot 数。
             cameras: self.cameras.iter().count(),       // 捕获相机数。
-            light_count,                                // 写入三类光源总数。
+            light_count,                                // 写入光源总数。
             ui_nodes: self.ui_nodes.iter().count(),     // 捕获 UI 节点数。
             ui_texts: self.ui_texts.iter().count(),     // 捕获 UI 文本数。
             rigid_bodies: self.rigid_bodies.iter().count(), // 捕获刚体数。

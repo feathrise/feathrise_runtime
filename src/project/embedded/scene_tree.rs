@@ -365,7 +365,7 @@ fn classify(world: &World, archetype: &Archetype) -> Option<EntryKind> {
         } else {
             Kind::Camera
         }
-    } else if named && (has!(DirectionalLight) || has!(PointLight) || has!(SpotLight)) {
+    } else if named && (has!(DirectionalLight) || has!(PointLight) || has!(SpotLight) || has!(RectLight)) {
         Kind::Light
     } else if has!(WorldAssetRoot) || has!(DynamicWorldRoot) {
         Kind::Scene
@@ -549,6 +549,7 @@ mod tests {
             .spawn((Name::new("角色模型"), Mesh3d(default()), ChildOf(offscreen)))
             .id();
         let light = world.spawn((Name::new("命名灯光"), PointLight::default(), ChildOf(model))).id();
+        let area_light = world.spawn((Name::new("矩形面光源"), RectLight::default(), ChildOf(model))).id();
         let current_camera = world.spawn((Camera3d::default(), PrimarySceneView)).id();
         world.spawn(Mesh3d(default()));
         world.spawn((Name::new("辅助变换"), Transform::default()));
@@ -569,9 +570,11 @@ mod tests {
                 (group.index_u32(), 0),
                 (model.index_u32(), 1),
                 (light.index_u32(), 2),
+                (area_light.index_u32(), 2),
             ]
         );
         world.despawn(light);
+        world.despawn(area_light);
         world
             .entity_mut(model)
             .insert((Name::new("已改名"), ChildOf(current_camera)));

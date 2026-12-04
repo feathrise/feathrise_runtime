@@ -898,7 +898,7 @@ fn placement_terrain_offset_is_zero(value: &f32) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScenePlacementAssetTarget {
-    /// 场景拥有的点光源或聚光灯，复用普通摆放的变换、稳定 ID 和生命周期。
+    /// 场景拥有的局部灯光，复用普通摆放的变换、稳定 ID 和生命周期。
     Light { light: crate::SceneLocalLight },
     /// 实例化源文件的第零个场景；碰撞按整个模型的真实网格生成。
     #[serde(rename = "scene0")]
@@ -1078,7 +1078,7 @@ impl ScenePlacementAssetTarget {
             Self::Scene { .. } => "Scene0".to_owned(),
             Self::Cuboid { .. } => "立方体".to_owned(),
             Self::EditableCuboid { .. } | Self::EditableMesh { .. } => "可编辑网格".to_owned(),
-            Self::Light { .. } => if self.local_light_parameters().unwrap().3.is_some() { "聚光灯".into() } else { "点光源".into() },
+            Self::Light { light } => light.label().into(),
             Self::Primitive {
                 mesh, primitive, ..
             } => format!("Mesh{mesh}/Primitive{primitive}"),

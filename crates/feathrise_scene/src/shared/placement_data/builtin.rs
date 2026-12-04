@@ -115,12 +115,19 @@ pub fn spawn_builtin_placement_visual(
     root: Entity,
     target: ScenePlacementAssetTarget,
 ) -> bool {
-    if let Some((color, intensity, range, cone)) = local_light_visual(&target) {
+    if let Some((color, intensity, range, shape)) = local_light_visual(&target) {
         let mut light = commands.entity(root);
-        if let Some([inner_angle, outer_angle]) = cone {
-            light.remove::<PointLight>().insert(SpotLight { color, intensity, range, inner_angle, outer_angle, ..default() });
-        } else {
-            light.remove::<SpotLight>().insert(PointLight { color, intensity, range, ..default() });
+        // 同一摆放根可原位更新参数，切换类型时只保留一个实际渲染组件。
+        match shape {
+            LocalLightShape::Point => {
+                light.remove::<(SpotLight, RectLight)>().insert(PointLight { color, intensity, range, ..default() });
+            }
+            LocalLightShape::Spot { inner_angle, outer_angle } => {
+                light.remove::<(PointLight, RectLight)>().insert(SpotLight { color, intensity, range, inner_angle, outer_angle, ..default() });
+            }
+            LocalLightShape::Rect { width, height } => {
+                light.remove::<(PointLight, SpotLight)>().insert(RectLight { color, intensity, range, width, height });
+            }
         }
         return true;
     }
@@ -142,10 +149,26 @@ pub fn spawn_builtin_placement_visual(
     true
 }
 
-fn local_light_visual(target: &ScenePlacementAssetTarget) -> Option<(Color, f32, f32, Option<[f32; 2]>)> {
-    let ([red, green, blue], candela, range, cone) = target.local_light_parameters()?;
-    // 与 Bevy glTF 加载器相同，线性颜色保持原值，坎德拉换算流明，无范围时采用 20 米。
-    Some((Color::linear_rgb(red, green, blue), candela * std::f32::consts::PI * 4.0, range.unwrap_or(20.0), cone))
+enum LocalLightShape {
+    Point,
+    Spot { inner_angle: f32, outer_angle: f32 },
+    Rect { width: f32, height: f32 },
+}
+
+fn local_light_visual(target: &ScenePlacementAssetTarget) -> Option<(Color, f32, f32, LocalLightShape)> {
+    let ([red, green, blue], lumens, range, shape) = if let Some((color, intensity, range, width, height)) = target.rect_light_parameters() {
+        // 矩形面光源已经使用 Bevy 的流明，宽高来自灯具而不是网格。
+        (color, intensity, range, LocalLightShape::Rect { width, height })
+    } else {
+        let (color, candela, range, cone) = target.local_light_parameters()?;
+        let shape = match cone {
+            Some([inner_angle, outer_angle]) => LocalLightShape::Spot { inner_angle, outer_angle },
+            None => LocalLightShape::Point,
+        };
+        // 与 Bevy glTF 加载器相同，坎德拉换算流明，无范围时采用 20 米。
+        (color, candela * std::f32::consts::PI * 4.0, range.unwrap_or(20.0), shape)
+    };
+    Some((Color::linear_rgb(red, green, blue), lumens, range, shape))
 }
 
 #[derive(Component)]
@@ -155,16 +178,20 @@ struct BuiltinVisualSource(ScenePlacementAssetTarget);
 pub fn builtin_placement_visual_ready(world: &World, root: Entity) -> bool {
     let Some(instance) = world.get::<ScenePlacementInstance>(root) else { return false; };
     let target = instance.asset_target();
-    if let Some((color, intensity, range, cone)) = local_light_visual(&target) {
-        return (instance.is_active() || instance.is_pending()) && if let Some(angles) = cone {
-            world.get::<SpotLight>(root).is_some_and(|light| {
-                (light.color, light.intensity, light.range) == (color, intensity, range)
-                    && [light.inner_angle, light.outer_angle] == angles
-            })
-        } else {
-            world.get::<PointLight>(root).is_some_and(|light| {
-                (light.color, light.intensity, light.range) == (color, intensity, range)
-            })
+    if let Some((color, intensity, range, shape)) = local_light_visual(&target) {
+        let optics = (color, intensity, range);
+        return (instance.is_active() || instance.is_pending()) && match shape {
+            LocalLightShape::Point => world.get::<PointLight>(root).is_some_and(|light| {
+                (light.color, light.intensity, light.range) == optics
+            }),
+            LocalLightShape::Spot { inner_angle, outer_angle } => world.get::<SpotLight>(root).is_some_and(|light| {
+                (light.color, light.intensity, light.range) == optics
+                    && (light.inner_angle, light.outer_angle) == (inner_angle, outer_angle)
+            }),
+            LocalLightShape::Rect { width, height } => world.get::<RectLight>(root).is_some_and(|light| {
+                (light.color, light.intensity, light.range) == optics
+                    && (light.width, light.height) == (width, height)
+            }),
         };
     }
     let Some(visual) = builtin_visual_for_root(world, root) else { return false; };
@@ -297,6 +324,27 @@ mod tests {
             install(&mut world, root, target);
             assert!(builtin_placement_visual_ready(&world, root));
         }
+    }
+
+    #[test]
+    fn rectangular_light_preserves_lumens_and_checks_dimensions_on_the_same_root() {
+        let mut world = World::new();
+        let target = ScenePlacementAssetTarget::from_rect_light([0.8, 0.6, 0.4], 450.0, 15.0, 2.0, 0.5).unwrap();
+        let root = spawn_root(&mut world, target.clone());
+        world.entity_mut(root).insert(PointLight::default());
+        install(&mut world, root, target.clone());
+
+        let light = world.get::<RectLight>(root).unwrap();
+        assert_eq!(light.color, Color::linear_rgb(0.8, 0.6, 0.4));
+        assert_eq!((light.intensity, light.range, light.width, light.height), (450.0, 15.0, 2.0, 0.5));
+        assert!(world.get::<PointLight>(root).is_none());
+        assert!(world.get::<Collider>(root).is_none() && world.get::<Mesh3d>(root).is_none());
+        assert!(builtin_placement_visual_ready(&world, root));
+
+        world.get_mut::<RectLight>(root).unwrap().width = 1.0;
+        assert!(!builtin_placement_visual_ready(&world, root));
+        install(&mut world, root, target);
+        assert!(builtin_placement_visual_ready(&world, root));
     }
 
     fn active_ground_hit(query: SpatialQuery, active: feathrise_grounding::GroundSurfaceFilter) -> Option<Entity> {

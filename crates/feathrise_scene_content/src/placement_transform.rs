@@ -73,6 +73,8 @@ impl ScenePlacementRecord {
         {
             return Err(format!("实例{}的变换无效", self.id)); // 保持既有保存诊断契约，NaN、无穷和非法缩放统一失败关闭。
         }
+        self.asset_target.validate_light_scale([scale.x, scale.y])
+            .map_err(|error| format!("实例{}的{error}", self.id))?;
         if !self.terrain_offset.is_finite() {
             return Err(format!("实例{}的地形偏移无效", self.id)); // 新增元数据使用独立精确诊断，不改写既有变换错误文本。
         }
