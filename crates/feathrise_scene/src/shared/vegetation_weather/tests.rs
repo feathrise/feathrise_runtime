@@ -4,8 +4,11 @@ use std::time::Duration; // 手动推进与Bevy Globals一致的回绕时间。
 
 use bevy::prelude::*; // App、Time、Vec2及ECS资源测试。
 use feathrise_atmosphere::WeatherOutput; // 五类天气使用的正式连续输出类型。
-use feathrise_environment::vegetation::blade::GpuBladeInteraction; // 验证草和Mesh共用的全局资源。
-use feathrise_environment::vegetation::wind::LocalWindWeather;
+use feathrise_environment::vegetation::{
+    blade::{GpuBladeInteraction, GpuBladeView},
+    wind::{LocalWindWeather, VegetationWindPreview},
+    VegetationMeshBatchView,
+};
 use feathrise_settings::EnvironmentPreviewSettings; // 保持旧settings.json基准摆幅字段。
 
 use super::VegetationWeatherPlugin; // 直接运行正式桥接系统。
@@ -154,4 +157,70 @@ fn calm_background_preserves_local_tip_baseline_and_wrapped_clock() {
     let previous_local_sample_time = 19.0 * 1.10 + previous.local_phase_offset;
     let current_local_sample_time = 1.10 + current.local_phase_offset;
     assert!((current_local_sample_time - previous_local_sample_time - 2.20).abs() < 1e-5);
+}
+
+#[test]
+fn editor_wind_preview_follows_the_active_vegetation_view_without_resuming_simulation() {
+    let mut app = test_app();
+    app.init_resource::<Time<Real>>().init_resource::<Time<Virtual>>();
+    app.world_mut().resource_mut::<Time<Virtual>>().pause();
+    let editor = app.world_mut().spawn((Camera::default(), VegetationWindPreview { playing: true })).id();
+    let game = app.world_mut().spawn((Camera { is_active: false, ..default() }, GpuBladeView::default())).id();
+    let step = Duration::from_millis(100);
+    let frame = |app: &mut App,
+                 real_delta: Duration,
+                 virtual_delta: Duration,
+                 author_seconds: f32,
+                 expected_background_phase: f32| {
+        let mut clock = app.world_mut().resource_mut::<Time<Virtual>>();
+        clock.advance_by(virtual_delta);
+        let generic = clock.as_generic();
+        app.insert_resource(generic);
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(real_delta);
+        app.update();
+        let world = app.world();
+        let interaction = world.resource::<GpuBladeInteraction>();
+        let weather = world.resource::<LocalWindWeather>();
+        let wrapped = generic.elapsed_secs_wrapped();
+        let animation_time = wrapped + weather.author_seconds;
+        assert!((weather.author_seconds - author_seconds).abs() < 1e-6);
+        assert!((grass_phase(interaction, animation_time) - expected_background_phase).abs() < 1e-6);
+        assert_eq!(weather.background_phase_offset, interaction.wind_phase_offset());
+        let expected_local_phase = (wrapped + author_seconds) * 1.10;
+        assert!((animation_time * 1.10 + weather.local_phase_offset - expected_local_phase).abs() < 1e-6);
+        assert_eq!(weather.strength, world.resource::<WeatherOutput>().wind);
+        assert_eq!(world.resource::<Time<Virtual>>().elapsed(), generic.elapsed());
+        assert_eq!(world.resource::<Time<Virtual>>().delta(), virtual_delta);
+        assert_eq!(world.resource::<Time>().elapsed(), generic.elapsed());
+        assert_eq!(world.resource::<Time>().delta(), virtual_delta);
+    };
+
+    // 仅有开关无正式视图时不启动。Blade 接管后，预览只推进风相位。
+    frame(&mut app, step, Duration::ZERO, 0.0, 0.0);
+    app.world_mut().entity_mut(editor).insert(GpuBladeView::default());
+    frame(&mut app, step, Duration::ZERO, 0.1, 0.11);
+    app.world_mut().get_mut::<VegetationWindPreview>(editor).unwrap().playing = false;
+    frame(&mut app, step, Duration::ZERO, 0.1, 0.11);
+
+    // 争用时停止。回到唯一活动视口后，单独的 Mesh 植被视图也可接管同一时钟。
+    app.world_mut().get_mut::<VegetationWindPreview>(editor).unwrap().playing = true;
+    app.world_mut().get_mut::<Camera>(game).unwrap().is_active = true;
+    frame(&mut app, step, Duration::ZERO, 0.1, 0.11);
+    app.world_mut().get_mut::<Camera>(game).unwrap().is_active = false;
+    app.world_mut().entity_mut(editor).remove::<GpuBladeView>().insert(VegetationMeshBatchView);
+    frame(&mut app, step, Duration::ZERO, 0.2, 0.22);
+
+    // 世界仍暂停，同一个作者时刻改变背景风速时，变速补偿必须计入已经播放的风摆。
+    app.world_mut().resource_mut::<WeatherOutput>().wind = 0.90;
+    frame(&mut app, Duration::ZERO, Duration::ZERO, 0.2, 0.22);
+    let storm_speed = app.world().resource::<LocalWindWeather>().background_speed;
+    assert!(storm_speed > 1.10);
+
+    // 编辑视口收起后，不再补真实时间。游戏恢复时从最后的已显示相位顺接。
+    app.world_mut().get_mut::<Camera>(editor).unwrap().is_active = false;
+    app.world_mut().get_mut::<Camera>(game).unwrap().is_active = true;
+    frame(&mut app, step, Duration::ZERO, 0.2, 0.22);
+    assert!(app.world().resource::<Time<Virtual>>().is_paused());
+    app.world_mut().resource_mut::<Time<Virtual>>().unpause();
+    frame(&mut app, step, step, 0.2, 0.22 + 0.1 * storm_speed);
 }

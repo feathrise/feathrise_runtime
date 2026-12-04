@@ -72,6 +72,49 @@ fn word(value: Vec4) -> Word {
     value.to_array().map(f32::to_bits)
 }
 
+/// 供世界点查询使用的原风盒索引。同一跳转、边距和权重规则也用于 field.wesl。
+pub(super) fn sample(words: &[Word], point: Vec3) -> (Vec2, f32) {
+    if !point.is_finite() {
+        return (Vec2::ZERO, 0.0);
+    }
+    let unpack = |word: Word| Vec4::from_array(word.map(f32::from_bits));
+    let mut cursor = 1;
+    let mut sum = Vec2::ZERO;
+    let mut total = 0.0;
+    let mut strongest = 0.0_f32;
+    while cursor < words.len() {
+        let lower = words[cursor];
+        let upper = words[cursor + 1];
+        if point.cmplt(unpack(lower).truncate()).any() || point.cmpgt(unpack(upper).truncate()).any() {
+            cursor = lower[3] as usize;
+            continue; // 无须枚举不包含玩家位置的整棵子树。
+        }
+        cursor += 2;
+        if upper[3] == 0 {
+            continue;
+        }
+        let center = unpack(words[cursor]);
+        let delta = point - center.truncate();
+        let distance = words[cursor + 1..cursor + 4].iter().fold(f32::INFINITY, |nearest, &word| {
+            let plane = unpack(word);
+            nearest.min(plane.w - delta.dot(plane.truncate()).abs())
+        });
+        if distance >= 0.0 {
+            let weight = if center.w > 0.0 {
+                let t = (distance / center.w).min(1.0);
+                t * t * (3.0 - 2.0 * t)
+            } else {
+                1.0
+            };
+            sum += unpack(words[cursor + 4]).xy() * weight;
+            total += weight;
+            strongest = strongest.max(weight);
+        }
+        cursor = lower[3] as usize;
+    }
+    if total > 0.0 { (sum / total, strongest) } else { (Vec2::ZERO, 0.0) }
+}
+
 pub(super) fn is_valid_box(id: Entity, wind_box: WindBox) -> bool {
     Leaf::new(id, wind_box).is_some()
 }

@@ -6,6 +6,8 @@ mod material; // 项目自有扩展材质创建、逐帧历史风参数更新和
 mod noise; // 固定尺寸周期值噪声生成及Startup唯一Image登记系统。
 mod resources; // 场景装配层等待的共享风噪声资源类型。
 mod shaders; // crate内置风位移库、主渲染和预通道Shader注册入口。
+#[cfg(test)]
+mod shader_tests;
 mod types; // CPU帧参数、GPU固定Uniform和材质专用化键等非ECS纯数据。
 
 use bevy::prelude::{App, Plugin}; // 独立feature通过自身Plugin安装噪声资源和具体扩展材质管线。

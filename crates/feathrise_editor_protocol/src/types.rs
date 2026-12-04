@@ -8,6 +8,8 @@ use std::sync::Arc;
 pub const PROTOCOL_VERSION: u32 = 2;
 /// 函数体热补丁是可选开发能力，不改变旧工程必须实现的常驻视口合同。
 pub const FUNCTION_HOTPATCH_CAPABILITY: &str = "function-hotpatch-v1";
+/// Ready 声明后，宿主才能向工程作者相机请求植被风摆预览。
+pub const AUTHOR_WIND_PREVIEW_CAPABILITY: &str = "author-wind-preview-v1";
 /// 中央作者浮层只允许固定数量的矩形裁剪，避免窗口区域重建随任意UI节点规模增长。
 pub const MAX_VIEWPORT_EXCLUDED_RECTS: usize = 32;
 /// XYZ 只保留三条轴线、六个端点和一个中心，不允许把任意 UI 树变成窗口区域。
@@ -130,7 +132,7 @@ pub struct OverlayLine {
 }
 
 /// 原作者相机的固定显示参数，接收端复用同一渲染插件；不交换GPU句柄或场景对象。
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorViewState {
     /// 原四球着色Uniform：模式0..3、轮廓、法线颜色、背景。
@@ -143,6 +145,24 @@ pub struct AuthorViewState {
     pub terrain_grid: bool,
     pub terrain_backfaces: bool,
     pub physics_debug: bool,
+    /// 旧宿主缺省为关闭。关闭时省略字段，让未声明能力的旧工程仍能读取整份视图状态。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wind_preview: bool,
+}
+
+impl AuthorViewState {
+    /// 宿主须同时具备此编译期能力和工程的 Ready 声明，才可发送风摆设置。
+    pub const WIND_PREVIEW_CAPABILITY: Option<&'static str> = Some(AUTHOR_WIND_PREVIEW_CAPABILITY);
+
+    /// 统一初始化新增字段，让宿主可用原字段构造整份视图。
+    pub fn author_view_defaults() -> Self {
+        Self::default()
+    }
+
+    pub fn with_wind_preview(mut self, playing: bool) -> Self {
+        self.wind_preview = playing;
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

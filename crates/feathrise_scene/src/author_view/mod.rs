@@ -12,6 +12,7 @@ mod gpu_tests;
 pub use camera::apply_shading;
 pub use components::PrepassLease;
 pub use components::{GridView, ShadingView};
+pub use feathrise_environment::vegetation::wind::VegetationWindPreview;
 pub use grid_render::GridRenderPlugin;
 pub use render::ShadingRenderPlugin;
 pub use selection_outline::{SelectionOutline, supports_selection_outline};

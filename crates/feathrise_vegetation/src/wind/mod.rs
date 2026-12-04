@@ -6,6 +6,7 @@ mod upload;
 
 use bevy::{
     asset::uuid_handle,
+    ecs::world::EntityRef,
     prelude::*,
     render::{
         Render, RenderApp, RenderSystems, extract_resource::ExtractResourcePlugin,
@@ -15,7 +16,26 @@ use bevy::{
 };
 
 pub use bvh::WindBox;
-pub use field::{LocalWindField, LocalWindWeather};
+pub use field::{LocalWindField, LocalWindInfluence, LocalWindSnapshot, LocalWindWeather};
+
+/// 场景编辑相机申请驱动植被风摆。只有正在使用的正式植被视图受理该申请。
+#[derive(Component, Default)]
+pub struct VegetationWindPreview {
+    /// 开启时用真实时间补足风摆相位，关闭后由世界时钟继续接管。
+    pub playing: bool,
+}
+
+impl crate::VegetationPlugin {
+    /// 作者相机创建或切换时插入的播放请求，沿用正式植被视图的风摆时钟。
+    pub fn author_wind_preview(playing: bool) -> impl Bundle {
+        VegetationWindPreview { playing }
+    }
+
+    /// 读取相机的播放请求；没有标记的相机不参与作者风摆预览。
+    pub fn author_wind_preview_playing(camera: EntityRef<'_>) -> Option<bool> {
+        camera.get::<VegetationWindPreview>().map(|preview| preview.playing)
+    }
+}
 
 /// 植被风场发布前，宿主收集本帧已传播的变换与可见性。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, SystemSet)]

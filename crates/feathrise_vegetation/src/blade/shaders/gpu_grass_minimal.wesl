@@ -240,9 +240,9 @@ fn wind_tip_offset( // 为单根草计算低成本多尺度世界连续风场。
     previous: bool,
 ) -> vec2<f32> { // 返回不超过风力滑块最大米制摆幅的动态草尖偏移。
     let uses_water_flow = profile.motion.x >= 0.5; // 每个批次局部profile可独立选择世界风或开发者水流。
-    var wind = VegetationWindSample(profile.motion.yz, profile.motion_params.x, profile.motion.w, 0.0);
+    var wind = VegetationWindSample(profile.motion.yz, profile.motion_params.x, profile.motion.w, 0.0, 0.0);
     if !uses_water_flow {
-        let fallback = VegetationWindSample(interaction.wind.xy, interaction.wind.z, interaction.wind.w, interaction.wind_phase.x);
+        let fallback = VegetationWindSample(interaction.wind.xy, interaction.wind.z, interaction.wind.w, interaction.wind_phase.x, 0.0);
         wind = sample_vegetation_wind(root_world, previous, fallback);
     } // 水草只走原有水流输入，草和作物共用 Mesh 的盒形风场。
     let root_world_xz = root_world.xz;
@@ -255,7 +255,7 @@ fn wind_tip_offset( // 为单根草计算低成本多尺度世界连续风场。
     let wind_direction = wind_vector / wind_length; // 用显式长度归一化风向。
     let cross_direction = vec2<f32>(-wind_direction.y, wind_direction.x); // 垂直风向承载阵风横摆和细碎抖动。
     let spatial_scale = select(1.0, profile.motion_params.y, uses_water_flow); // 开发者可调水流波长而不增加纹理采样。
-    let wrapped_time = animation_time * wind.speed + wind.phase_offset;
+    let wrapped_time = (animation_time + wind.author_seconds) * wind.speed + wind.phase_offset;
     let macro_wave = sin( // 大尺度波形成远处也可读的缓慢风带。
         dot(root_world_xz, wind_direction * (0.052 * spatial_scale)) + wrapped_time * 0.62,
     ); // 完成约百米尺度主风波。

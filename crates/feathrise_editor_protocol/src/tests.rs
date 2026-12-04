@@ -18,10 +18,17 @@ fn identity() -> SessionIdentity {
 fn author_view_parameters_round_trip_and_reject_invalid_grid() {
     let view = AuthorViewState { shading:[3.,1.,0.,1.],wire:[1.,1.,0.,0.],
         grid:Some([[0.,0.,0.,1.],[0.,1.,0.,0.],[1.,0.,0.,0.],[0.,0.,1.,0.]]),
-        terrain_flat:false,terrain_grid:true,terrain_backfaces:false,physics_debug:false };
-    let envelope=Envelope::new(identity(),1,Message::SetAuthorView { view });
-    let mut input=Cursor::new(encoded(&envelope));
-    assert_eq!(read_frame(&mut input,&Limits::default()).unwrap().unwrap().message,envelope.message);
+        terrain_flat:false,terrain_grid:true,terrain_backfaces:false,physics_debug:false,wind_preview:false };
+    for wind_preview in [false, true] {
+        let view = AuthorViewState { wind_preview, ..view };
+        let envelope = Envelope::new(identity(), 1, Message::SetAuthorView { view });
+        let metadata = serde_json::to_value(&envelope).unwrap();
+        // 缺省帧沿用旧字段集合。新帧的 true 必须经过原协议编解码完整往返。
+        assert_eq!(metadata["message"]["view"].get("wind_preview").and_then(|value| value.as_bool()),
+            wind_preview.then_some(true));
+        let mut input = Cursor::new(encoded(&envelope));
+        assert_eq!(read_frame(&mut input, &Limits::default()).unwrap().unwrap().message, envelope.message);
+    }
     for bad in [f32::NAN,-1.,0.] {
         let mut view=view;
         view.grid.as_mut().unwrap()[0][3]=bad;

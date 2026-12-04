@@ -32,11 +32,13 @@ pub struct LocalWindWeather {
     pub tip_baseline: f32,
     /// 已按天气换算的背景摆幅。盒外沿用相同结果，并跳过逐顶点风强曲线。
     pub background_tip: f32,
-    /// 背景风的动画倍率和连续性补偿。
+    /// 背景风的动画倍率和天气变速、虚拟时间回绕的相位补偿。
     pub background_speed: f32,
     pub background_phase_offset: f32,
     /// 局部风独立以晴天倍率推进，补偿虚拟时间回绕。
     pub local_phase_offset: f32,
+    /// 作者模式累计附加到植被动画时钟的秒数，关闭时保留，以当前姿态接续。
+    pub author_seconds: f32,
 }
 
 /// 宿主通过局部差分提交作者盒，渲染只采用完整后台结果。
@@ -50,8 +52,49 @@ pub struct LocalWindField {
     requested_revision: u64,
     revision: u64,
     zone_count: usize,
+    published_words: Option<Arc<Vec<bvh::Word>>>,
     slot: usize,
     invalidated: bool,
+}
+
+/// 当前渲染风盒的不可变索引。后台点查询只复制 Arc，并使用原上传数据。
+#[derive(Clone)]
+pub struct LocalWindSnapshot {
+    revision: u64,
+    words: Arc<Vec<bvh::Word>>,
+}
+
+impl LocalWindSnapshot {
+    /// 采用结果前，宿主用此修订和自己的场景、观察者身份拒收过期采样。
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// 查询世界位置受盒体影响的向量和权重。极端重叠仍可能访问多个分支，放在后台调用。
+    pub fn sample(&self, position: Vec3) -> LocalWindInfluence {
+        let (vector, weight) = bvh::sample(&self.words, position);
+        LocalWindInfluence { vector, weight }
+    }
+}
+
+/// 点位的局部盒影响与天气分开，天气过渡时可继续用同一份点查询结果。
+#[derive(Clone, Copy, Default)]
+pub struct LocalWindInfluence {
+    vector: Vec2,
+    weight: f32,
+}
+
+impl LocalWindInfluence {
+    /// 返回当前有效风强，和植被共享向量混合。音量不依赖草尖摆幅设置。
+    pub fn strength(self, weather: &LocalWindWeather) -> f32 {
+        let background = weather.direction * weather.strength;
+        let strength = if self.weight == 0.0 {
+            weather.strength
+        } else {
+            background.lerp(self.vector, self.weight).length()
+        };
+        if strength.is_finite() && strength > 1e-6 { strength.min(1.0) } else { 0.0 }
+    }
 }
 
 struct BuiltField {
@@ -92,6 +135,17 @@ impl LocalWindField {
         if self.invalidated { 0 } else { self.zone_count }
     }
 
+    /// 返回已采用的局部盒索引。退役空窗只保留天气风，过期索引不能重新采样。
+    pub fn sampling_snapshot(&self) -> Option<LocalWindSnapshot> {
+        if self.invalidated {
+            return None;
+        }
+        self.published_words.as_ref().map(|words| LocalWindSnapshot {
+            revision: self.revision,
+            words: words.clone(),
+        })
+    }
+
     /// 完整风场已采用这个根的同一份数据，供宿主验收场景采用状态。
     pub fn has_adopted_box(&self, entity: Entity, wind_box: WindBox) -> bool {
         self.revision == self.requested_revision
@@ -120,7 +174,8 @@ impl LocalWindField {
         let slot = self.slot ^ 1;
         let handle = WIND_BOX_BUFFERS[slot].id();
         if !upload.enabled || result.count == 0 {
-            self.adopt(slot, result.revision, result.count);
+            let words = (result.count != 0).then(|| Arc::new(words));
+            self.adopt(slot, result.revision, result.count, words);
             return; // 无窗口测试验证 CPU 采用，空场只更新天气缓冲即可。
         }
         let size = (words.len() * std::mem::size_of::<bvh::Word>()) as u64;
@@ -145,11 +200,12 @@ impl LocalWindField {
         });
     }
 
-    fn adopt(&mut self, slot: usize, revision: u64, count: usize) {
+    fn adopt(&mut self, slot: usize, revision: u64, count: usize, words: Option<Arc<Vec<bvh::Word>>>) {
         // 同一来源集里允许连续移动的盒按已完成快照顺序更新，下一轮合并剩余差分。
         self.slot = slot;
         self.revision = revision;
         self.zone_count = count;
+        self.published_words = words; // 画面切换槽位与后台点查询开放新索引使用同一回执。
         self.invalidated = false;
     }
 
@@ -161,7 +217,7 @@ impl LocalWindField {
         if !still_valid || work.ready.load(Ordering::Acquire) {
             let work = upload.work.take().expect("存在已结束的风场上传");
             if still_valid {
-                self.adopt(work.slot, work.revision, work.count);
+                self.adopt(work.slot, work.revision, work.count, Some(work.words));
             }
         }
     }
@@ -201,7 +257,7 @@ impl LocalWindField {
 pub(super) struct GpuWeather {
     wind: [f32; 4],       // xy 为背景世界 XZ 风向，z 为原始风强，w 为晴天基线摆幅。
     phase: [f32; 4],      // x/y 背景时钟，z 局部相位补偿，w 为盒槽（1 或 2），3 表示纯天气。
-    background: [f32; 4], // x保存已换算的盒外摆幅，其余留空对齐。
+    background: [f32; 4], // x 为盒外摆幅，y 为作者累计秒，其余留空对齐。
 }
 
 fn encode_weather(frames: [GpuWeather; 2]) -> ShaderBuffer {
@@ -259,7 +315,7 @@ pub(super) fn publish_wind_field(
                 slot as f32
             },
         ],
-        background: [weather.background_tip, 0.0, 0.0, 0.0],
+        background: [weather.background_tip, weather.author_seconds, 0.0, 0.0],
     };
     let frames = [current, last_frames.map_or(current, |frames| frames[0])];
     if *last_frames != Some(frames) {
@@ -273,6 +329,30 @@ pub(super) fn publish_wind_field(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn author_time_is_packed_in_both_wind_weather_frames() {
+        let mut app = App::new();
+        app.add_plugins(super::super::LocalWindPlugin);
+        let mut check_frame = |seconds, expected| {
+            let mut weather = app.world_mut().resource_mut::<LocalWindWeather>();
+            weather.direction = Vec2::X;
+            weather.author_seconds = seconds;
+            app.update();
+            let assets = app.world().resource::<Assets<ShaderBuffer>>();
+            let frames = assets
+                .get(&WIND_WEATHER_BUFFER)
+                .unwrap()
+                .cast_slice::<[f32; 12]>()
+                .unwrap();
+            // 共享 WESL 依次读取当前和上一帧，各帧第三个 vec4 的 y 为作者累计秒。
+            assert_eq!(frames.len(), 2);
+            assert_eq!([frames[0][9], frames[1][9]], expected);
+        };
+        check_frame(0.4, [0.4, 0.4]);
+        check_frame(0.5, [0.5, 0.4]);
+        check_frame(0.5, [0.5, 0.5]);
+    }
 
     fn fixture_result(field: &LocalWindField) -> BuiltField {
         let boxes = field.inputs.clone();
@@ -304,6 +384,8 @@ mod tests {
         field.prepare(fixture_result(&field), &mut buffers, &mut upload);
         field.consume_upload(&mut upload);
         assert_eq!(field.zone_count(), 0);
+        assert!(field.sampling_snapshot().is_none());
+        let pending_words = upload.work.as_ref().unwrap().words.clone();
         upload
             .work
             .as_ref()
@@ -314,6 +396,9 @@ mod tests {
         assert_eq!(field.slot, 1);
         assert_eq!(field.zone_count(), 1); // 零强度仍是一只合法的静风盒。
         assert!(field.has_adopted_box(entity, region));
+        let adopted = field.sampling_snapshot().unwrap();
+        assert!(Arc::ptr_eq(&adopted.words, &pending_words));
+        assert_eq!(adopted.revision(), field.revision());
 
         field.set_box(
             entity,
@@ -325,12 +410,57 @@ mod tests {
         field.prepare(fixture_result(&field), &mut buffers, &mut upload);
         let stale_ack = upload.work.as_ref().unwrap().ready.clone();
         assert_eq!(field.slot, 1); // 新几何未上传完整，之前的快照仍可采样。
+        assert!(Arc::ptr_eq(&field.sampling_snapshot().unwrap().words, &adopted.words));
         field.set_box(entity, None);
         stale_ack.store(true, Ordering::Release);
         field.consume_upload(&mut upload);
         assert_eq!(field.zone_count(), 0);
         assert_eq!(field.revision(), 1); // 删除后到达的上传回执不能复活旧盒。
+        assert!(field.sampling_snapshot().is_none());
         assert!(upload.work.is_none());
+    }
+
+    #[test]
+    fn audio_point_sampling_uses_world_box_edges_and_vector_cancellation() {
+        let mut world = World::new();
+        let first = world.spawn_empty().id();
+        let second = world.spawn_empty().id();
+        let mut field = LocalWindField::default();
+        let mut buffers = Assets::default();
+        let mut upload = LocalWindUpload { enabled: false, work: None };
+        let weather = LocalWindWeather {
+            direction: Vec2::X,
+            strength: 0.2,
+            ..default()
+        };
+        let wind_box = |yaw| WindBox {
+            transform: GlobalTransform::from(
+                Transform::from_rotation(Quat::from_rotation_y(yaw)).with_scale(Vec3::splat(4.0)),
+            ),
+            strength: 0.8,
+            edge_fade: 1.0,
+        };
+        field.set_box(first, Some(wind_box(-std::f32::consts::FRAC_PI_2)));
+        field.prepare(fixture_result(&field), &mut buffers, &mut upload);
+        let present = field.sampling_snapshot().unwrap();
+        assert_eq!(present.sample(Vec3::X * 3.0).strength(&weather), 0.2);
+        assert!((present.sample(Vec3::X * 1.5).strength(&weather) - 0.5).abs() < 1e-5);
+        assert!((present.sample(Vec3::ZERO).strength(&weather) - 0.8).abs() < 1e-5);
+
+        field.set_box(second, Some(wind_box(std::f32::consts::FRAC_PI_2)));
+        field.prepare(fixture_result(&field), &mut buffers, &mut upload);
+        let opposing = field.sampling_snapshot().unwrap();
+        assert_eq!(opposing.sample(Vec3::ZERO).strength(&weather), 0.0);
+
+        field.set_box(second, None);
+        field.set_box(first, Some(WindBox {
+            strength: 0.0,
+            ..wind_box(-std::f32::consts::FRAC_PI_2)
+        }));
+        field.prepare(fixture_result(&field), &mut buffers, &mut upload);
+        let shelter = field.sampling_snapshot().unwrap();
+        assert!((shelter.sample(Vec3::X * 1.5).strength(&weather) - 0.1).abs() < 1e-5);
+        assert_eq!(shelter.sample(Vec3::ZERO).strength(&weather), 0.0);
     }
 
     #[test]

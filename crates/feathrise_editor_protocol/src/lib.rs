@@ -22,7 +22,7 @@ pub use types::{
     AuthorViewState, CameraState, Envelope, Limits, MAX_VIEWPORT_EXCLUDED_RECTS, Message, Mode, OverlayLine,
     PROTOCOL_VERSION, SessionIdentity, PreviewKind, MAX_PREVIEW_BYTES,
     ViewportUiShape, MAX_VIEWPORT_EXCLUDED_SHAPES,
-    FUNCTION_HOTPATCH_CAPABILITY,
+    AUTHOR_WIND_PREVIEW_CAPABILITY, FUNCTION_HOTPATCH_CAPABILITY,
 };
 
 #[cfg(test)]

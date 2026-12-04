@@ -51,6 +51,13 @@ fn tree_wind_direction_world_to_local(
     return vec3<f32>(safe_planar.x, 0.0, safe_planar.y);
 }
 
+// 作者秒与正常游戏时间使用同一材质限速。主画面和预通道读各自帧的风场快照。
+fn scene_mesh_wind_phase(time: f32, wind: VegetationWindSample, frequency: f32) -> f32 {
+    let speed = min(wind.speed * frequency, 8.0);
+    let offset = wind.phase_offset * frequency;
+    return (time + wind.author_seconds) * speed + select(0.0, offset, abs(offset) <= 3.402823466e+38);
+}
+
 // 主渲染、阴影、深度、延迟和运动向量唯一共享的局部顶点位移核心。
 fn displace_tree_wind_local(
     original_frame: TreeWindFrame,
@@ -75,16 +82,14 @@ fn displace_tree_wind_local(
     let strength_scale = tree_wind_uniform.height_and_profile.y;
     if strength_scale >= 0.0 {
         let root_world = (world_from_local * vec4<f32>(tree_wind_uniform.root_and_min_height.xyz, 1.0)).xyz;
-        let wind = sample_vegetation_wind(root_world, previous, VegetationWindSample(vec2<f32>(1.0, 0.0), 0.0, 0.0, 0.0));
+        let wind = sample_vegetation_wind(root_world, previous, VegetationWindSample(vec2<f32>(1.0, 0.0), 0.0, 0.0, 0.0, 0.0));
         let strength = clamp((wind.tip / VEGETATION_WIND_MAX_TIP) * strength_scale, 0.0, 1.0);
         frame.direction_strength_noise = vec4<f32>(wind.direction, frame.direction_strength_noise.z * strength, frame.direction_strength_noise.w);
         frame.motion.y *= strength;
         frame.motion.w *= strength;
         frame.secondary.z *= strength;
         let frequency = tree_wind_uniform.height_and_profile.z;
-        let speed = min(wind.speed * frequency, 8.0); // 保留单材质原有动画安全范围。
-        let offset = wind.phase_offset * frequency;
-        phase = (sample_time * speed + select(0.0, offset, abs(offset) <= 3.402823466e+38)) * rates;
+        phase = scene_mesh_wind_phase(sample_time, wind, frequency) * rates;
     }
     // 共同风场仍允许局部盒在背景无风时驱动材质。实际所有幅度为零才跳过噪声采样。
     if frame.direction_strength_noise.z == 0.0 && frame.motion.y == 0.0 &&

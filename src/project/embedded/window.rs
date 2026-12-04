@@ -496,6 +496,7 @@ fn update_native(
             capabilities.push(super::scene_tree::CAPABILITY.into());
             capabilities.push(super::scene_tree::ANIMATION_CAPABILITY.into());
             capabilities.push(super::preview::CINEMATIC_CAPABILITY.into());
+            capabilities.push(feathrise_editor_protocol::AUTHOR_WIND_PREVIEW_CAPABILITY.into());
             if runtime.hotpatch_available { capabilities.push(feathrise_editor_protocol::FUNCTION_HOTPATCH_CAPABILITY.into()); }
             runtime.transport.send(Message::Ready { pid: std::process::id(), hwnd: hwnd as u64, world_id, build_identity, capabilities })?;
             runtime.ready = true;

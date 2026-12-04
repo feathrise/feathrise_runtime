@@ -7,7 +7,6 @@ mod systems; // 纯映射、时间相位连续性与同帧资源同步。
 mod tests; // 覆盖晴天兼容、雨天增强、无风和跨时间回绕。
 
 use bevy::{camera::visibility::VisibilitySystems, prelude::*, transform::TransformSystems};
-use feathrise_atmosphere::weather::WeatherSystemSet; // 正式天气输出必须先完成解析。
 use feathrise_environment::vegetation::wind::{LocalWindPlugin, PublishLocalWind};
 
 #[derive(Default)] // 桥只持有固定大小的上一时间和相位偏移。
@@ -20,8 +19,10 @@ impl Plugin for VegetationWeatherPlugin {
         }
         app.init_resource::<systems::VegetationWindPhase>() // 无场景时也保留相位连续性。
             .add_systems(
-                Update, // F12输入在天气解析之前，植被在渲染提取前读取最终值。
-                systems::sync_vegetation_weather_wind.after(WeatherSystemSet::Resolve), // 单帧只写一份草与Mesh共用的全局风。
+                PostUpdate, // 先等本帧天气、模拟暂停与作者相机接管完成，再发出同一份植被风。
+                systems::sync_vegetation_weather_wind
+                    .after(TransformSystems::Propagate) // 工程作者相机在变换传播前取得风摆开关。
+                    .before(PublishLocalWind),
             ) // 避免场景切换或test_panel关闭时出现第二个写入者。
             .add_systems(
                 PostUpdate,

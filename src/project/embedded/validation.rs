@@ -435,7 +435,7 @@ mod tests {
         let mut shading = original.clone();
         shading.author_view = Some(feathrise_editor_protocol::AuthorViewState {
             shading:[1.0,0.0,0.0,1.0],wire:[0.0;4],grid:None,
-            terrain_flat:false,terrain_grid:false,terrain_backfaces:false,physics_debug:false,
+            terrain_flat:false,terrain_grid:false,terrain_backfaces:false,physics_debug:false,wind_preview:false,
         });
         assert!(original != shading, "原四球控件不改场景修订，也必须重新取真实GPU像素");
         let mut moved_camera = original.clone();

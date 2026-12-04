@@ -5,7 +5,7 @@ use bevy::prelude::*;
 use feathrise_editor_protocol::{AuthorTool, Mode};
 use feathrise_scene::{
     ScenePlacementInstance, ScenePlacementPrimitiveVisual,
-    author_view::{GridView, SelectionOutline, ShadingView, apply_shading, supports_selection_outline},
+    author_view::{GridView, SelectionOutline, ShadingView, VegetationWindPreview, apply_shading, supports_selection_outline},
 };
 use feathrise_scene_content::ActiveDynamicScene;
 
@@ -29,7 +29,7 @@ pub(super) fn release(world: &mut World, runtime: &mut Runtime) {
     if let Some(entity) = runtime.author_camera.take() {
         apply_shading(world, entity, None);
         if let Ok(mut camera) = world.get_entity_mut(entity) {
-            camera.remove::<(GridView, SelectionOutline)>();
+            camera.remove::<(GridView, SelectionOutline, VegetationWindPreview)>();
         }
     }
 }
@@ -88,6 +88,11 @@ pub(super) fn sync(world: &mut World, mut primary: Local<Option<QueryState<Entit
             With<feathrise_scene_core::view::PrimarySceneView>>()).single(world).ok();
         if runtime.author_camera != camera || !editing { release(world, &mut runtime); }
         if editing && let Some(entity) = camera {
+            // 原生子窗可以隐藏而保留活动相机。此时暂停风摆，显示时继续采用宿主选择。
+            let playing = view.wind_preview && runtime.viewport.visible;
+            if world.get::<VegetationWindPreview>(entity).is_none_or(|preview| preview.playing != playing) {
+                world.entity_mut(entity).insert(VegetationWindPreview { playing });
+            }
             let shading = ShadingView { options: Vec4::from_array(view.shading), wire: Vec4::from_array(view.wire) };
             apply_shading(world, entity, Some(shading));
             let selected = if shading.uses_work_background() { builtin_selection(world, &runtime) } else { None };
@@ -112,7 +117,9 @@ pub(super) fn sync(world: &mut World, mut primary: Local<Option<QueryState<Entit
 
 #[cfg(test)]
 mod tests {
-    use super::whole_placement;
+    use super::*;
+    use feathrise_editor_protocol::AuthorViewState;
+    use feathrise_scene_core::view::PrimarySceneView;
 
     #[test]
     fn outline_selects_only_whole_placements_of_the_current_scene() {
@@ -122,6 +129,49 @@ mod tests {
         assert_eq!(whole_placement("placement:SCENE-1/item/Node//", "SCENE-1"), None);
         assert_eq!(whole_placement("placement:SCENE-1///", "SCENE-1"), None);
         assert_eq!(whole_placement("water:SCENE-1/item//", "SCENE-1"), None);
+    }
+
+    #[test]
+    fn embedded_wind_preview_moves_to_the_current_author_camera_and_releases_on_play() {
+        let (mut runtime, _, _) = super::super::transport::test_runtime();
+        runtime.viewport.visible = true;
+        runtime.author_view = Some(AuthorViewState {
+            shading: [3.0, 0.0, 0.0, 1.0], wire: [0.0; 4], grid: None,
+            terrain_flat: false, terrain_grid: false, terrain_backfaces: false,
+            physics_debug: false, wind_preview: true,
+        });
+        let mut app = App::new();
+        app.insert_resource(EmbeddedProjectState { mode: Mode::Editing, world_id: 1, revision: 1, transitioning: false })
+            .insert_non_send(runtime)
+            .add_systems(PostUpdate, sync);
+        let first = app.world_mut().spawn(PrimarySceneView).id();
+        let playing = |app: &App, camera| app.world().get::<VegetationWindPreview>(camera).map(|preview| preview.playing);
+        app.update();
+        assert_eq!(playing(&app, first), Some(true));
+
+        app.world_mut().entity_mut(first).remove::<PrimarySceneView>();
+        let replacement = app.world_mut().spawn(PrimarySceneView).id();
+        app.update();
+        assert_eq!(playing(&app, first), None);
+        assert_eq!(playing(&app, replacement), Some(true));
+
+        app.world_mut().non_send_mut::<Runtime>().viewport.visible = false;
+        app.update();
+        assert_eq!(playing(&app, replacement), Some(false));
+        app.world_mut().non_send_mut::<Runtime>().viewport.visible = true;
+        app.update();
+        assert_eq!(playing(&app, replacement), Some(true));
+
+        app.world_mut().resource_mut::<EmbeddedProjectState>().mode = Mode::Playing;
+        app.update();
+        assert_eq!(playing(&app, replacement), None);
+        app.world_mut().resource_mut::<EmbeddedProjectState>().mode = Mode::Editing;
+        app.update();
+        assert_eq!(playing(&app, replacement), Some(true));
+
+        app.world_mut().non_send_mut::<Runtime>().author_view.as_mut().unwrap().wind_preview = false;
+        app.update();
+        assert_eq!(playing(&app, replacement), Some(false));
     }
 }
 
@@ -138,6 +188,7 @@ pub(super) fn evidence(world: &mut World, requested: Option<feathrise_editor_pro
         let grid = world.get::<GridView>(entity).map(|view|[view.origin_stride.to_array(), view.plane.to_array(),
             view.axis_u.to_array(), view.axis_v.to_array()]);
         serde_json::json!({"entity":entity.to_bits(),"shading":shading,"grid":grid,
+            "wind_preview":world.get::<VegetationWindPreview>(entity).map(|preview|preview.playing),
             "prepass_lease":world.get::<feathrise_scene::author_view::PrepassLease>(entity).is_some(),
             "msaa":world.get::<Msaa>(entity).map(|msaa|format!("{msaa:?}")),
             "depth_prepass":world.get::<DepthPrepass>(entity).is_some(),
