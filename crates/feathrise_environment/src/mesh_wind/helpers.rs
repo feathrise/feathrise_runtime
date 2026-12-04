@@ -154,12 +154,12 @@ pub(super) fn tree_wind_uniform(
     previous: TreeWindFrame, // 运动向量读取的上一帧参数。
     reference_aabb: Aabb,    // 同一LOD全部部件共享且已固定地表根部的局部边界。
 ) -> TreeWindUniform {
-    // 边界w槽固定为零，使Rust与WGSL都保持明确八vec4布局。
+    // 独立示例沿用材质设置风。正式场景会在创建时登记部件到整株根的偏移及预设倍率。
     TreeWindUniform {
         current: tree_wind_gpu_frame(current), // 当前帧压入前三个vec4。
         previous: tree_wind_gpu_frame(previous), // 上一帧压入接续三个vec4。
-        aabb_min: Vec3::from(reference_aabb.min()).extend(0.0), // 第七个vec4保存局部参考最小边界。
-        aabb_max: Vec3::from(reference_aabb.max()).extend(0.0), // 第八个vec4保存局部参考最大边界。
+        root_and_min_height: Vec3::ZERO.extend(reference_aabb.min().y),
+        height_and_profile: Vec4::new(reference_aabb.max().y, -1.0, 0.0, 0.0),
     } // 返回供MaterialExtension binding 100直接上传的值。
 } // 完成固定材质Uniform构造。
 

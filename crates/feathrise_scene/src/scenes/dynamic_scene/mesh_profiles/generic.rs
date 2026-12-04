@@ -9,7 +9,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::Face; // 显式单面覆盖恢复标准背面剔除。
 use feathrise_environment::mesh_wind::{
     MeshWindLodLevel, MeshWindPart, TreeWindMaterial, TreeWindNoiseTexture,
-    create_tree_wind_material, expanded_tree_wind_culling_aabb,
+    bind_tree_wind_to_scene, create_tree_wind_material, expanded_tree_wind_culling_aabb,
 };
 use feathrise_environment::vegetation::{
     VegetationHeightWeightedWind, VegetationMeshBatchVertexMode, VegetationMeshBillboard,
@@ -47,19 +47,9 @@ pub(super) struct GenericMeshProfileLoad {
     handles: Vec<UntypedHandle>,  // 统一失败/依赖就绪检查，不猜具体资产类型。
 }
 
-/// 一份通用风材质及其目录倍率；每帧只遍历实际生成的共享材质。
-pub(super) struct GenericMeshWindBinding {
-    pub(super) handle: Handle<TreeWindMaterial>,
-    pub(super) lod: MeshWindLodLevel,
-    pub(super) part: MeshWindPart,
-    pub(super) strength_scale: f32,
-    pub(super) frequency_scale: f32,
-}
-
 /// 完整装配成功、等待原子登记的通用原型与会话材质所有权。
 pub(super) struct BuiltGenericMeshProfile {
     pub(super) prototype: VegetationMeshPrototype,
-    pub(super) wind: Vec<GenericMeshWindBinding>,
     // 这些句柄承担完整结果的保活所有权；最后租约退出后drop，禁止按ID强删仍被旧渲染根引用的资产。
     pub(super) _billboards: Vec<Handle<VegetationMeshBillboardMaterial>>,
     pub(super) _generated_meshes: Vec<Handle<Mesh>>,
@@ -312,24 +302,20 @@ pub(super) fn build_generic_mesh_profile(
                                 "{label}不能同时启用动态公告板与高度权重风；二者都需要唯一顶点扩展管线"
                             ));
                         }
+                        let local_transform = Transform {
+                            translation: Vec3::from_array(part.descriptor.transform.translation),
+                            rotation: Quat::from_rotation_y(part.descriptor.transform.yaw_degrees.to_radians()),
+                            scale: Vec3::from_array(part.descriptor.transform.scale),
+                        };
                         let (material, culling_aabb, batch_vertex_mode, wind_metadata) =
                             if let Some(spec) = part.descriptor.wind.as_ref() {
                                 let lod_level = wind_lod(lod.descriptor.level);
                                 let part_role = wind_part(spec.part);
-                                let handle = wind_materials.add(create_tree_wind_material(
-                                    base,
-                                    source_aabb,
-                                    noise,
-                                    lod_level,
-                                    part_role,
-                                ));
-                                wind.push(GenericMeshWindBinding {
-                                    handle: handle.clone(),
-                                    lod: lod_level,
-                                    part: part_role,
-                                    strength_scale: spec.strength,
-                                    frequency_scale: spec.frequency,
-                                });
+                                let mut material = create_tree_wind_material(base, source_aabb, noise, lod_level, part_role);
+                                // 部件倍率和植株根偏移在创建时固定。普通画面、阴影和运动矢量都读取同一场景风场。
+                                bind_tree_wind_to_scene(&mut material, lod_level, part_role, local_transform, spec.strength, spec.frequency);
+                                let handle = wind_materials.add(material);
+                                wind.push(handle.clone()); // 仅用于装配失败回收；成功后原型的强句柄即提供所有权。
                                 (
                                     handle.into(),
                                     expanded_tree_wind_culling_aabb(source_aabb),
@@ -374,13 +360,7 @@ pub(super) fn build_generic_mesh_profile(
                             part_id: part.descriptor.part_id,
                             mesh: runtime_mesh,
                             material,
-                            local_transform: Transform {
-                                translation: Vec3::from_array(part.descriptor.transform.translation),
-                                rotation: Quat::from_rotation_y(
-                                    part.descriptor.transform.yaw_degrees.to_radians(),
-                                ),
-                                scale: Vec3::from_array(part.descriptor.transform.scale),
-                            },
+                            local_transform,
                             culling_aabb: Some(culling_aabb),
                             casts_shadow: part.descriptor.casts_shadow,
                             billboard,
@@ -408,14 +388,13 @@ pub(super) fn build_generic_mesh_profile(
     match result {
         Ok(prototype) => Ok(BuiltGenericMeshProfile {
             prototype,
-            wind,
             _billboards: billboards,
             _generated_meshes: generated_meshes,
             _generated_materials: generated_materials,
         }),
         Err(error) => {
-            for binding in wind {
-                wind_materials.remove(binding.handle.id());
+            for handle in wind {
+                wind_materials.remove(handle.id());
             }
             for handle in billboards {
                 billboard_materials.remove(handle.id());

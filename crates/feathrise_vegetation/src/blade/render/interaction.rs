@@ -7,11 +7,13 @@ use bevy::{
         render_asset::RenderAssets, // 读取已经上传GPU的基础草色图片资产。
         render_resource::{
             BindGroup,        // 跨帧持有group3全局草地绑定组。
-            BindGroupEntries, // 按uniform、纹理和采样器顺序构造绑定项。
+            BindGroupEntries, // 按绑定编号构造交互、纹理和共享风场。
+            Buffer, BufferId,
             PipelineCache,    // 把声明式布局解析为当前设备真实绑定组布局。
             UniformBuffer,    // 持久复用当前与上一帧两份固定176字节风场、相位与足迹GPU缓冲。
         },
         renderer::{RenderDevice, RenderQueue}, // 创建绑定组并排队uniform覆盖写入。
+        storage::GpuShaderBuffer,
         texture::{FallbackImage, GpuImage},    // 访问消费者图片或无需外部资产的一乘一白色回退纹理。
     },
 };
@@ -22,6 +24,7 @@ use crate::resources::{
     GpuBladeInteraction, GpuBladeProfileBank, GpuBladeProfileBanks, GpuBladeProfiles,
     GpuBladeRenderAssets,
 }; // 每帧提取一份风场，并在目录变化时准备兼容批次与任意数量数据驱动批次。
+use crate::wind::{WIND_BOX_BUFFERS, WIND_WEATHER_BUFFER};
 
 /// RenderApp 中一个四槽 Blade 批次的持久 GPU 常量和完整 group3。
 struct GpuBladeProfileBankGpu {
@@ -35,6 +38,7 @@ pub(super) struct GpuBladeInteractionGpu {
     pub(super) uniform: UniformBuffer<GpuBladeInteraction>, // 当前帧主颜色、阴影和预通道姿态读取固定176字节内容。
     previous_uniform: UniformBuffer<GpuBladeInteraction>, // 上一完整渲染帧姿态只供运动矢量旧位置重建。
     last_interaction: Option<GpuBladeInteraction>, // RenderApp本地历史避免主世界为渲染专用上一帧状态承担所有权。
+    wind_buffer_ids: Option<[BufferId; 3]>, // 风场扩容会改变 backing buffer，原尺寸更新可沿用绑定组。
     profile_banks: Vec<GpuBladeProfileBankGpu>, // 下标零为兼容批次，后续下标与公开动态批次 ID 一一对应。
 }
 
@@ -56,6 +60,7 @@ pub(super) fn init_gpu_grass_interaction_gpu(mut commands: Commands) {
         uniform: interaction_uniform, // 延迟到PrepareBindGroups首帧创建真实GPU backing buffer。
         previous_uniform: previous_interaction_uniform, // 与当前缓冲同步创建，绑定组生命周期保持一致。
         last_interaction: None, // 首份提取到达时把当前值同时作为上一帧，不能从默认风场伪造运动。
+        wind_buffer_ids: None,
         profile_banks: Vec::new(), // 首次准备阶段再按提取后的真实目录建立兼容及动态批次。
     }); // 完成跨帧复用的全局草地动态输入资源初始化。
 }
@@ -79,6 +84,7 @@ pub(super) fn prepare_gpu_grass_interaction_bind_group(
     render_assets: Res<GpuBladeRenderAssets>, // 消费者可指定共享图集，None明确使用Bevy白色回退。
     pipeline: Res<GpuBladePipeline>,          // 提供group3声明式布局和内置绘制 shader 句柄。
     images: Res<RenderAssets<GpuImage>>,      // 原草颜色纹理上传或热重载后才能创建当前有效group3。
+    wind_assets: Res<RenderAssets<GpuShaderBuffer>>,
     fallback_image: Res<FallbackImage>,       // 无外部图集的公共最小示例直接使用一乘一白色纹理。
     pipeline_cache: Res<PipelineCache>,       // 把声明式布局解析为当前设备真实布局。
     render_device: Res<RenderDevice>,         // 首帧创建固定uniform缓冲与绑定组。
@@ -89,6 +95,7 @@ pub(super) fn prepare_gpu_grass_interaction_bind_group(
         uniform,          // 独立借用固定尺寸uniform，避免创建绑定项时阻塞批次数组更新。
         previous_uniform, // 独立上传上一完整渲染帧快照，预通道不会把当前风摆误报为静止。
         last_interaction, // 在本帧上传结束后推进为下一帧历史。
+        wind_buffer_ids,
         profile_banks: gpu_profile_banks, // 目录变化时原子替换全部批次GPU资源。
     } = &mut *gpu; // 显式拆开两个字段，使持久资源更新的借用边界清晰可审计。
     let previous_interaction = advance_interaction_history(last_interaction, *interaction); // 首帧同姿态，后续帧严格读取上一份提取结果。
@@ -96,11 +103,21 @@ pub(super) fn prepare_gpu_grass_interaction_bind_group(
     uniform.write_buffer(&render_device, &render_queue); // 首帧分配，后续固定走queue.write_buffer。
     previous_uniform.set(previous_interaction); // 上一帧方向、强度与足迹变化必须和旧动画时间共同重建旧顶点。
     previous_uniform.write_buffer(&render_device, &render_queue); // 固定160字节覆盖，不随草叶或窗口数量增长。
+    let [Some(first), Some(second), Some(weather)] = [
+        wind_assets.get(WIND_BOX_BUFFERS[0].id()),
+        wind_assets.get(WIND_BOX_BUFFERS[1].id()),
+        wind_assets.get(WIND_WEATHER_BUFFER.id()),
+    ] else {
+        return; // 首帧等待共享风场的完整 GPU 资产。
+    };
+    let wind_buffers = [&first.buffer, &second.buffer, &weather.buffer];
+    let buffer_ids = wind_buffers.map(Buffer::id);
     let should_rebuild_bind_group = gpu_profile_banks.is_empty()
         || images.is_changed()
         || render_assets.is_changed()
         || vegetation_profiles.is_changed()
-        || profile_banks.is_changed(); // 只有图片、兼容配置或动态目录变化时才重建任意数量批次。
+        || profile_banks.is_changed()
+        || *wind_buffer_ids != Some(buffer_ids);
     if !should_rebuild_bind_group {
         return; // uniform底层缓冲尺寸固定且图片资产未变化，既有绑定组可安全复用。
     }
@@ -122,6 +139,7 @@ pub(super) fn prepare_gpu_grass_interaction_bind_group(
         0,                         // GPU 调试标签明确标记兼容批次下标。
         &uniform_binding,          // 所有批次共享同一当前帧风场缓冲。
         &previous_uniform_binding, // 所有批次共享同一上一帧风场缓冲。
+        wind_buffers,
         &pipeline,                 // 所有批次遵守同一 group3 布局和绘制管线。
         &images,                   // 显式纹理尚未上传时为该批次保留空绑定组。
         &fallback_image,           // 无外部纹理时使用公共白色回退。
@@ -136,6 +154,7 @@ pub(super) fn prepare_gpu_grass_interaction_bind_group(
             bank_index,                // 标签和公开批次 ID 使用同一会话下标。
             &uniform_binding,          // 全部批次复用当前帧交互缓冲。
             &previous_uniform_binding, // 全部批次复用上一帧交互缓冲。
+            wind_buffers,
             &pipeline,                 // 批次之间不创建重复管线布局。
             &images,                   // 每个批次独立判断自己的纹理是否已上传。
             &fallback_image,           // 无纹理批次使用同一内置回退资源。
@@ -145,6 +164,7 @@ pub(super) fn prepare_gpu_grass_interaction_bind_group(
         )); // 一个批次失败不会阻止其他纹理已就绪批次绘制。
     } // 完成任意数量数据驱动批次的线性资产变更路径处理。
     *gpu_profile_banks = rebuilt_banks; // 所有候选批次准备结束后一次替换，避免绘制看到半成品目录。
+    *wind_buffer_ids = Some(buffer_ids);
 }
 
 /// 为一个四槽批次创建常量缓冲和 group3；纹理等待期间保留空组供后续重试。
@@ -154,6 +174,7 @@ fn create_profile_bank_gpu(
     bank_index: usize,          // 仅用于 GPU 调试标签的会话下标。
     interaction_binding: &bevy::render::render_resource::BindingResource<'_>, // 共享当前交互 uniform 绑定。
     previous_interaction_binding: &bevy::render::render_resource::BindingResource<'_>, // 共享上一帧交互 uniform 绑定。
+    wind_buffers: [&Buffer; 3],
     pipeline: &GpuBladePipeline,     // 声明式 group3 布局来源。
     images: &RenderAssets<GpuImage>, // 已经上传 GPU 的图片资产目录。
     fallback_image: &FallbackImage,  // 无显式综合色纹理时的白色回退。
@@ -186,12 +207,15 @@ fn create_profile_bank_gpu(
     let bind_group = render_device.create_bind_group(
         bind_group_label.as_str(), // GPU 捕获中可区分内容批次而非误判为全局四槽。
         &pipeline_cache.get_bind_group_layout(&pipeline.interaction_layout), // 所有批次共用同一绘制 ABI。
-        &BindGroupEntries::sequential((
-            interaction_binding.clone(),      // binding0 读取当前帧风场和局部交互源。
-            &base_color_texture.texture_view, // binding1 读取当前批次共享的综合色纹理页。
-            &base_color_texture.sampler,      // binding2 读取当前图片资产自己的过滤采样器。
-            profiles_binding,                 // binding3 读取当前批次四个局部 profile。
-            previous_interaction_binding.clone(), // binding4 读取上一完整帧交互以重建运动矢量。
+        &BindGroupEntries::with_indices((
+            (0, interaction_binding.clone()),
+            (1, &base_color_texture.texture_view),
+            (2, &base_color_texture.sampler),
+            (3, profiles_binding),
+            (4, previous_interaction_binding.clone()),
+            (103, wind_buffers[0].as_entire_binding()),
+            (104, wind_buffers[1].as_entire_binding()),
+            (105, wind_buffers[2].as_entire_binding()),
         )), // 绑定顺序必须与主画面、预通道和阴影 shader 布局一致。
     ); // 完成当前批次完整 group3。
     GpuBladeProfileBankGpu {

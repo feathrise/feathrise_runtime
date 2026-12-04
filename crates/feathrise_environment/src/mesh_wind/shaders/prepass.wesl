@@ -35,8 +35,7 @@ fn vertex(vertex_in: Vertex) -> TreeWindPrepassVertexOutput {
         vertex.position,
         world_from_local,
         globals.time,
-        tree_wind_uniform.aabb_min.y,
-        tree_wind_uniform.aabb_max.y,
+        false,
     );
 
     out.world_position = mesh_functions::mesh_position_local_to_world(
@@ -70,8 +69,7 @@ fn vertex(vertex_in: Vertex) -> TreeWindPrepassVertexOutput {
         vertex.position,
         previous_world_from_local,
         globals.time - globals.delta_time,
-        tree_wind_uniform.aabb_min.y,
-        tree_wind_uniform.aabb_max.y,
+        true,
     );
     @if(MOTION_VECTOR_PREPASS) out.previous_world_position = mesh_functions::mesh_position_local_to_world(
         previous_world_from_local,

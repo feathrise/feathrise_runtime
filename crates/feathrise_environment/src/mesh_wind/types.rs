@@ -34,8 +34,8 @@ pub(super) struct TreeWindGpuFrame {
 pub(super) struct TreeWindUniform {
     pub(super) current: TreeWindGpuFrame, // 主渲染、阴影和当前深度预通道使用的风参数。
     pub(super) previous: TreeWindGpuFrame, // 运动向量预通道重建上一帧顶点使用的风参数。
-    pub(super) aabb_min: Vec4,            // xyz保存根部固定后的局部参考最小边界，w固定为零。
-    pub(super) aabb_max: Vec4,            // xyz保存完整树高参考最大边界，w固定为零。
+    pub(super) root_and_min_height: Vec4, // xyz为整株根原点在当前部件的局部坐标，w为部件弯曲的最低点。
+    pub(super) height_and_profile: Vec4, // x为参考最高点，yz为场景风强和频率倍率，负y启用独立材质风。
 } // 完成固定128字节材质Uniform定义。
 
 /// 材质创建时固定的顶点细节专用化键。

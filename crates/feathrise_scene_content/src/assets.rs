@@ -900,6 +900,8 @@ fn placement_terrain_offset_is_zero(value: &f32) -> bool {
 pub enum ScenePlacementAssetTarget {
     /// 场景拥有的局部灯光，复用普通摆放的变换、稳定 ID 和生命周期。
     Light { light: crate::SceneLocalLight },
+    /// 场景拥有的盒形风区，平移、旋转和全边长由摆放根的变换定义。
+    WindZone { zone: crate::SceneLocalWindZone },
     /// 实例化源文件的第零个场景；碰撞按整个模型的真实网格生成。
     #[serde(rename = "scene0")]
     Scene {
@@ -971,9 +973,9 @@ impl ScenePlacementAssetTarget {
         collision: true,
     };
 
-    /// 主场景内置的几何或灯光无需单独的磁盘模型路径和 AssetServer 请求。
+    /// 主场景内置对象无需单独的磁盘模型路径和 AssetServer 请求。
     pub const fn is_builtin(&self) -> bool {
-        self.is_builtin_mesh() || matches!(self, Self::Light { .. })
+        self.is_builtin_mesh() || matches!(self, Self::Light { .. } | Self::WindZone { .. })
     }
 
     /// 只对有真实网格和材质配方的摆放开放几何编辑与碰撞。
@@ -1079,6 +1081,7 @@ impl ScenePlacementAssetTarget {
             Self::Cuboid { .. } => "立方体".to_owned(),
             Self::EditableCuboid { .. } | Self::EditableMesh { .. } => "可编辑网格".to_owned(),
             Self::Light { light } => light.label().into(),
+            Self::WindZone { .. } => "局部风区".into(),
             Self::Primitive {
                 mesh, primitive, ..
             } => format!("Mesh{mesh}/Primitive{primitive}"),

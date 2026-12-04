@@ -1,4 +1,6 @@
 
+import feathrise_vegetation::wind::field::{VEGETATION_WIND_MAX_TIP, VegetationWindSample, sample_vegetation_wind};
+
 // 单帧固定三个vec4；字段顺序与Rust `TreeWindGpuFrame` 完全一致。
 struct TreeWindFrame {
     direction_strength_noise: vec4<f32>,
@@ -10,8 +12,8 @@ struct TreeWindFrame {
 struct TreeWindUniform {
     current: TreeWindFrame,
     previous: TreeWindFrame,
-    aabb_min: vec4<f32>,
-    aabb_max: vec4<f32>,
+    root_and_min_height: vec4<f32>,
+    height_and_profile: vec4<f32>,
 }
 
 // 只采用非bindless材质路径，十份共享材质固定使用100/101/102。
@@ -51,35 +53,49 @@ fn tree_wind_direction_world_to_local(
 
 // 主渲染、阴影、深度、延迟和运动向量唯一共享的局部顶点位移核心。
 fn displace_tree_wind_local(
-    frame: TreeWindFrame,
+    original_frame: TreeWindFrame,
     local_position: vec3<f32>,
     world_from_local: mat4x4<f32>,
     time: f32,
-    aabb_min_y: f32,
-    aabb_max_y: f32,
+    previous: bool,
 ) -> vec3<f32> {
-    // 所有位移幅度严格为零时直接返回原顶点，保证F1零风无采样误差。
-    if frame.direction_strength_noise.z == 0.0 &&
-        frame.motion.y == 0.0 &&
-        frame.motion.w == 0.0 &&
-        frame.secondary.z == 0.0 {
-        return local_position;
-    }
-
     // 地表及其下方根须权重钳为零，树梢权重钳为一。
+    let aabb_min_y = tree_wind_uniform.root_and_min_height.w;
+    let aabb_max_y = tree_wind_uniform.height_and_profile.x;
     let tree_height = max(aabb_max_y - aabb_min_y, 0.001);
     let height_weight = clamp((local_position.y - aabb_min_y) / tree_height, 0.0, 1.0);
     if height_weight == 0.0 {
         return local_position;
     }
 
-    let world_direction = safe_tree_wind_direction(frame.direction_strength_noise.xy);
     let sample_time = select(time, time + 3600.0, time < 0.0); // Bevy Globals一小时回绕时，上一帧运动向量仍取回绕前的真实时间。
+    var frame = original_frame;
+    let rates = vec3<f32>(frame.motion.x, frame.motion.z, frame.secondary.y);
+    var phase = sample_time * rates + frame.secondary.w * vec3<f32>(0.045, 2.8, 2.1);
+    let strength_scale = tree_wind_uniform.height_and_profile.y;
+    if strength_scale >= 0.0 {
+        let root_world = (world_from_local * vec4<f32>(tree_wind_uniform.root_and_min_height.xyz, 1.0)).xyz;
+        let wind = sample_vegetation_wind(root_world, previous, VegetationWindSample(vec2<f32>(1.0, 0.0), 0.0, 0.0, 0.0));
+        let strength = clamp((wind.tip / VEGETATION_WIND_MAX_TIP) * strength_scale, 0.0, 1.0);
+        frame.direction_strength_noise = vec4<f32>(wind.direction, frame.direction_strength_noise.z * strength, frame.direction_strength_noise.w);
+        frame.motion.y *= strength;
+        frame.motion.w *= strength;
+        frame.secondary.z *= strength;
+        let frequency = tree_wind_uniform.height_and_profile.z;
+        let speed = min(wind.speed * frequency, 8.0); // 保留单材质原有动画安全范围。
+        let offset = wind.phase_offset * frequency;
+        phase = (sample_time * speed + select(0.0, offset, abs(offset) <= 3.402823466e+38)) * rates;
+    }
+    // 共同风场仍允许局部盒在背景无风时驱动材质。实际所有幅度为零才跳过噪声采样。
+    if frame.direction_strength_noise.z == 0.0 && frame.motion.y == 0.0 &&
+        frame.motion.w == 0.0 && frame.secondary.z == 0.0 {
+        return local_position;
+    }
+    let world_direction = safe_tree_wind_direction(frame.direction_strength_noise.xy);
     let local_direction = tree_wind_direction_world_to_local(world_direction, world_from_local);
     let local_right = vec3<f32>(-local_direction.z, 0.0, local_direction.x);
     let base_world_position = world_from_local * vec4<f32>(local_position, 1.0);
-    let noise_uv = base_world_position.xz * frame.direction_strength_noise.w + // 原有世界稳定噪声位置。
-        world_direction * (sample_time * frame.motion.x + frame.secondary.w * 0.045); // 天气变速时补偿噪声滚动相位。
+    let noise_uv = base_world_position.xz * frame.direction_strength_noise.w + world_direction * phase.x;
     let noise = textureSampleLevel(
         tree_wind_noise_texture,
         tree_wind_noise_sampler,
@@ -100,13 +116,13 @@ fn displace_tree_wind_local(
     @if(TREE_WIND_DETAILED) let phase_x = noise.b * TREE_WIND_TAU;
     @if(TREE_WIND_DETAILED) let phase_y = noise.a * TREE_WIND_TAU;
     @if(TREE_WIND_DETAILED) let height_lag = height_weight * frame.secondary.x;
-    @if(TREE_WIND_DETAILED) let curve_phase = sample_time * frame.motion.z + frame.secondary.w * 2.8 + phase_x + height_lag; // 与草地共享动画时间偏移。
-    @if(TREE_WIND_DETAILED) let cross_phase = (sample_time * frame.motion.z + frame.secondary.w * 2.8) * 0.83 + phase_y - height_lag * 0.5; // 横摆不因变速跳相。
+    @if(TREE_WIND_DETAILED) let curve_phase = phase.y + phase_x + height_lag;
+    @if(TREE_WIND_DETAILED) let cross_phase = phase.y * 0.83 + phase_y - height_lag * 0.5;
     @if(TREE_WIND_DETAILED) let curve_offset = local_direction * sin(curve_phase) +
         local_right * cos(cross_phase) * 0.5;
     @if(TREE_WIND_DETAILED) displaced += curve_offset * frame.motion.w * height_weight;
 
-    @if(TREE_WIND_DETAILED) let bop_phase = sample_time * frame.secondary.y + frame.secondary.w * 2.1 + phase_y + height_lag; // 上下微动读取同一补偿。
+    @if(TREE_WIND_DETAILED) let bop_phase = phase.z + phase_y + height_lag;
     @if(TREE_WIND_DETAILED) displaced.y += sin(bop_phase) * frame.secondary.z * height_weight;
 
     return displaced;

@@ -91,6 +91,9 @@ pub struct GpuBladePlugin;
 
 impl Plugin for GpuBladePlugin {
     fn build(&self, app: &mut App) {
+        if !app.is_plugin_added::<crate::wind::LocalWindPlugin>() {
+            app.add_plugins(crate::wind::LocalWindPlugin);
+        }
         crate::shaders::register_core_shaders(app); // 核心 WGSL 随 crate 注册，不要求宿主项目提供 shader 文件。
         app.init_resource::<GpuBladeRenderStats>(); // 无 RenderApp 的逻辑测试也能读取稳定全零快照。
         app.init_resident_resource::<GpuBladeInteraction>(); // 公共默认提供微风和零足迹，消费者可按玩法覆盖。

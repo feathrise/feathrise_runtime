@@ -18,7 +18,7 @@ default = []
 blade = ["feathrise_vegetation/blade"]
 mesh = ["feathrise_vegetation/mesh"]
 # 通用PBR Mesh风材质可独立编译，不反向依赖树木或景观内容域。
-mesh-wind = ["dep:bevy"] # 风材质、程序噪声和WGSL现全部由本crate拥有，后续Bevy升级不再受第三方版本阻塞。
+mesh-wind = ["dep:bevy", "feathrise_vegetation/wind"] # Mesh与草叶采样同一盒形风场，材质继续持有自己的程序噪声。
 # 树木实现依赖共享Mesh风材质，并继续按需启用Grounding旧根安全基线。
 tree = [
     "mesh-wind",

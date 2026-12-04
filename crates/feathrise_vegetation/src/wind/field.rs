@@ -1,0 +1,363 @@
+//! 收集局部风输入变更，异步构建完整索引，并将当前和上一帧风同时交给渲染。
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use bevy::{
+    asset::RenderAssetUsages,
+    prelude::*,
+    render::{renderer::RenderDevice, storage::ShaderBuffer},
+    tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
+};
+use bytemuck::{Pod, Zeroable};
+
+use super::{
+    WIND_BOX_BUFFERS, WIND_WEATHER_BUFFER, WindBox, bvh,
+    upload::{LocalWindUpload, WindUpload},
+};
+
+/// 天气风的原始输入和时钟，场景同步器每帧可设置一次。
+#[derive(Resource, Default, Clone, Copy, PartialEq)]
+pub struct LocalWindWeather {
+    /// 背景天气的世界 X/Z 单位风向。
+    pub direction: Vec2,
+    /// 未转换为摆幅的零至一风强。
+    pub strength: f32,
+    /// 晴天基线草尖摆幅，单位为米。
+    pub tip_baseline: f32,
+    /// 已按天气换算的背景摆幅。盒外沿用相同结果，并跳过逐顶点风强曲线。
+    pub background_tip: f32,
+    /// 背景风的动画倍率和连续性补偿。
+    pub background_speed: f32,
+    pub background_phase_offset: f32,
+    /// 局部风独立以晴天倍率推进，补偿虚拟时间回绕。
+    pub local_phase_offset: f32,
+}
+
+/// 宿主通过局部差分提交作者盒，渲染只采用完整后台结果。
+#[derive(Resource, Default)]
+pub struct LocalWindField {
+    inputs: HashMap<Entity, WindBox>,
+    pending: HashMap<Entity, Option<WindBox>>,
+    worker_state: HashMap<Entity, WindBox>,
+    worker: Option<Task<BuiltField>>,
+    membership: u64,
+    requested_revision: u64,
+    revision: u64,
+    zone_count: usize,
+    slot: usize,
+    invalidated: bool,
+}
+
+struct BuiltField {
+    boxes: HashMap<Entity, WindBox>,
+    words: Option<Vec<bvh::Word>>,
+    membership: u64,
+    revision: u64,
+    count: usize,
+}
+
+impl LocalWindField {
+    /// 更新单个来源。隐藏、移除或取消采用时传 None，未变化输入不启动任务。
+    pub fn set_box(&mut self, id: Entity, wind_box: Option<WindBox>) {
+        let old = self.inputs.get(&id).copied();
+        if old == wind_box {
+            return;
+        }
+        if old.is_some() != wind_box.is_some() {
+            self.membership = self.membership.wrapping_add(1);
+        }
+        if let Some(wind_box) = wind_box {
+            self.inputs.insert(id, wind_box);
+        } else {
+            self.inputs.remove(&id);
+            self.invalidated = true; // 停放或删掉的场景不能继续向当前画面送风。
+        }
+        self.requested_revision = self.requested_revision.wrapping_add(1);
+        self.pending.insert(id, wind_box);
+    }
+
+    /// 渲染提取前已发布的完整场修订。
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// 当前完整场包含的有效体积数量。
+    pub fn zone_count(&self) -> usize {
+        if self.invalidated { 0 } else { self.zone_count }
+    }
+
+    /// 完整风场已采用这个根的同一份数据，供宿主验收场景采用状态。
+    pub fn has_adopted_box(&self, entity: Entity, wind_box: WindBox) -> bool {
+        self.revision == self.requested_revision
+            && self.zone_count() != 0
+            && self.inputs.get(&entity) == Some(&wind_box)
+            && bvh::is_valid_box(entity, wind_box)
+    }
+
+    fn prepare(
+        &mut self,
+        result: BuiltField,
+        buffers: &mut Assets<ShaderBuffer>,
+        upload: &mut LocalWindUpload,
+    ) {
+        self.worker_state = result.boxes;
+        if result.membership != self.membership {
+            return; // 采用、停放或热替换已换代，迟到场不得引用弃用来源。
+        }
+        let Some(words) = result.words else {
+            warn!(
+                zones = result.count,
+                "局部风场超出设备单缓冲绑定容量，继续使用上一完整风场"
+            );
+            return;
+        };
+        let slot = self.slot ^ 1;
+        let handle = WIND_BOX_BUFFERS[slot].id();
+        if !upload.enabled || result.count == 0 {
+            self.adopt(slot, result.revision, result.count);
+            return; // 无窗口测试验证 CPU 采用，空场只更新天气缓冲即可。
+        }
+        let size = (words.len() * std::mem::size_of::<bvh::Word>()) as u64;
+        if buffers
+            .get(handle)
+            .is_none_or(|buffer| buffer.buffer_size() != size)
+        {
+            buffers
+                .insert(
+                    handle,
+                    ShaderBuffer::with_size(size, RenderAssetUsages::RENDER_WORLD),
+                )
+                .expect("固定局部风缓冲");
+        }
+        upload.work = Some(WindUpload {
+            slot,
+            membership: result.membership,
+            revision: result.revision,
+            count: result.count,
+            words: Arc::new(words),
+            ready: Arc::new(AtomicBool::new(false)),
+        });
+    }
+
+    fn adopt(&mut self, slot: usize, revision: u64, count: usize) {
+        // 同一来源集里允许连续移动的盒按已完成快照顺序更新，下一轮合并剩余差分。
+        self.slot = slot;
+        self.revision = revision;
+        self.zone_count = count;
+        self.invalidated = false;
+    }
+
+    fn consume_upload(&mut self, upload: &mut LocalWindUpload) {
+        let Some(work) = upload.work.as_ref() else {
+            return;
+        };
+        let still_valid = work.membership == self.membership;
+        if !still_valid || work.ready.load(Ordering::Acquire) {
+            let work = upload.work.take().expect("存在已结束的风场上传");
+            if still_valid {
+                self.adopt(work.slot, work.revision, work.count);
+            }
+        }
+    }
+
+    fn start(&mut self, limit: u64) {
+        if self.worker.is_some() || self.pending.is_empty() {
+            return;
+        }
+        let mut boxes = std::mem::take(&mut self.worker_state);
+        let pending = std::mem::take(&mut self.pending);
+        let membership = self.membership;
+        let revision = self.requested_revision;
+        // 转交已有索引源与合并差分，不在调度帧克隆所有盒。双方始终只保留一个在途任务。
+        self.worker = Some(AsyncComputeTaskPool::get().spawn(async move {
+            for (id, wind_box) in pending {
+                if let Some(wind_box) = wind_box {
+                    boxes.insert(id, wind_box);
+                } else {
+                    boxes.remove(&id);
+                }
+            }
+            let (count, words) =
+                bvh::build(boxes.iter().map(|(&id, &wind_box)| (id, wind_box)), limit);
+            BuiltField {
+                boxes,
+                words,
+                membership,
+                revision,
+                count,
+            }
+        }));
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub(super) struct GpuWeather {
+    wind: [f32; 4],       // xy 为背景世界 XZ 风向，z 为原始风强，w 为晴天基线摆幅。
+    phase: [f32; 4],      // x/y 背景时钟，z 局部相位补偿，w 为盒槽（1 或 2），3 表示纯天气。
+    background: [f32; 4], // x保存已换算的盒外摆幅，其余留空对齐。
+}
+
+fn encode_weather(frames: [GpuWeather; 2]) -> ShaderBuffer {
+    ShaderBuffer::new(Vec::from(frames), RenderAssetUsages::RENDER_WORLD)
+}
+
+pub(super) fn empty_weather() -> ShaderBuffer {
+    encode_weather([GpuWeather::default(); 2])
+}
+
+pub(super) fn publish_wind_field(
+    mut field: ResMut<LocalWindField>,
+    weather: Res<LocalWindWeather>,
+    device: Option<Res<RenderDevice>>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
+    mut upload: ResMut<LocalWindUpload>,
+    mut last_frames: Local<Option<[GpuWeather; 2]>>,
+) {
+    if upload.work.is_some() {
+        field.consume_upload(&mut upload);
+    }
+    if let Some(result) = field.worker.as_mut().and_then(check_ready) {
+        field.worker = None;
+        field.prepare(result, &mut buffers, &mut upload);
+    }
+    if field.worker.is_none() && upload.work.is_none() && !field.pending.is_empty() {
+        let limit = device.as_ref().map_or(128 << 20, |device| {
+            let limits = device.limits();
+            limits
+                .max_buffer_size
+                .min(limits.max_storage_buffer_binding_size)
+        });
+        field.start(limit);
+    }
+    // 本帧和上一帧只切换控制缓冲内的槽位。只有成功上传的新场才会成为当前槽。
+    let slot = if field.zone_count() != 0 {
+        field.slot + 1
+    } else {
+        3
+    };
+    let current = GpuWeather {
+        wind: [
+            weather.direction.x,
+            weather.direction.y,
+            weather.strength,
+            weather.tip_baseline,
+        ],
+        phase: [
+            weather.background_speed,
+            weather.background_phase_offset,
+            weather.local_phase_offset,
+            if weather.direction == Vec2::ZERO {
+                0.0
+            } else {
+                slot as f32
+            },
+        ],
+        background: [weather.background_tip, 0.0, 0.0, 0.0],
+    };
+    let frames = [current, last_frames.map_or(current, |frames| frames[0])];
+    if *last_frames != Some(frames) {
+        *last_frames = Some(frames);
+        buffers
+            .insert(WIND_WEATHER_BUFFER.id(), encode_weather(frames))
+            .expect("固定植被天气风缓冲");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_result(field: &LocalWindField) -> BuiltField {
+        let boxes = field.inputs.clone();
+        let (count, words) = bvh::build(boxes.iter().map(|(&id, &region)| (id, region)), 4096);
+        BuiltField {
+            boxes,
+            words,
+            membership: field.membership,
+            revision: field.requested_revision,
+            count,
+        }
+    }
+
+    #[test]
+    fn only_complete_current_gpu_upload_advances_the_active_slot() {
+        let mut field = LocalWindField::default();
+        let mut buffers = Assets::default();
+        let mut upload = LocalWindUpload {
+            enabled: true,
+            work: None,
+        };
+        let entity = World::new().spawn_empty().id();
+        let region = WindBox {
+            transform: GlobalTransform::IDENTITY,
+            strength: 0.0,
+            edge_fade: 0.25,
+        };
+        field.set_box(entity, Some(region));
+        field.prepare(fixture_result(&field), &mut buffers, &mut upload);
+        field.consume_upload(&mut upload);
+        assert_eq!(field.zone_count(), 0);
+        upload
+            .work
+            .as_ref()
+            .unwrap()
+            .ready
+            .store(true, Ordering::Release);
+        field.consume_upload(&mut upload);
+        assert_eq!(field.slot, 1);
+        assert_eq!(field.zone_count(), 1); // 零强度仍是一只合法的静风盒。
+        assert!(field.has_adopted_box(entity, region));
+
+        field.set_box(
+            entity,
+            Some(WindBox {
+                strength: 0.8,
+                ..region
+            }),
+        );
+        field.prepare(fixture_result(&field), &mut buffers, &mut upload);
+        let stale_ack = upload.work.as_ref().unwrap().ready.clone();
+        assert_eq!(field.slot, 1); // 新几何未上传完整，之前的快照仍可采样。
+        field.set_box(entity, None);
+        stale_ack.store(true, Ordering::Release);
+        field.consume_upload(&mut upload);
+        assert_eq!(field.zone_count(), 0);
+        assert_eq!(field.revision(), 1); // 删除后到达的上传回执不能复活旧盒。
+        assert!(upload.work.is_none());
+    }
+
+    #[test]
+    fn retired_worker_result_does_not_publish_or_lose_pending_removal() {
+        let mut field = LocalWindField::default();
+        let mut buffers = Assets::default();
+        let mut upload = LocalWindUpload {
+            enabled: false,
+            work: None,
+        };
+        let entity = World::new().spawn_empty().id();
+        field.set_box(
+            entity,
+            Some(WindBox {
+                transform: GlobalTransform::IDENTITY,
+                strength: 1.0,
+                edge_fade: 0.0,
+            }),
+        );
+        let stale = fixture_result(&field);
+        field.set_box(entity, None);
+        field.prepare(stale, &mut buffers, &mut upload);
+        assert_eq!(field.revision(), 0);
+        assert_eq!(field.pending.get(&entity), Some(&None));
+        let latest = fixture_result(&field);
+        field.prepare(latest, &mut buffers, &mut upload);
+        assert_eq!(field.revision(), 2);
+        assert_eq!(field.zone_count(), 0);
+    }
+}

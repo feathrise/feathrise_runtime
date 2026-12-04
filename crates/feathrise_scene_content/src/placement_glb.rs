@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    SCENE_SCHEMA_VERSION, SceneId, SceneLocalLight, ScenePlacementAssetTarget,
+    SCENE_SCHEMA_VERSION, SceneId, SceneLocalLight, SceneLocalWindZone, ScenePlacementAssetTarget,
     ScenePlacementRecord, ScenePlacementsAsset,
 };
 
@@ -23,6 +23,7 @@ const BUILTIN_RECIPE: &str = "feathrise_builtin";
 const BUILTIN_MESH: &str = "feathrise_builtin_mesh";
 const LIGHTS: &str = "KHR_lights_punctual";
 const RECT_LIGHT: &str = "feathrise_rect_light";
+const WIND_ZONE: &str = "feathrise_wind_zone";
 
 /// 运行时、作者保存与打包检查共享同一读法，旧工程仍可读取原摆放文档。
 pub fn read_scene_placements(bytes: &[u8], asset_path: &str) -> Result<ScenePlacementsAsset, String> {
@@ -143,19 +144,23 @@ fn read_node<'a>(
     let owned_mesh = node.get("mesh").map(index).transpose()?;
     let custom_id = extras[PLACEMENT_ID].as_str();
     let rect_light = extras.get(RECT_LIGHT);
+    let wind_zone = extras.get(WIND_ZONE);
     let punctual_index = node["extensions"][LIGHTS].get("light");
     let light = punctual_index.map(index).transpose()?
         .map(|i| document["extensions"][LIGHTS]["lights"].get(i).ok_or("GLB 灯光索引越界")).transpose()?
         .filter(|light| matches!(light["type"].as_str(), Some("point" | "spot")));
     let local_light = rect_light.is_some() || light.is_some();
-    if owned_mesh.is_none() && custom_id.is_none() && !local_light {
-        return Ok(None); // 场景标识及 Blender 中的普通分组空节点不是可视摆放物。
+    if owned_mesh.is_none() && custom_id.is_none() && !local_light && wind_zone.is_none() {
+        return Ok(None); // 场景标识及 Blender 中的普通分组空节点没有摆放语义。
     }
     let name = node["name"].as_str().filter(|name| !name.is_empty());
-    let id = placement_node_id(custom_id, name, owned_mesh.is_some() || local_light)
-        .ok_or("新增的 GLB 网格或灯光节点需要名称")?;
+    let id = placement_node_id(custom_id, name, owned_mesh.is_some() || local_light || wind_zone.is_some())
+        .ok_or("新增的 GLB 网格、灯光或风区节点需要名称")?;
     if rect_light.is_some() && (owned_mesh.is_some() || punctual_index.is_some()) {
         return Err(format!("节点 {id} 的矩形面光源须单独使用空节点"));
+    }
+    if wind_zone.is_some() && (owned_mesh.is_some() || rect_light.is_some() || punctual_index.is_some()) {
+        return Err(format!("节点 {id} 的局部风区须单独使用空节点"));
     }
     let mut fields: Value = match extras[PLACEMENT_FIELDS].as_str() {
         Some(fields) => serde_json::from_str(fields).map_err(|error| format!("节点 {id} 的摆放属性无效：{error}"))?,
@@ -212,6 +217,11 @@ fn read_node<'a>(
         };
         fields.as_object_mut().expect("已核对摆放字段对象").remove("asset_target");
         Some(target)
+    } else if let Some(wind_zone) = wind_zone {
+        let zone = serde_json::from_value::<SceneLocalWindZone>(wind_zone.clone())
+            .map_err(|error| format!("节点 {id} 的局部风区无效：{error}"))?;
+        fields["asset_path"] = json!("");
+        Some(ScenePlacementAssetTarget::WindZone { zone })
     } else if let Some(light) = read_local_light(light, rect_light)
         .map_err(|error| format!("节点 {id} 的灯光无效：{error}"))? {
         fields["asset_path"] = json!("");
@@ -311,7 +321,7 @@ pub fn write_scene_placements_glb(
         existing_nodes.iter().map(|node| placement_node_id(
             node["extras"][PLACEMENT_ID].as_str(), node["name"].as_str(),
             node.get("mesh").is_some() || node["extensions"][LIGHTS].get("light").is_some()
-                || node["extras"].get(RECT_LIGHT).is_some(),
+                || node["extras"].get(RECT_LIGHT).is_some() || node["extras"].get(WIND_ZONE).is_some(),
         )).collect::<Vec<_>>()
     });
     let authoritative_animation = existing_nodes.iter().any(|node| {
@@ -366,6 +376,11 @@ pub fn write_scene_placements_glb(
         }
         let mut extras = json!({PLACEMENT_ID: record.id});
         let mesh = match &record.asset_target {
+            ScenePlacementAssetTarget::WindZone { zone } => {
+                // 位置、朝向和全边长由标准 TRS 持有。空节点 extras 只保存风力和过渡距离。
+                extras[WIND_ZONE] = json!(zone);
+                None
+            }
             ScenePlacementAssetTarget::Light { light } => {
                 if let Some(rect) = light.rect_definition() {
                     // glTF 的 KHR 扩展只承载点、聚光和方向光。矩形面光只用当前节点 extras 保存。
@@ -735,6 +750,44 @@ mod tests {
         draft.placements.pop();
         let deleted = write_scene_placements_glb(&draft, PATH, Some(&bytes)).unwrap();
         assert_eq!(read_scene_placements(&deleted, PATH).unwrap().placements, draft.placements);
+    }
+
+    #[test]
+    fn wind_zone_round_trips_through_an_empty_node_with_standard_transform() {
+        let mut draft = dock();
+        let mut wind = draft.placements[0].clone();
+        wind.id = "river-wind".into();
+        wind.translation = [5.0, 1.0, -10.0];
+        wind.scale = [12.0, 4.0, 6.0];
+        wind.set_rotation(Quat::from_rotation_y(1.25)).unwrap();
+        wind.asset_target = ScenePlacementAssetTarget::from_wind_zone(0.75, 1.5).unwrap();
+        draft.placements.push(wind.clone());
+
+        let bytes = write_scene_placements_glb(&draft, PATH, None).unwrap();
+        let (mut document, bin) = read_chunks(&bytes).unwrap();
+        let node = &document["nodes"][2];
+        assert!(node.get("mesh").is_none() && node.get("extensions").is_none());
+        assert_eq!(node["extras"][WIND_ZONE], json!({"strength":0.75, "edge_fade":1.5}));
+        assert_eq!(node["translation"], json!(wind.translation));
+        assert_eq!(node["scale"], json!(wind.scale));
+
+        let restored = &read_scene_placements(&bytes, PATH).unwrap().placements[1];
+        assert_eq!(restored.id, wind.id);
+        assert_eq!(restored.translation, wind.translation);
+        // Blender 层级与标准 TRS 都经同一份世界矩阵分解，允许亚毫米的舍入。
+        assert!(Vec3::from_array(restored.scale).abs_diff_eq(Vec3::from_array(wind.scale), 1e-5));
+        assert!(restored.rotation().dot(wind.rotation()).abs() > 0.999999);
+        assert_eq!(restored.asset_target.wind_zone_parameters(), Some((0.75, 1.5)));
+        assert!(restored.asset_path.is_empty());
+
+        // 由 Blender 或手工编辑引入的非法参数与混合节点都应拒收。
+        document["nodes"][2]["extras"][WIND_ZONE]["strength"] = json!(1.5);
+        let invalid = write_chunks(&document, bin).unwrap();
+        assert!(read_scene_placements(&invalid, PATH).unwrap_err().contains("river-wind"));
+        document["nodes"][2]["extras"][WIND_ZONE]["strength"] = json!(0.75);
+        document["nodes"][2]["mesh"] = json!(0);
+        let invalid = write_chunks(&document, bin).unwrap();
+        assert!(read_scene_placements(&invalid, PATH).unwrap_err().contains("空节点"));
     }
 
     #[test]

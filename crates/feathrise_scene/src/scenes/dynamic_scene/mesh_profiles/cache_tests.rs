@@ -29,7 +29,7 @@ fn install(cache: &mut DynamicMeshProfileCache, registry: &mut VegetationMeshPro
     registry.register(prototype.clone());
     let revision = registry.revision(id).unwrap();
     cache.entries.get_mut(&key).unwrap().loaded = Some((revision, BuiltGenericMeshProfile {
-        prototype, wind: vec![], _billboards: vec![], _generated_meshes: vec![mesh],
+        prototype, _billboards: vec![], _generated_meshes: vec![mesh],
         _generated_materials: vec![material],
     }));
     cache.registered.insert(id, (key, revision));

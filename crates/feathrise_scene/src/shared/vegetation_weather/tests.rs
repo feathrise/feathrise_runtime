@@ -5,6 +5,7 @@ use std::time::Duration; // 手动推进与Bevy Globals一致的回绕时间。
 use bevy::prelude::*; // App、Time、Vec2及ECS资源测试。
 use feathrise_atmosphere::WeatherOutput; // 五类天气使用的正式连续输出类型。
 use feathrise_environment::vegetation::blade::GpuBladeInteraction; // 验证草和Mesh共用的全局资源。
+use feathrise_environment::vegetation::wind::LocalWindWeather;
 use feathrise_settings::EnvironmentPreviewSettings; // 保持旧settings.json基准摆幅字段。
 
 use super::VegetationWeatherPlugin; // 直接运行正式桥接系统。
@@ -134,3 +135,23 @@ fn animation_phase_does_not_jump_when_weather_speed_changes_or_time_wraps() {
     let after_wrap = grass_phase(app.world().resource::<GpuBladeInteraction>(), 1.0); // 读取回绕后同一动画时间。
     assert!((after_wrap - before_wrap - speed * 2.0).abs() < 0.000_01); // 只推进真实2秒，不突然复位风场。
 } // 完成变速与回绕连续性测试。
+
+#[test]
+fn calm_background_preserves_local_tip_baseline_and_wrapped_clock() {
+    let mut app = test_app();
+    app.world_mut().resource_mut::<WeatherOutput>().wind = 0.0;
+    let mut time = app.world_mut().resource_mut::<Time>();
+    time.set_wrap_period(Duration::from_secs(20));
+    time.advance_by(Duration::from_secs(19));
+    app.update();
+    let previous = *app.world().resource::<LocalWindWeather>();
+    assert_eq!(previous.background_tip, 0.0);
+    assert_eq!(previous.background_speed, 0.0);
+    assert_eq!(previous.tip_baseline, 0.16); // 背景无风时仍为局部盒保留调试或环境给出的基准。
+    app.world_mut().resource_mut::<Time>().advance_by(Duration::from_secs(2));
+    app.update();
+    let current = app.world().resource::<LocalWindWeather>();
+    let previous_local_sample_time = 19.0 * 1.10 + previous.local_phase_offset;
+    let current_local_sample_time = 1.10 + current.local_phase_offset;
+    assert!((current_local_sample_time - previous_local_sample_time - 2.20).abs() < 1e-5);
+}

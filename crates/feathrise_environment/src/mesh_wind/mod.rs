@@ -43,6 +43,7 @@ impl Plugin for MeshWindPlugin {
 pub use material::{
     // 场景层从共享Mesh风子域取得完整GPU风材质生命周期接口。
     TreeWindMaterial,
+    bind_tree_wind_to_scene,
     combine_tree_part_aabbs,
     create_tree_wind_material, // 创建阶段复用现有PBR并合并树干树冠完整高度。
     expanded_tree_wind_culling_aabb,

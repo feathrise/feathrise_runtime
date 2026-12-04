@@ -19,7 +19,9 @@ use bevy::render::render_resource::{
     RenderPipelineDescriptor,     // 专用化阶段只增加详细叶簇顶点Shader定义。
     SpecializedMeshPipelineError, // 保持MaterialExtension标准错误返回。
 }; // 完成渲染资源类型导入。
+use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef; // 固定内部Shader句柄通过MaterialExtension返回。
+use feathrise_vegetation::wind::{LocalWindPlugin, WIND_BOX_BUFFERS, WIND_WEATHER_BUFFER};
 
 use super::helpers::{
     combine_tree_part_aabbs as combine_part_aabbs_internal, // 合并同档树干与树冠完整树高。
@@ -40,7 +42,7 @@ use super::{MeshWindLodLevel, MeshWindPart}; // 内容域只传入共享质量�
 
 /// 项目自有树木风材质扩展。
 /// 该类型公开仅因为它构成公开 `TreeWindMaterial` 的资产身份，场景层无需直接操作其字段。
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)] // 非bindless派生路径适合正式场景十份共享材质。
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)] // 非bindless派生路径适合正式场景共享材质。
 #[bind_group_data(TreeWindMaterialKey)] // 只把详细叶簇布尔值带入管线缓存键，不上传额外Uniform。
 pub struct TreeWindExtension {
     #[uniform(100)] // 当前帧、上一帧和树高边界严格占用固定128字节。
@@ -48,8 +50,27 @@ pub struct TreeWindExtension {
     #[texture(101)] // 四通道周期RGBA8噪声只绑定一次。
     #[sampler(102)] // 重复线性采样器与纹理句柄成对准备。
     noise_texture: Handle<Image>, // 全部树木与灌木材质共享Startup创建的同一Image。
+    #[storage(103, read_only, visibility(vertex))]
+    wind_first: Handle<ShaderBuffer>,
+    #[storage(104, read_only, visibility(vertex))]
+    wind_second: Handle<ShaderBuffer>,
+    #[storage(105, read_only, visibility(vertex))]
+    weather: Handle<ShaderBuffer>,
     detailed: bool, // 高中档叶簇为真；树干和低档叶簇只编译宏观弯曲。
 } // 完成自有材质扩展定义。
+
+impl Default for TreeWindExtension {
+    fn default() -> Self {
+        Self {
+            uniform: TreeWindUniform::default(),
+            noise_texture: Handle::default(),
+            wind_first: WIND_BOX_BUFFERS[0].clone(),
+            wind_second: WIND_BOX_BUFFERS[1].clone(),
+            weather: WIND_WEATHER_BUFFER,
+            detailed: false,
+        }
+    }
+}
 
 /// 树木与灌木主世界共用的具体 GPU 风材质。
 pub type TreeWindMaterial = ExtendedMaterial<StandardMaterial, TreeWindExtension>; // 保留原公共名称和场景层签名。
@@ -99,6 +120,9 @@ impl MaterialExtension for TreeWindExtension {
 
 /// 注册程序噪声、内置Shader与具体扩展材质管线。
 pub(super) fn install_mesh_wind_material_pipeline(app: &mut App) {
+    if !app.is_plugin_added::<LocalWindPlugin>() {
+        app.add_plugins(LocalWindPlugin);
+    }
     super::shaders::register_mesh_wind_shaders(app); // 先登记Shader，MaterialPlugin专用化时句柄一定可解析。
     app.add_plugins(MaterialPlugin::<TreeWindMaterial>::default()); // 安装主渲染、阴影、预通道和延迟资产接线。
     app.add_systems(Startup, super::noise::setup_tree_wind_noise_texture); // 只在应用Startup生成一次固定一MiB噪声。
@@ -131,9 +155,32 @@ pub fn create_tree_wind_material(
             uniform: tree_wind_uniform(initial, initial, reference_aabb), // 首次运动向量不会产生历史脉冲。
             noise_texture: noise_texture.0.clone(), // 十份正式材质共享同一个程序Image句柄。
             detailed: !profile.low_quality,         // 只有高中档叶簇启用三类详细位移。
+            ..default()
         }, // 完成固定绑定与专用化数据构造。
     } // 返回可加入Assets并供同档全部固定实例共享的材质。
 } // 完成树木GPU风材质创建。
+
+/// 让目录 Mesh 直接使用与草叶共用的风场，部件的预设倍率只登记一次。
+pub fn bind_tree_wind_to_scene(
+    material: &mut TreeWindMaterial,
+    level: MeshWindLodLevel,
+    part: MeshWindPart,
+    part_transform: Transform,
+    strength_scale: f32,
+    frequency_scale: f32,
+) {
+    let frame = tree_wind_gpu_frame(tree_wind_parameters(level, part, Vec2::X, 1.0, 1.0));
+    let uniform = &mut material.extension.uniform;
+    uniform.current = frame;
+    uniform.previous = frame;
+    // 树干、树冠等部件可以有各自的局部平移、旋转与缩放，但始终在同一个植株根采样风。
+    let root = part_transform.compute_affine().inverse().transform_point3(Vec3::ZERO);
+    if root.is_finite() {
+        uniform.root_and_min_height = root.extend(uniform.root_and_min_height.w);
+    }
+    uniform.height_and_profile.y = if strength_scale.is_finite() { strength_scale.max(0.0) } else { 0.0 };
+    uniform.height_and_profile.z = if frequency_scale.is_finite() { frequency_scale.max(0.0) } else { 0.0 };
+}
 
 /// 用统一世界风场推进材质的当前帧与上一帧参数。
 pub fn update_tree_wind_material(

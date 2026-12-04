@@ -30,8 +30,7 @@ fn vertex(vertex_in: Vertex) -> TreeWindVertexOutput {
         vertex.position,
         world_from_local,
         globals.time,
-        tree_wind_uniform.aabb_min.y,
-        tree_wind_uniform.aabb_max.y,
+        false,
     );
 
     out.world_position = mesh_functions::mesh_position_local_to_world(

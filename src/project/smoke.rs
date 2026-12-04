@@ -223,11 +223,12 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
         .count();
     // 自有小场景验收同时核对真实正式实例；仅源文件指纹相同不能证明新对象已进入游戏World。
     let instances = world
-        .query::<(&feathrise_scene::ScenePlacementInstance, &GlobalTransform, Option<&PointLight>, Option<&SpotLight>, Option<&RectLight>)>()
+        .query::<(&feathrise_scene::ScenePlacementInstance, &GlobalTransform, Option<&PointLight>, Option<&SpotLight>,
+            Option<&RectLight>, Option<&feathrise_scene_content::LocalWindZone>)>()
         .iter(world)
         .filter(|(instance, ..)| instance.scene_id().as_str() == map && instance.is_active())
         .take(128)
-        .map(|(instance, transform, point, spot, rect)| {
+        .map(|(instance, transform, point, spot, rect, zone)| {
             // 回读实际渲染组件，光学参数不能仅以作者记录或落盘 GLB 代替。
             let light = point.map(|p| (p.color, p.intensity, p.range, None))
                 .or_else(|| spot.map(|s| (s.color, s.intensity, s.range, Some([s.inner_angle, s.outer_angle]))))
@@ -241,9 +242,15 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
                     serde_json::json!({"rgb":[color.red,color.green,color.blue],"lumens":light.intensity,
                         "range":light.range,"width":light.width,"height":light.height,"rotation":transform.rotation().to_array()})
                 }));
+            // 风区必须从实际激活的组件与世界变换回读，源 GLB 只能证明保存。
+            let wind_zone = zone.map(|zone| {
+                let (scale, rotation, _) = transform.to_scale_rotation_translation();
+                serde_json::json!({"strength":zone.strength,"edge_fade":zone.edge_fade,
+                    "scale":scale.to_array(),"rotation":rotation.to_array()})
+            });
             serde_json::json!({
                 "id":instance.id(),"position":transform.translation().to_array(),
-                "asset_target":instance.asset_target(),"rendered_light":light,
+                "asset_target":instance.asset_target(),"rendered_light":light,"wind_zone":wind_zone,
             })
         })
         .collect::<Vec<_>>();
@@ -271,6 +278,8 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
     let author_tools = author_tools::enabled().then(|| author_tools::snapshot(world));
     let model_surface_gpu = world.resource::<GameSmoke>().model_surface_validation
         .then(|| model_surface::snapshot(world));
+    let wind_field = world.get_resource::<feathrise_vegetation::wind::LocalWindField>()
+        .map(|field| serde_json::json!({"zone_count":field.zone_count(),"revision":field.revision()}));
     let passed = passed
         && terrain_evidence_error.is_none()
         && author_tools.as_ref().is_none_or(Result::is_ok);
@@ -285,6 +294,7 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
         "preset_catalogs":preset_catalogs,
         "terrain_objects":terrain_objects,
         "terrain_evidence_error":terrain_evidence_error,
+        "local_wind_field":wind_field,
         "author_tools":author_tools,
         "model_surface_gpu":model_surface_gpu,
         "elapsed_seconds":world.resource::<GameSmoke>().started.elapsed().as_secs_f64(),

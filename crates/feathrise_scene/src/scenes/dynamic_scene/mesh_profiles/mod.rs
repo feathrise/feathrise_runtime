@@ -17,5 +17,5 @@ pub use resources::{
 };
 pub(super) use systems::{
     begin_dynamic_mesh_profiles, clear_dynamic_mesh_profiles, drive_dynamic_mesh_profiles,
-    update_dynamic_mesh_profile_wind, collect_dynamic_mesh_profiles,
+    collect_dynamic_mesh_profiles,
 };

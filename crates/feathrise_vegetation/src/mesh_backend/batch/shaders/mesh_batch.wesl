@@ -123,8 +123,7 @@ fn vegetation_batch_local_position(
             local_position,
             world_from_local,
             vegetation_batch_current_time() - vegetation_batch_globals.delta_time,
-            tree_wind_uniform.aabb_min.y,
-            tree_wind_uniform.aabb_max.y,
+            true, // 按上一帧的风盒快照重建运动矢量。
         );
     }
     @if(VEGETATION_BATCH_WIND) return displace_tree_wind_local(
@@ -132,8 +131,7 @@ fn vegetation_batch_local_position(
         local_position,
         world_from_local,
         vegetation_batch_current_time(),
-        tree_wind_uniform.aabb_min.y,
-        tree_wind_uniform.aabb_max.y,
+        false,
     );
     @if(!VEGETATION_BATCH_WIND) return local_position;
 }

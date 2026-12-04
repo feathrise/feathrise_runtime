@@ -8,7 +8,7 @@ use bevy::{
     prelude::*, // Commands、Resource与资产句柄等常用类型。
     render::render_resource::{
         BindGroupLayoutDescriptor,    // 保存可由PipelineCache解析的草地group3声明。
-        BindGroupLayoutEntries,       // 按binding0至4顺序构造当前/上一帧交互与内容profile布局。
+        BindGroupLayoutEntries,       // 构造草交互、内容 profile 和共享局部风布局。
         CompareFunction,              // 阴影图沿用Bevy反向Z的大于等于深度比较。
         DepthBiasState,               // 草地阴影深度偏移保持零并交由方向光采样偏移控制。
         DepthStencilState,            // 近景草阴影管线只写深度，不产生颜色附件。
@@ -28,7 +28,7 @@ use bevy::{
         VertexFormat,                 // 根位置使用Float32x3，外观使用Uint32。
         VertexState,                  // 阴影管线指定草地专用顶点入口。
         VertexStepMode,               // 第二顶点槽按实例推进。
-        binding_types::{sampler, texture_2d, uniform_buffer}, // 以Bevy类型安全辅助函数声明group3。
+        binding_types::{sampler, storage_buffer_read_only_sized, texture_2d, uniform_buffer},
     },
 };
 
@@ -59,17 +59,20 @@ pub(super) fn init_gpu_grass_pipeline(
 ) {
     let interaction_layout = BindGroupLayoutDescriptor::new(
         "gpu_grass_interaction_bind_group_layout", // 图形调试器中明确标识草地动态形变输入。
-        &BindGroupLayoutEntries::sequential(
+        &BindGroupLayoutEntries::with_indices(
             ShaderStages::VERTEX | ShaderStages::FRAGMENT, // uniform仅供顶点使用，原草纹理仅供片元使用；统一布局保持单个全局绑定组。
             (
-                uniform_buffer::<GpuBladeInteraction>(false), // binding0为不使用动态offset的全局动态数据。
-                texture_2d(TextureSampleType::Float { filterable: true }), // binding1为自动执行sRGB到线性解码的原草颜色纹理。
-                sampler(SamplerBindingType::Filtering), // binding2复用图片资产的过滤采样器，避免近景纹理锯齿。
-                uniform_buffer::<GpuBladeProfiles>(false), // binding3固定保存普通草、麦田和后续两种内容profile。
-                uniform_buffer::<GpuBladeInteraction>(false), // binding4保存上一完整渲染帧的风场与足迹，供运动矢量重建真实旧姿态。
+                (0, uniform_buffer::<GpuBladeInteraction>(false)),
+                (1, texture_2d(TextureSampleType::Float { filterable: true })),
+                (2, sampler(SamplerBindingType::Filtering)),
+                (3, uniform_buffer::<GpuBladeProfiles>(false)),
+                (4, uniform_buffer::<GpuBladeInteraction>(false)), // 交互历史供预通道重建旧姿态。
+                (103, storage_buffer_read_only_sized(false, None).visibility(ShaderStages::VERTEX)),
+                (104, storage_buffer_read_only_sized(false, None).visibility(ShaderStages::VERTEX)),
+                (105, storage_buffer_read_only_sized(false, None).visibility(ShaderStages::VERTEX)),
             ),
         ),
-    ); // 完成与WGSL group3 binding0至4严格一致的声明式布局。
+    ); // 植被风使用与共享 Mesh 材质一致的三个 binding。
     commands.insert_resource(GpuBladePipeline {
         shader: GPU_GRASS_DRAW_SHADER_HANDLE.clone(), // 使用插件构建阶段注册的内置 WGSL 句柄。
         mesh_pipeline: mesh_pipeline.clone(),         // 保留Bevy 0.19当前视图和网格绑定约定。

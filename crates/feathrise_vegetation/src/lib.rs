@@ -11,6 +11,9 @@ mod layout; // 事件触发脏块重算、暂存布局和原子版本切换。
 mod messages; // 布局变更请求和近场代理进出消息。
 mod near_field; // 与 GPU 候选同种子的近场代理差分发布。
 
+#[cfg(feature = "wind")]
+pub mod wind; // 叶片和 PBR Mesh 共用的天气风与盒状局部风场。
+
 #[cfg(feature = "blade")]
 pub mod blade; // GPU叶片实现已迁入公共库，专业API保留独立命名空间。
 #[cfg(feature = "blade")]

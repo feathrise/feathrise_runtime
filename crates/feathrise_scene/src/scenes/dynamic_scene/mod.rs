@@ -321,7 +321,6 @@ impl Plugin for DynamicScenePlugin {
                 PostUpdate,
                 (
                     mesh_profiles::collect_dynamic_mesh_profiles, // 返回菜单仍结清无人持有的真实加载。
-                    mesh_profiles::update_dynamic_mesh_profile_wind.run_if(in_state(ScenePhase::Active)),
                 ).chain().before(TransformSystems::Propagate),
             )
             .add_resident_systems(

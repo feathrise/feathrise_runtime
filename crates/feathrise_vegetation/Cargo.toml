@@ -16,6 +16,7 @@ categories = ["game-development", "algorithms", "graphics", "rendering"]
 [features]
 default = []
 blade = [
+    "wind",
     "dep:wgpu",
     "bevy/bevy_asset",
     "bevy/bevy_camera",
@@ -27,6 +28,7 @@ blade = [
     "bevy/bevy_render",
     "bevy/bevy_shader",
 ]
+wind = ["bevy/bevy_asset", "bevy/bevy_render", "bevy/bevy_shader", "bevy/multi_threaded"]
 pbr-monitor = [
     "bevy/bevy_asset",
     "bevy/bevy_camera",

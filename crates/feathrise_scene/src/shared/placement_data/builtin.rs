@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use avian3d::prelude::{Collider, ColliderDisabled, RigidBodyDisabled};
 use bevy::{asset::{AssetId, RenderAssetUsages}, camera::primitives::{Aabb, MeshAabb}, mesh::{Indices, MeshVertexAttribute, PrimitiveTopology}, prelude::*, render::render_resource::VertexFormat};
-use feathrise_scene_content::{EditableMeshGeometry, ScenePlacementAssetTarget, EDITABLE_CUBOID_TRIANGLES};
+use feathrise_scene_content::{EditableMeshGeometry, LocalWindZone, ScenePlacementAssetTarget, EDITABLE_CUBOID_TRIANGLES};
 
 use super::{ScenePlacementInstance, ScenePlacementPrimitiveVisual};
 use super::components::{BuiltinPlacementVisual, BuiltinPlacementVisualRoot};
@@ -106,7 +106,7 @@ fn parameter_cuboid_uv0(geometry: &EditableMeshGeometry) -> Vec<[f32; 2]> {
     }).collect()
 }
 
-/// 为内置目标创建或更新唯一可视子节点；返回false表示调用方仍需处理外部GLB目标。
+/// 为内置目标安装根组件或更新唯一可视子节点；外部 GLB 目标返回 false。
 ///
 /// 根必须先持有匹配的ScenePlacementInstance。正式候选的所有内置碰撞归隐藏容器的禁用静态刚体，
 /// F12独立预览则由调用方在当前根安装Static刚体；本入口绝不擅自激活玩法碰撞。
@@ -115,8 +115,14 @@ pub fn spawn_builtin_placement_visual(
     root: Entity,
     target: ScenePlacementAssetTarget,
 ) -> bool {
+    if let ScenePlacementAssetTarget::WindZone { zone } = &target {
+        // 预览和正式摆放在同一根持有采样参数，变换和显隐沿用摆放生命周期。
+        commands.entity(root).remove::<(PointLight, SpotLight, RectLight)>().insert(LocalWindZone::from(*zone));
+        return true;
+    }
     if let Some((color, intensity, range, shape)) = local_light_visual(&target) {
         let mut light = commands.entity(root);
+        light.remove::<LocalWindZone>();
         // 同一摆放根可原位更新参数，切换类型时只保留一个实际渲染组件。
         match shape {
             LocalLightShape::Point => {
@@ -178,6 +184,10 @@ struct BuiltinVisualSource(ScenePlacementAssetTarget);
 pub fn builtin_placement_visual_ready(world: &World, root: Entity) -> bool {
     let Some(instance) = world.get::<ScenePlacementInstance>(root) else { return false; };
     let target = instance.asset_target();
+    if let ScenePlacementAssetTarget::WindZone { zone } = &target {
+        return (instance.is_active() || instance.is_pending())
+            && world.get::<LocalWindZone>(root) == Some(&LocalWindZone::from(*zone));
+    }
     if let Some((color, intensity, range, shape)) = local_light_visual(&target) {
         let optics = (color, intensity, range);
         return (instance.is_active() || instance.is_pending()) && match shape {
@@ -342,6 +352,26 @@ mod tests {
         assert!(builtin_placement_visual_ready(&world, root));
 
         world.get_mut::<RectLight>(root).unwrap().width = 1.0;
+        assert!(!builtin_placement_visual_ready(&world, root));
+        install(&mut world, root, target);
+        assert!(builtin_placement_visual_ready(&world, root));
+    }
+
+    #[test]
+    fn wind_zone_ready_tracks_the_parameters_on_the_placement_root() {
+        let mut world = World::new();
+        let target = ScenePlacementAssetTarget::from_wind_zone(0.75, 1.5).unwrap();
+        let root = spawn_root(&mut world, target.clone());
+        install(&mut world, root, target.clone());
+
+        assert_eq!(world.get::<LocalWindZone>(root), Some(&LocalWindZone {
+            strength: 0.75,
+            edge_fade: 1.5,
+        }));
+        assert!(world.get::<Collider>(root).is_none() && world.get::<Mesh3d>(root).is_none());
+        assert!(builtin_placement_visual_ready(&world, root));
+
+        world.get_mut::<LocalWindZone>(root).unwrap().strength = 0.25;
         assert!(!builtin_placement_visual_ready(&world, root));
         install(&mut world, root, target);
         assert!(builtin_placement_visual_ready(&world, root));

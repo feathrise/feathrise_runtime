@@ -38,6 +38,8 @@ mod loaders; // 接管场景复合JSON和水域原始R8加载器。
 mod placement_glb; // Blender 和 Feathrise 共享同一个摆放源。
 mod local_light;
 pub use local_light::{LocalLightParameters, RectLightParameters, SceneLocalLight};
+mod local_wind;
+pub use local_wind::{LocalWindZone, SceneLocalWindZone};
 pub use placement_glb::{read_scene_placements, write_scene_placements_glb};
 mod paint_surface; // 模型和地形共用种植目标；稀疏模型密度不依赖编辑器或碰撞。
 pub use paint_surface::{SurfaceTarget, ModelSurfaceAnchor, ModelSurfaceVegetation, ModelSurfaceVegetationSample};

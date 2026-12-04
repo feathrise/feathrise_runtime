@@ -1,16 +1,9 @@
-//! 动态场景正式Mesh profile的按需串行加载、登记、风更新与离场释放。
+//! 动态场景正式Mesh profile的按需串行加载、登记与离场释放。
 
 use feathrise_scene_core::residency::{InstanceRes, InstanceResMut}; // 每个子场景借用独立状态，父图保留原资源。
 use bevy::{diagnostic::FrameCount, prelude::*};
-use feathrise_environment::mesh_wind::{
-    TreeWindMaterial,
-    TreeWindNoiseTexture,
-    update_tree_wind_material_with_phase, // 目录Mesh沿用同一相位补偿。
-};
+use feathrise_environment::mesh_wind::{TreeWindMaterial, TreeWindNoiseTexture};
 use feathrise_environment::vegetation::VegetationMeshBillboardMaterial;
-use feathrise_environment::vegetation::blade::{
-    GPU_GRASS_MAX_WIND_TIP_STRENGTH, GpuBladeInteraction,
-};
 use feathrise_environment::vegetation::{VegetationMeshPrototypeRegistry, VegetationPrototypeId};
 use feathrise_scene_content::{VegetationPresetRegistry, VegetationPresetRuntime};
 
@@ -119,25 +112,6 @@ pub(in crate::scenes::dynamic_scene) fn drive_dynamic_mesh_profiles(
         status.detail = cache.current_generic.as_ref().map_or_else(
             || "正在等待共享Mesh预设加载槽".to_owned(),
             |load| format!("正在按需加载通用Mesh预设{}", load.preset_id));
-    }
-}
-
-/// 父世界统一更新一次，所有网格共享同一风绑定，不重复更新也不漏独立网格。
-pub(in crate::scenes::dynamic_scene) fn update_dynamic_mesh_profile_wind(
-    interaction: Res<GpuBladeInteraction>,
-    cache: Res<DynamicMeshProfileCache>,
-    mut materials: ResMut<Assets<TreeWindMaterial>>,
-) {
-    let strength = (interaction.wind_tip_strength() / GPU_GRASS_MAX_WIND_TIP_STRENGTH).clamp(0.0, 1.0);
-    for (_, built) in cache.entries.values().filter_map(|entry| entry.loaded.as_ref()) {
-        for binding in &built.wind {
-            if let Some(mut material) = materials.get_mut(&binding.handle) {
-                update_tree_wind_material_with_phase(&mut material, binding.lod, binding.part,
-                    interaction.wind_direction(), strength * binding.strength_scale,
-                    interaction.wind_speed() * binding.frequency_scale,
-                    interaction.wind_phase_offset() * binding.frequency_scale);
-            }
-        }
     }
 }
 
