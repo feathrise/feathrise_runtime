@@ -9,7 +9,9 @@ use serde::Deserialize;
 use std::{collections::HashMap, io::{Error, ErrorKind}, sync::{Arc, atomic::{AtomicU64, Ordering}}};
 
 mod gltf_tracks;
+mod material;
 mod regions;
+pub use material::{SCENE_MOTION_MATERIAL_TRACKS_EXTRA, SceneMotionKey, SceneMotionMaterialTrack, SceneMotionMaterialTracks, SceneMotionMaterialSample};
 pub use regions::{MotionRegion, MotionRegionAction};
 
 const FILE_NAME: &str = "motion.scene_motion.json";
@@ -136,7 +138,7 @@ fn vec3<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec3, D::Er
     <[f32; 3]>::deserialize(deserializer).map(Vec3::from_array)
 }
 
-// 保留 SDK 之前对旧运动记录的只读反序列化。场景 GLB 的轨道仅从标准通道生成。
+// 保留 SDK 之前对旧运动记录的只读反序列化。GLB 变换通道和材质 extras 在同一次加载中装配。
 impl<'de> Deserialize<'de> for SceneMotionTrack {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let track = LegacyMotion::deserialize(deserializer)?;
@@ -145,9 +147,28 @@ impl<'de> Deserialize<'de> for SceneMotionTrack {
 }
 
 impl SceneMotionTrack {
+    pub fn has_transform(&self) -> bool {
+        match &self.curves {
+            Curves::Gltf(track) => track.has_transform(),
+            Curves::Legacy(_) => true,
+        }
+    }
+
+    pub fn has_material(&self) -> bool {
+        matches!(&self.curves, Curves::Gltf(track) if track.has_material())
+    }
+
+    pub fn sample_material(&self, seconds: f64) -> SceneMotionMaterialSample {
+        match &self.curves {
+            Curves::Gltf(track) => track.sample_material(seconds),
+            Curves::Legacy(_) => SceneMotionMaterialSample::default(),
+        }
+    }
+
     pub fn collider_for(&self, record: &crate::ScenePlacementRecord) -> Option<SceneMotionCollider> {
         use crate::ScenePlacementAssetTarget::*;
         if matches!(self.curves, Curves::Legacy(_)) { return self.collider; }
+        if !self.has_transform() { return None; }
         match &record.asset_target {
             Cuboid { size_mm, collision: true, .. } => self.collider.or_else(|| Some(SceneMotionCollider {
                 center: Vec3::ZERO,

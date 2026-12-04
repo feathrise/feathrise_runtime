@@ -54,7 +54,7 @@ pub(super) fn request(world: &mut World, root: Entity, mut request: Request) {
     if !matches_request(world, root, &request.target) {
         return; // 旧命令不能触碰已经移除、退役或更换来源的根。
     }
-    request.collision &= world.get::<super::super::motion::MotionPlatform>(root).is_none();
+    request.collision &= world.get::<super::super::motion::MotionPlatform>(root).is_none_or(|platform| !platform.kinematic);
     world.init_resource::<Preparation>();
     let large = needs_worker(&request.geometry);
     if large && builtin_placement_visual_ready(world, root) {
@@ -278,7 +278,7 @@ fn finish(world: &mut World, root: Entity, request: Request, result: Result<Prep
         if hidden { child.insert(ColliderDisabled); } // 结果准备期间发生的显隐操作优先。
     }
     let visual = child.id();
-    world.entity_mut(root).insert(BuiltinPlacementVisualRoot(visual));
+    world.entity_mut(root).insert(BuiltinPlacementVisualRoot(visual, None));
     publish(world, root, Ok(()));
 }
 

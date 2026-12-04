@@ -140,7 +140,7 @@ pub use shared::large_scene::{
 pub use shared::placement_data::{
     ATTRIBUTE_AUTHORING_WIRE, DeferredTerrainPreviewCollider, ScenePlacementInstance, ScenePlacementPrimitiveVisual,
     BuiltinVisualPrepared, builtin_placement_visual_ready, editable_cuboid_mesh, editable_mesh_mesh, spawn_builtin_placement_visual, set_builtin_collision_layer, set_builtin_placement_collision_enabled, set_builtin_placement_collision_enabled_world, set_builtin_placement_batch_enabled, set_builtin_placement_batch_enabled_world,
-    SceneMotionAction, SceneMotionCommand, SceneMotionDirection, SceneMotionFinished, SceneMotionTriggerHit, SceneMotionTriggerTrace,
+    SceneMotionAction, SceneMotionCommand, SceneMotionDirection, SceneMotionFinished, SceneMotionMaterialOverrides, SceneMotionTriggerHit, SceneMotionTriggerTrace,
     sample_placement_clip,
     ScenePlacementRebuildRequest, ScenePlacementRuntimePhase, ScenePlacementRuntimeStatus,
     ScenePlacementWaterEvidence, PlacementPendingInstance, TerrainMeshUpload,

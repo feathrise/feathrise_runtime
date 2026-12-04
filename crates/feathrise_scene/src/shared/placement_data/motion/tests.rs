@@ -326,8 +326,9 @@ fn use_motion_clips(world: &mut World, scene: &SceneId, clips: Arc<SceneMotionCl
         let origin = Transform::from_xyz(0.0, 1.0, z);
         let entity = world.spawn((origin, ChildOf(root), ScenePlacementInstance::new_pending(scene, &record, gate.clone()))).id();
         if let Some(owner) = owner { world.entity_mut(entity).insert(SceneInstanceOwner(owner)); }
-        let motion = PlacementMotion::Glb(clips.placement(id).unwrap().clone());
-        spawn(&mut world.commands().entity(entity), origin, &record, motion);
+        if let Some(tracks) = clips.placement(id) {
+            spawn(&mut world.commands().entity(entity), origin, &record, PlacementMotion::Glb(tracks.clone()));
+        }
         entity
     });
     let state = ScenePlacementRuntimeState {
@@ -345,6 +346,73 @@ fn use_motion_clips(world: &mut World, scene: &SceneId, clips: Arc<SceneMotionCl
     }
     world.flush();
     objects
+}
+
+#[test]
+fn material_clip_uses_instance_material_and_keeps_static_collision() {
+    use bevy::gltf::gltf::binary::Glb;
+    use feathrise_scene_content::{ScenePlacementsAsset, write_scene_placements_glb};
+    use super::super::components::BuiltinPlacementVisualRoot;
+
+    let scene = SceneId::parse("SCENE-motion").unwrap();
+    let target = ScenePlacementAssetTarget::DEFAULT_CUBOID;
+    let record: ScenePlacementRecord = serde_json::from_value(json!({
+        "id":"door", "translation":[0,1,0], "yaw_degrees":0, "scale":[1,1,1], "asset_target":target,
+    })).unwrap();
+    let placements = ScenePlacementsAsset { scene_id: scene.clone(), placements: vec![record], ..default() };
+    let bytes = write_scene_placements_glb(&placements, "scene.glb", None).unwrap();
+    let glb = Glb::from_slice(&bytes).unwrap();
+    let mut document: Value = serde_json::from_slice(&glb.json).unwrap();
+    let root = &mut document["nodes"][0]["extras"];
+    root["feathrise_scene_animation"] = json!(true);
+    root["feathrise_scene_animation_draft"] = json!({
+        "id":"finish", "name":"材质切换", "duration_seconds":1.0, "playback":"once", "auto_play":false,
+        "feathrise_material_tracks":{"door":{
+            "color":[{"time":0.0,"value":[1.0,0.0,0.0]},{"time":1.0,"value":[0.0,0.0,1.0]}],
+            "roughness":[{"time":0.0,"value":[0.25,0.0,0.0]},{"time":1.0,"value":[0.75,0.0,0.0]}],
+        }},
+    });
+    let (mut app, motion) = motion_app(document, glb.bin.unwrap().into_owned());
+    let clips = app.world().resource::<Assets<SceneMotionAsset>>().get(&motion).unwrap().clips.clone();
+    let track = clips.placement("door").unwrap()[0].track.as_ref();
+    assert!(!track.has_transform());
+    assert_eq!(track.sample_material(0.5), SceneMotionMaterialSample { color: Some([0.5, 0.0, 0.5]), roughness: Some(0.5) });
+    let [object, sibling] = use_motion_clips(app.world_mut(), &scene, clips, None);
+    let world = app.world_mut();
+    for root in [object, sibling] {
+        assert!(builtin::spawn_builtin_placement_visual(&mut world.commands(), root, target.clone()));
+    }
+    world.flush();
+    let [visual, sibling_visual] = [object, sibling].map(|root| world.get::<BuiltinPlacementVisualRoot>(root).unwrap().0);
+    let material = world.get::<MeshMaterial3d<StandardMaterial>>(visual).unwrap().0.clone();
+    assert_eq!(world.get::<MeshMaterial3d<StandardMaterial>>(sibling_visual).unwrap().0, material);
+    assert!(world.get::<RigidBody>(object).is_none());
+    assert!(world.get::<Collider>(visual).is_some());
+    assert!(builtin::builtin_placement_visual_ready(world, object));
+    // 工程可独立控制根实体的物理状态，材质片段仍可播放。
+    world.entity_mut(object).insert((RigidBody::Static, RigidBodyDisabled));
+
+    let instance = SceneInstancePath::root(scene);
+    app.world_mut().write_message(SceneMotionCommand { instance: instance.clone(), clip_id: "finish".into(), action: SceneMotionAction::Play });
+    for _ in 0..70 { app.update(); }
+    let world = app.world();
+    let animated = world.get::<MeshMaterial3d<StandardMaterial>>(visual).unwrap().0.clone();
+    assert_ne!(animated, material);
+    let assets = world.resource::<Assets<StandardMaterial>>();
+    assert_eq!(assets.get(&animated).unwrap().base_color, Color::srgb(0.0, 0.0, 1.0));
+    assert_eq!(assets.get(&animated).unwrap().perceptual_roughness, 0.75);
+    assert_eq!(world.get::<MeshMaterial3d<StandardMaterial>>(sibling_visual).unwrap().0, material);
+    assert_eq!(world.get::<Transform>(object).unwrap().translation, Vec3::Y);
+    assert_eq!(world.resource::<FinishedClips>().0.len(), 1);
+
+    app.world_mut().write_message(SceneMotionCommand { instance, clip_id: "finish".into(), action: SceneMotionAction::Stop });
+    for _ in 0..3 { app.update(); }
+    let world = app.world();
+    assert_eq!(world.get::<MeshMaterial3d<StandardMaterial>>(visual).unwrap().0, animated);
+    let assets = world.resource::<Assets<StandardMaterial>>();
+    assert_eq!(assets.get(&animated).unwrap().base_color, Color::srgb(1.0, 0.0, 0.0));
+    assert_eq!(assets.get(&animated).unwrap().perceptual_roughness, 0.25);
+    assert!(world.get::<Collider>(visual).is_some());
 }
 
 #[test]

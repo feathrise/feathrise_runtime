@@ -106,7 +106,8 @@ pub use mesh_extrusion::{extruded_placement_record, extrusion_normal};
 pub use placement_editor::*;
 pub use scene_motion::{
     MotionRegionAction, SceneMotionAsset, SceneMotionClip, SceneMotionClips, SceneMotionPlacementTrack, SceneMotionPlayback,
-    SceneMotionPreviewSource, SceneMotionTrack,
+    SceneMotionPreviewSource, SceneMotionTrack, SCENE_MOTION_MATERIAL_TRACKS_EXTRA,
+    SceneMotionKey, SceneMotionMaterialTrack, SceneMotionMaterialTracks, SceneMotionMaterialSample,
 };
 pub use placement_water::*; // F12作者工具与正式运行时共享同一网格水体类别、参数和校验边界。
 pub use resources::*; // 消费者通过注册表查找私有资产句柄。

@@ -212,7 +212,7 @@ pub fn builtin_placement_visual_ready(world: &World, root: Entity) -> bool {
         _ => return false,
     };
     // 作者编辑交接要认领当前摆放自己的碰撞，运动轨道使用独立的盒。
-    let collision_ready = world.get::<super::motion::MotionPlatform>(root).map_or_else(
+    let collision_ready = world.get::<super::motion::MotionPlatform>(root).filter(|platform| platform.kinematic).map_or_else(
         || !collision || world.get::<Collider>(visual).is_some(),
         |platform| platform.collider_ready(world, root),
     );

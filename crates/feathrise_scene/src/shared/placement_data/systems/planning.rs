@@ -383,17 +383,20 @@ pub(super) fn advance_planning_bound(
         }
         let motion = if let Some(clips) = &planning.motion_clips {
             clips.placement(&record.id).and_then(|tracks| {
-                let first = &tracks.first()?.track;
+                let motion = PlacementMotion::Glb(tracks.clone());
                 let needs_collider = record.asset_target.has_gltf_collision()
                     || matches!(&record.asset_target, ScenePlacementAssetTarget::EditableCuboid { collision: true, .. }
                         | ScenePlacementAssetTarget::EditableMesh { collision: true, .. });
-                (independent && (automatic.is_some() || !needs_collider || first.collider_for(record).is_some()))
-                    .then(|| PlacementMotion::Glb(tracks.clone()))
+                // 材质片段沿用静态碰撞。仅有被外部工具保留的旧配方标记时，以正式摆放类型为准。
+                let available = motion.transform_track().map_or(record.asset_target.is_builtin_mesh(), |first| {
+                    automatic.is_some_and(|track| track.has_transform()) || !needs_collider || first.collider_for(record).is_some()
+                });
+                (independent && available).then_some(motion)
             })
         } else {
             automatic.cloned().map(PlacementMotion::Legacy)
         };
-        if let Some(track) = motion.as_ref().map(PlacementMotion::first_track) {
+        if let Some(track) = motion.as_ref().and_then(PlacementMotion::transform_track) {
             // 普通对象的绑定只提供已解析底姿；位置通道在播放时仍是场景轴绝对位置。
             if !track.compatible_origin(current.transform.translation)
                 || track.collider_for(record).is_some_and(|shape| !(shape.center / current.transform.scale).is_finite())

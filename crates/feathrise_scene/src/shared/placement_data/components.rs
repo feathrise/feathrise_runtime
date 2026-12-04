@@ -8,7 +8,7 @@ use std::sync::{
 use bevy::prelude::*;
 use crate::shared::authoring_version::AuthoringVersion; // 作者重施和正式批次采用是两个独立身份。
 use feathrise_scene_content::{
-    SceneId, ScenePlacementAssetTarget, ScenePlacementRecord, ScenePlacementWaterSurface,
+    SceneId, SceneMotionMaterialSample, ScenePlacementAssetTarget, ScenePlacementRecord, ScenePlacementWaterSurface,
 }; // 根冻结场景、文件内目标与完整作者记录的非水结构证据，水数组由当前覆盖组件共同证明。
 
 /// 共享批次门的内部状态；数值只写入同一`AtomicU8`，不得持久化或跨进程解释。
@@ -485,8 +485,14 @@ pub(super) struct BuiltinPlacementVisual;
 
 /// 正式根和作者预览共用单子节点地址，附加作者子树再宽也不扫描Children。
 /// 地址使用前仍须核验可视标记和真实ChildOf，失效或被重挂的节点不再属于原根。
-#[derive(Component, Clone, Copy)]
-pub(super) struct BuiltinPlacementVisualRoot(pub(super) Entity);
+#[derive(Component)]
+pub(super) struct BuiltinPlacementVisualRoot(pub(super) Entity, pub(super) Option<Box<AnimatedBuiltinMaterial>>);
+
+pub(super) struct AnimatedBuiltinMaterial {
+    pub(super) source: Handle<StandardMaterial>,
+    pub(super) animated: Handle<StandardMaterial>,
+    pub(super) sampled: SceneMotionMaterialSample,
+}
 
 /// 当前完整JSON修订的隐藏候选根。
 #[derive(Component)]

@@ -9,7 +9,7 @@ use bevy::{
 use serde::Deserialize;
 use std::{collections::HashMap, fmt::Debug, sync::Arc};
 
-use super::{Curves, SceneMotionClip, SceneMotionClips, SceneMotionCollider, SceneMotionPlayback as Playback, SceneMotionTrack};
+use super::{Curves, SceneMotionClip, SceneMotionClips, SceneMotionCollider, SceneMotionMaterialSample, SceneMotionMaterialTrack, SceneMotionMaterialTracks, SceneMotionPlayback as Playback, SceneMotionTrack};
 use crate::{MAX_SCENE_PLACEMENT_SCALE, MIN_SCENE_PLACEMENT_SCALE};
 
 trait MotionCurve<T>: Curve<T> + Debug + Send + Sync {}
@@ -21,16 +21,31 @@ pub(super) struct ObjectCurves {
     translation: Option<Channel<Vec3>>,
     rotation: Option<Channel<Quat>>,
     scale: Option<Channel<Vec3>>,
+    material: SceneMotionMaterialTrack,
     duration: f64,
     playback: Playback,
 }
 
 impl ObjectCurves {
-    pub(super) fn sample(&self, elapsed: f64, origin: Transform) -> Transform {
-        let time = match self.playback {
+    pub(super) fn has_transform(&self) -> bool {
+        self.translation.is_some() || self.rotation.is_some() || self.scale.is_some()
+    }
+
+    pub(super) fn has_material(&self) -> bool { !self.material.is_empty() }
+
+    pub(super) fn sample_material(&self, elapsed: f64) -> SceneMotionMaterialSample {
+        self.material.sample(self.time(elapsed))
+    }
+
+    fn time(&self, elapsed: f64) -> f64 {
+        match self.playback {
             Playback::PingPong => elapsed.min(2.0 * self.duration - elapsed),
             _ => elapsed,
-        } as f32;
+        }
+    }
+
+    pub(super) fn sample(&self, elapsed: f64, origin: Transform) -> Transform {
+        let time = self.time(elapsed) as f32;
         let scale = self.scale.as_ref().map_or(origin.scale, |curve| {
             let value = curve.sample_clamped(time);
             // 三次曲线切线可越出有效范围。避免瞬时退化为零厚度或翻面碰撞。
@@ -69,6 +84,27 @@ struct ClipExtras {
     feathrise_autoplay: bool,
     #[serde(default)]
     feathrise_motion_triggers: Vec<super::MotionRegion>,
+    #[serde(default)]
+    feathrise_material_tracks: SceneMotionMaterialTracks,
+}
+
+#[derive(Deserialize, Default)]
+struct DraftExtras {
+    feathrise_scene_animation_draft: Option<DraftClip>,
+    feathrise_scene_animation_drafts: Option<Vec<DraftClip>>,
+}
+
+#[derive(Deserialize)]
+struct DraftClip {
+    id: Option<String>,
+    name: String,
+    duration_seconds: f64,
+    playback: Playback,
+    auto_play: bool,
+    #[serde(default)]
+    regions: Vec<super::MotionRegion>,
+    #[serde(default)]
+    feathrise_material_tracks: SceneMotionMaterialTracks,
 }
 
 #[derive(Deserialize, Default)]
@@ -78,6 +114,13 @@ struct NodeExtras {
     feathrise_scene_id: Option<String>,
     #[serde(default)]
     feathrise_scene_animation: bool,
+    #[serde(default, deserialize_with = "has_field")]
+    feathrise_builtin: bool,
+}
+
+fn has_field<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    // 配方可能包含大型作者网格。本处只需要识别支持材质属性的摆放。
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 fn extras<T: Default + for<'de> Deserialize<'de>>(value: &gltf::json::Extras) -> Result<T, String> {
@@ -92,16 +135,26 @@ pub(super) fn read(file: &gltf::Gltf) -> Result<(SceneMotionClips, bool), String
     let Some(scene) = file.default_scene().or_else(|| file.scenes().next()) else {
         return Ok((SceneMotionClips::default(), false));
     };
-    let authoritative = scene.nodes().any(|node| {
+    let marker = scene.nodes().find(|node| {
         node.extras().as_ref().is_some_and(|raw| raw.get().contains("\"feathrise_scene_animation\""))
             && extras::<NodeExtras>(node.extras()).is_ok_and(|extra| {
                 extra.feathrise_scene_id.is_some() && extra.feathrise_scene_animation
             })
     });
-    if file.animations().next().is_none() {
+    let authoritative = marker.is_some();
+    let mut drafts = Vec::new();
+    if let Some(node) = marker.filter(|node| node.extras().as_ref().is_some_and(|raw| {
+        raw.get().contains(super::SCENE_MOTION_MATERIAL_TRACKS_EXTRA)
+    })) {
+        let extra = extras::<DraftExtras>(node.extras())?;
+        drafts = extra.feathrise_scene_animation_drafts
+            .unwrap_or_else(|| extra.feathrise_scene_animation_draft.into_iter().collect());
+    }
+    if file.animations().next().is_none() && drafts.is_empty() {
         return Ok((SceneMotionClips::default(), authoritative));
     }
     let mut bindings = HashMap::new();
+    let mut material_nodes = HashMap::new();
     let mut visit: Vec<_> = scene.nodes().collect();
     let mut visited = std::collections::HashSet::new();
     while let Some(node) = visit.pop() {
@@ -111,6 +164,9 @@ pub(super) fn read(file: &gltf::Gltf) -> Result<(SceneMotionClips, bool), String
         if let Some(id) = crate::placement_glb::placement_node_id(
             extra.feathrise_id.as_deref(), node.name(), node.mesh().is_some(),
         ) {
+            if extra.feathrise_builtin && node.mesh().is_some() {
+                material_nodes.insert(id.clone(), node.index());
+            }
             bindings.insert(node.index(), (id, extra.feathrise_motion_collider));
         }
     }
@@ -124,14 +180,22 @@ pub(super) fn read(file: &gltf::Gltf) -> Result<(SceneMotionClips, bool), String
     for animation in file.animations() {
         let extra = extras::<ClipExtras>(animation.extras())?;
         if extra.feathrise_scene_animation {
-            clips.push(read_clip(file, animation, extra, &bindings)?);
+            clips.push(read_clip(file, animation, extra, &bindings, &material_nodes)?);
         } else if !authoritative && fallback.is_none() && animation.channels().any(relevant) {
             fallback = Some((animation, extra));
         }
     }
     // 无场景作者标记的 Blender 文件继续选择第一个相容片段。旧显式删除标记仍压住旧旁档。
     if clips.is_empty() && let Some((animation, extra)) = fallback {
-        clips.push(read_clip(file, animation, extra, &bindings)?);
+        clips.push(read_clip(file, animation, extra, &bindings, &material_nodes)?);
+    }
+    for (index, draft) in drafts.into_iter().enumerate() {
+        if draft.feathrise_material_tracks.is_empty() { continue; }
+        let id = draft.id.unwrap_or_else(|| format!("scene-draft-{index}"));
+        let clip = SceneMotionClip { id, name: draft.name, duration: draft.duration_seconds, playback: draft.playback,
+            auto_play: draft.auto_play, regions: draft.regions, tracks: HashMap::new() };
+        let clip = compile_clip(clip, HashMap::new(), draft.feathrise_material_tracks, &bindings, &material_nodes)?;
+        if !clip.tracks.is_empty() { clips.push(clip); }
     }
     let authoritative = authoritative || !clips.is_empty();
     Ok((SceneMotionClips::from_clips(clips)?, authoritative))
@@ -139,10 +203,10 @@ pub(super) fn read(file: &gltf::Gltf) -> Result<(SceneMotionClips, bool), String
 
 fn read_clip(
     file: &gltf::Gltf, animation: gltf::Animation<'_>, extra: ClipExtras, bindings: &Bindings,
+    material_nodes: &HashMap<String, usize>,
 ) -> Result<SceneMotionClip, String> {
     // 兼容 ID 必须使用 glTF 的绝对片段索引，与显示顺序、名称及未标记外部片段无关。
     let id = extra.feathrise_clip_id.unwrap_or_else(|| format!("scene-clip-{}", animation.index()));
-    if id.trim().is_empty() { return Err("场景 GLB 的动画片段 ID 为空".into()); }
     let name = animation.name().unwrap_or(&id).to_owned();
     let mut tracks = HashMap::<usize, ObjectCurves>::new();
     let mut duration = extra.feathrise_duration.unwrap_or(0.0);
@@ -185,24 +249,45 @@ fn read_clip(
             _ => return Err("场景 GLB 中同一个对象的动画属性重复或无效".into()),
         }
     }
+    let clip = SceneMotionClip { id, name, duration, playback: extra.feathrise_playback,
+        auto_play: extra.feathrise_autoplay, regions: extra.feathrise_motion_triggers, tracks: HashMap::new() };
+    compile_clip(clip, tracks, extra.feathrise_material_tracks, bindings, material_nodes)
+}
+
+fn compile_clip(
+    mut clip: SceneMotionClip, mut tracks: HashMap<usize, ObjectCurves>, materials: SceneMotionMaterialTracks,
+    bindings: &Bindings, material_nodes: &HashMap<String, usize>,
+) -> Result<SceneMotionClip, String> {
+    if clip.id.trim().is_empty() { return Err("场景 GLB 的动画片段 ID 为空".into()); }
+    if !clip.duration.is_finite() || clip.duration < 0.0 || clip.duration > f64::from(f32::MAX) {
+        return Err("场景 GLB 的动画时长无效".into());
+    }
+    for (id, material) in materials {
+        let Some(&node) = material_nodes.get(&id) else { continue; };
+        if material.is_empty() { continue; }
+        material.validate()?;
+        clip.duration = clip.duration.max(f64::from(material.end_seconds()));
+        tracks.entry(node).or_default().material = material;
+    }
     let mut compiled = HashMap::with_capacity(tracks.len());
     for (node, mut curves) in tracks {
-        curves.duration = duration;
-        curves.playback = extra.feathrise_playback; // 同一场景动作的对象共用时间长度和播放方向。
+        curves.duration = clip.duration;
+        curves.playback = clip.playback; // 同一场景动作的对象共用时间长度和播放方向。
         let (placement_id, collider) = &bindings[&node];
+        let collider = curves.has_transform().then_some(*collider).flatten();
         if collider.is_some_and(|shape| !shape.center.is_finite()
             || !(shape.half_extents * 2.0).is_finite() || shape.half_extents.min_element() <= 0.0)
         {
             return Err(format!("对象 {placement_id} 的动画碰撞盒无效"));
         }
         if compiled.insert(placement_id.clone(), Arc::new(SceneMotionTrack {
-            curves: Curves::Gltf(curves), collider: *collider,
+            curves: Curves::Gltf(curves), collider,
         })).is_some() {
-            return Err(format!("场景动画片段 {id} 的摆放目标 {placement_id} 重复"));
+            return Err(format!("场景动画片段 {} 的摆放目标 {placement_id} 重复", clip.id));
         }
     }
-    Ok(SceneMotionClip { id, name, duration, playback: extra.feathrise_playback,
-        auto_play: extra.feathrise_autoplay, regions: extra.feathrise_motion_triggers, tracks: compiled })
+    clip.tracks = compiled;
+    Ok(clip)
 }
 
 fn scale_min() -> Vec3 { Vec3::splat(MIN_SCENE_PLACEMENT_SCALE) }
