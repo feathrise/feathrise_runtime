@@ -43,7 +43,9 @@ The shared settings library takes runtime inputs through `RenderSettings`, `Scen
 
 ## Scene Project Format
 
-The scene catalog is `scenes/catalog.scene_catalog.json` under the primary asset root. Its `scenes` field lists the scenes, and each manifest lives at `scenes/<SceneId>/scene.scene_manifest.json`. The catalog, manifests, and scene-private files use format version 2. Terrain surface data uses format version 3. Entries in a manifest's `subscenes` refer to scenes in the same catalog by `source_scene_id`.
+Look up the scene by `id` in the `scenes` array of `scenes/catalog.scene_catalog.json` under the primary asset root. Each entry's `folder` is relative to that root. Read the manifest at `<folder>/scene.scene_manifest.json`. A manifest's `subscenes` entries refer to scenes in the same catalog by `source_scene_id`.
+
+New scenes set `placements_glb` to `true` and store placements in `<folder>/scene.glb`. If the field is absent or `false`, use `<folder>/placements.scene_placements.json`. The catalog, manifests, legacy placement JSON, and portal, vegetation, water and boundary JSON files use format version 2. Terrain surface JSON uses format version 3.
 
 At the project root, `startup.scene.json` uses format version 2 to store the project identity, revision, and optional `startup_scene_id`. When no startup scene is specified, the runtime uses the first published scene. An empty catalog can start an empty world.
 

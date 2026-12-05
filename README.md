@@ -47,7 +47,9 @@ Feathrise 的 `sdk-source.toml` 为场景工程选择配套源码。历史工程
 
 ## 场景工程格式
 
-主资产根下的目录是 `scenes/catalog.scene_catalog.json`。目录以 `scenes` 列出场景，各清单位于 `scenes/<SceneId>/scene.scene_manifest.json`。目录、清单和场景私有文件用格式 2，地表用格式 3。清单的 `subscenes` 通过 `source_scene_id` 引用同目录内的场景。
+在主资产根的 `scenes/catalog.scene_catalog.json` 中按 `id` 查找 `scenes` 条目。条目的 `folder` 是相对资产根的路径，清单在 `<folder>/scene.scene_manifest.json`。清单的 `subscenes` 通过 `source_scene_id` 引用同一目录表里的场景。
+
+新场景设置 `placements_glb: true`，摆放保存在 `<folder>/scene.glb`。该字段缺省或为 `false` 时，摆放保存在 `<folder>/placements.scene_placements.json`。场景目录、清单、旧摆放 JSON、传送、植被、水域和边界 JSON 使用格式 2，地表 JSON 使用格式 3。
 
 工程根的 `startup.scene.json` 用格式 2 保存工程身份、修订和可选 `startup_scene_id`。未指定启动项时采用首个已发布场景，空目录可以启动空世界。
 
