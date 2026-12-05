@@ -1,4 +1,5 @@
 //! 独立资产以秒计时，坐标属于绑定的场景实例；可选的游戏条件和收尾动作不参与画面取样。
+use crate::SceneAnimationTrack;
 use serde::{Deserialize, Serialize};
 
 pub(crate) fn yes() -> bool {
@@ -146,6 +147,8 @@ pub struct Cinematic {
     pub control_player: bool,
     #[serde(default)]
     pub camera: Vec<CameraKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scene_animations: Vec<SceneAnimationTrack>,
     #[serde(default)]
     pub actors: Vec<MotionTrack>,
     #[serde(default)]
@@ -170,6 +173,7 @@ impl Cinematic {
             control_camera: true,
             control_player: true,
             camera: Vec::new(),
+            scene_animations: Vec::new(),
             actors: Vec::new(),
             objects: Vec::new(),
             dialogue: Vec::new(),

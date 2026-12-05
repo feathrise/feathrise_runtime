@@ -7,7 +7,7 @@ use feathrise_scene::{
     SubsceneActive, SubsceneInstance, SubsceneRuntimeStatus,
 };
 use feathrise_scene_content::{
-    ActiveDynamicScene, SceneId, SceneInstanceGraph, SceneInstanceGraphPhase,
+    ActiveDynamicScene, SceneId, SceneInstanceGraph, SceneInstanceGraphPhase, SceneMotionClip,
 };
 use feathrise_scene_core::{
     cinematic::CinematicActor,
@@ -128,6 +128,26 @@ pub(super) struct Scope {
     pub frame: SceneSourceFrame,
 }
 
+pub(super) fn animation_scope(
+    world: &World,
+    root: Option<&str>,
+    relative: Option<&str>,
+) -> Result<Scope, FrameIssue> {
+    let Some(relative) = relative else {
+        return scope(world, root);
+    };
+    let root = root
+        .or_else(|| {
+            world
+                .get_resource::<ActiveDynamicScene>()?
+                .scene_id
+                .as_ref()
+                .map(SceneId::as_str)
+        })
+        .ok_or(FrameIssue::Waiting)?;
+    scope(world, Some(&format!("{root}/{relative}")))
+}
+
 pub(super) fn scope(world: &World, address: Option<&str>) -> Result<Scope, FrameIssue> {
     let root = world
         .get_resource::<ActiveDynamicScene>()
@@ -206,6 +226,55 @@ pub(super) fn scope(world: &World, address: Option<&str>) -> Result<Scope, Frame
 }
 
 impl Scope {
+    pub fn motion_clip<'w>(
+        &self,
+        world: &'w World,
+        id: &str,
+    ) -> Result<&'w SceneMotionClip, FrameIssue> {
+        if let Some(clips) =
+            feathrise_scene::active_scene_motion_clips(world, self.owner, &self.scene)
+            && let Some(index) = clips.clip_index(id)
+        {
+            return Ok(&clips.clips()[index]);
+        }
+        let target = format!("动画片段 {id}");
+        self.check_placements(world, &target)?;
+        Err(format!("场景 {} 中没有 {target}", self.address()).into())
+    }
+
+    fn address(&self) -> &str {
+        self.instance.as_deref().unwrap_or(self.scene.as_str())
+    }
+
+    fn check_placements(&self, world: &World, target: &str) -> Result<(), FrameIssue> {
+        // 场景启动与摆放候选分别结算，同源实例各自发布就绪。
+        let status = match self.owner {
+            Some(owner) => world
+                .get_resource::<InstanceResourceTable<ScenePlacementRuntimeStatus>>()
+                .and_then(|t| t.values.get(&owner)),
+            None => world.get_resource::<ScenePlacementRuntimeStatus>(),
+        };
+        if let Some(status) = status {
+            if status.scene_id.as_ref() != Some(&self.scene)
+                || matches!(
+                    status.phase,
+                    ScenePlacementRuntimePhase::Waiting | ScenePlacementRuntimePhase::Building
+                )
+            {
+                return Err(FrameIssue::Waiting);
+            }
+            if status.phase == ScenePlacementRuntimePhase::Failed {
+                return Err(format!(
+                    "场景 {} {target} 加载失败：{}",
+                    self.address(),
+                    status.detail
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn target(&self, world: &World, name: &str, actor: bool) -> Result<Entity, FrameIssue> {
         let candidates = if actor {
             // 玩家贯穿同一世界。位于子地图的剧情使用该子地图坐标，仍指向真正的玩家根。
@@ -236,7 +305,7 @@ impl Scope {
                         && world.get::<SceneInstanceOwner>(e).map(|o| o.0) == self.owner))
         });
         let Some(entity) = found.next() else {
-            let address = self.instance.as_deref().unwrap_or(self.scene.as_str());
+            let address = self.address();
             if actor
                 && let Some(gate) =
                     world.get_resource::<feathrise_scene_core::state::SceneStartupGate>()
@@ -249,31 +318,7 @@ impl Scope {
                 }
             }
             if !actor {
-                // 场景启动与摆放候选分别结算；同源的两个实例也各自发布就绪，不能借用根图的状态。
-                let status = match self.owner {
-                    Some(owner) => world
-                        .get_resource::<InstanceResourceTable<ScenePlacementRuntimeStatus>>()
-                        .and_then(|t| t.values.get(&owner)),
-                    None => world.get_resource::<ScenePlacementRuntimeStatus>(),
-                };
-                if let Some(status) = status {
-                    if status.scene_id.as_ref() != Some(&self.scene)
-                        || matches!(
-                            status.phase,
-                            ScenePlacementRuntimePhase::Waiting
-                                | ScenePlacementRuntimePhase::Building
-                        )
-                    {
-                        return Err(FrameIssue::Waiting);
-                    }
-                    if status.phase == ScenePlacementRuntimePhase::Failed {
-                        return Err(format!(
-                            "场景 {address} 摆放 {name} 加载失败：{}",
-                            status.detail
-                        )
-                        .into());
-                    }
-                }
+                self.check_placements(world, &format!("摆放 {name}"))?;
             }
             return Err(format!("场景 {address} 中没有活动目标 {name}").into());
         };

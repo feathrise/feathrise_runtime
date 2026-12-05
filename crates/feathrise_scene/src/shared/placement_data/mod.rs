@@ -10,7 +10,10 @@ pub(crate) mod animation_controller;
 mod builtin; // 内置参数化立方体与编辑器预览共用固定拓扑及弱资产缓存。
 mod motion; // 正式场景位移轨道与角色承托共享同一个运动刚体。
 pub use motion::{SceneMotionAction, SceneMotionCommand, SceneMotionDirection, SceneMotionFinished, SceneMotionMaterialOverrides, SceneMotionTriggerHit, SceneMotionTriggerTrace};
-pub use motion::sample_placement_clip;
+pub use motion::{
+    CinematicMotionMaterialOwner, ScenePlacementMotionSample, active_scene_motion_clips,
+    sample_placement_clip, sample_scene_placement_clip,
+};
 pub use builtin::{ATTRIBUTE_AUTHORING_WIRE, BuiltinVisualPrepared, builtin_placement_visual_ready, editable_cuboid_mesh, editable_mesh_mesh, spawn_builtin_placement_visual, set_builtin_collision_layer, set_builtin_placement_collision_enabled, set_builtin_placement_collision_enabled_world, set_builtin_placement_batch_enabled, set_builtin_placement_batch_enabled_world};
 mod resources; // 热更新脏状态、候选事务与公开诊断。
 #[cfg(feature = "runtime_test_support")]

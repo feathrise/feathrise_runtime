@@ -3,7 +3,8 @@
 use avian3d::prelude::{Physics, PhysicsTime};
 use bevy::{ecs::system::SystemParam, prelude::*};
 use feathrise_scene_content::{
-    SceneId, SceneInstancePath, SceneMotionClip, SceneMotionClips, SceneMotionPlacementTrack, SceneMotionPlayback,
+    SceneId, SceneInstancePath, SceneMotionClip, SceneMotionClips, SceneMotionMaterialSample,
+    SceneMotionPlacementTrack, SceneMotionPlayback, SceneMotionTrack,
 };
 use feathrise_scene_core::{
     input::EditorInputState,
@@ -47,6 +48,32 @@ pub struct SceneMotionFinished {
 
 /// 按导演的绝对秒数采样这一个摆放。它与其他摆放共用数据，但不借用它们的播放头。
 pub fn sample_placement_clip(world: &World, entity: Entity, id: &str, seconds: f32) -> Result<(Transform, Transform), String> {
+    let (clip, track, platform) = placement_clip(world, entity, id)?;
+    let time = f64::from(seconds).clamp(0.0, clip.duration);
+    Ok((platform.origin, track.sample_transform(time, platform.origin)))
+}
+
+/// 当前摆放可由场景播放器驱动的属性。片段没有键控的分量继续使用摆放初始值。
+pub struct ScenePlacementMotionSample {
+    pub pose: Option<Transform>,
+    pub material: Option<SceneMotionMaterialSample>,
+}
+
+/// 全场景片段按导演的已播放秒数取样，沿用固定步的片段循环方式和摆放基准。
+pub fn sample_scene_placement_clip(
+    world: &World, entity: Entity, id: &str, seconds: f32,
+) -> Result<ScenePlacementMotionSample, String> {
+    let (clip, track, platform) = placement_clip(world, entity, id)?;
+    let phase = clip.playback.phase(f64::from(seconds), clip.duration);
+    Ok(ScenePlacementMotionSample {
+        pose: platform.kinematic.then(|| track.sample_transform(phase, platform.origin)),
+        material: platform.animates_material.then(|| track.sample_material(phase)),
+    })
+}
+
+fn placement_clip<'w>(
+    world: &'w World, entity: Entity, id: &str,
+) -> Result<(&'w SceneMotionClip, &'w SceneMotionTrack, &'w super::MotionPlatform), String> {
     let placement = world.get::<super::super::ScenePlacementInstance>(entity)
         .ok_or_else(|| "演出物件已卸载".to_string())?;
     let platform = world.get::<super::MotionPlatform>(entity)
@@ -54,10 +81,22 @@ pub fn sample_placement_clip(world: &World, entity: Entity, id: &str, seconds: f
     let controller = world.get::<ChildOf>(entity).and_then(|p| world.get::<MotionController>(p.parent()))
         .ok_or_else(|| format!("物件 {} 的场景片段尚未就绪", placement.id()))?;
     let index = controller.clips.clip_index(id).ok_or_else(|| format!("场景中没有片段 {id}"))?;
-    let track = controller.clips.placement(placement.id()).and_then(|tracks| tracks.iter().find(|track| track.clip_index == index))
+    let clip = &controller.clips.clips()[index];
+    let track = clip.track(placement.id())
         .ok_or_else(|| format!("片段 {id} 没有物件 {} 的轨道", placement.id()))?;
-    let time = f64::from(seconds).clamp(0.0, controller.clips.clips()[index].duration);
-    Ok((platform.origin, track.track.sample_transform(time, platform.origin)))
+    Ok((clip, track, platform))
+}
+
+/// 只读取当前场景实例已采用的控制器，旧候选或其他同源实例不能提供片段。
+pub fn active_scene_motion_clips<'w>(
+    world: &'w World, owner: Option<Entity>, scene_id: &SceneId,
+) -> Option<&'w SceneMotionClips> {
+    let state = match owner {
+        Some(owner) => world.get_resource::<InstanceResourceTable<ScenePlacementRuntimeState>>()?.values.get(&owner)?,
+        None => world.get_resource::<ScenePlacementRuntimeState>()?,
+    };
+    let controller = world.get::<MotionController>(active_batch(state, scene_id)?)?;
+    controller.gate.is_active().then_some(&controller.clips)
 }
 
 /// 工程试走可订阅最后一次实际执行的区域动作；普通游戏无需安装此资源。
@@ -102,17 +141,14 @@ impl Playhead {
         }
         let duration = clip.duration;
         let next = self.phase + if self.backward { -delta } else { delta };
+        self.phase = clip.playback.phase(next, duration);
         match clip.playback {
             SceneMotionPlayback::Once => {
-                self.phase = next.clamp(0.0, duration);
                 self.playing = if self.backward { next > 0.0 } else { next < duration };
             }
-            SceneMotionPlayback::Loop if duration > 0.0 => {
-                self.discontinuity = next < 0.0 || next >= duration;
-                self.phase = next.rem_euclid(duration);
-            }
-            SceneMotionPlayback::PingPong if duration > 0.0 => self.phase = next.rem_euclid(2.0 * duration),
-            _ => self.playing = false,
+            SceneMotionPlayback::Loop if duration > 0.0 => self.discontinuity = next < 0.0 || next >= duration,
+            _ if duration <= 0.0 => self.playing = false,
+            _ => {}
         }
         clip.playback == SceneMotionPlayback::Once && !self.playing
     }
@@ -239,8 +275,12 @@ impl MotionOwners<'_> {
             Some(owner) => self.nested.as_deref()?.values.get(&owner)?,
             None => self.root.as_deref()?,
         };
-        (state.active_scene_id.as_ref()? == scene_id).then_some(state.active.as_ref()?.root)
+        active_batch(state, scene_id)
     }
+}
+
+fn active_batch(state: &ScenePlacementRuntimeState, scene_id: &SceneId) -> Option<Entity> {
+    (state.active_scene_id.as_ref()? == scene_id).then_some(state.active.as_ref()?.root)
 }
 
 pub(in crate::shared::placement_data) fn apply_commands(

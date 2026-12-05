@@ -2,12 +2,17 @@
 mod catalog;
 pub mod movie;
 mod sample;
+mod scene_animation;
 mod types;
 mod validate;
 
 pub use catalog::{CinematicCatalog, is_cinematic_path};
 pub use movie::{GameDirectorProvided, MovieDialogue, MovieYarnProvider};
 pub use sample::{CameraPose, ClipSample, Sample, TargetSample};
+pub use scene_animation::{
+    PreparedSceneAnimationTrack, SceneAnimationAction, SceneAnimationCue, SceneAnimationSample,
+    SceneAnimationTrack,
+};
 pub use types::*;
 
 use bevy_ecs::prelude::Resource;

@@ -3,6 +3,7 @@ pub(crate) mod bindings;
 mod clips;
 mod free_camera;
 mod poses;
+mod scene_animations;
 mod subtitles;
 mod terminal;
 #[cfg(test)]
@@ -95,6 +96,7 @@ struct Session {
     ticket: Option<u64>,
     final_frame: Option<FrameData>,
     leases: Leases,
+    scene_animations: scene_animations::SceneAnimations,
     clips: clips::Clips,
     camera: Option<(Entity, Transform, Projection)>,
 }
@@ -174,6 +176,7 @@ fn apply(
     if *world.resource::<CinematicControl>() != requested_control(frame) {
         return Err(FrameIssue::Waiting);
     }
+    let scene_animations = session.scene_animations.prepare(world, frame)?;
     let sample = frame.sample();
     let mut plans = Vec::with_capacity(sample.actors.len() + sample.objects.len());
     for (actor, tracks) in [(true, sample.actors), (false, sample.objects)] {
@@ -236,6 +239,9 @@ fn apply(
     session
         .leases
         .remove_missing(world, &current_poses, &current_players);
+    session
+        .scene_animations
+        .apply(world, &scene_animations, &current_poses);
     for plan in &plans {
         session.leases.apply(world, plan);
     }
@@ -270,6 +276,7 @@ fn present(world: &mut World) {
                 terminal::adopt(world, &final_frame, &mut session.leases);
             }
             session.leases.release(world, false);
+            session.scene_animations.release(world);
             restore_camera(world, &mut session);
             session.clips = clips::Clips::default();
             session.ticket = ticket;

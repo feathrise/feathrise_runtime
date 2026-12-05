@@ -220,6 +220,71 @@ fn independent_camera_control_rewind_and_missing_target_are_atomic() {
 }
 
 #[test]
+fn scene_animation_uses_current_document_and_requires_a_clip_only_after_play() {
+    let mut app = fixture();
+    let origin = Transform::from_xyz(2., 1., 6.);
+    let camera = app
+        .world_mut()
+        .spawn((Camera3d::default(), PrimarySceneView, origin))
+        .id();
+    let doc = Arc::new(
+        Cinematic::from_slice(
+            br#"{
+        "version":1,"id":"show","name":"show","duration":2,
+        "camera":[{"time":0.75,"pose":{"translation":[3,2,1]}}],
+        "scene_animations":[{"clip_id":"missing","cues":[{"time":0.75,"action":"play"}]}]
+    }"#,
+        )
+        .unwrap(),
+    );
+    let mut previous = doc.as_ref().clone();
+    previous.scene_animations[0].cues[0].time = 0.0;
+    write_frame(
+        app.world_mut(),
+        &Arc::new(previous),
+        11,
+        FrameMode::Export,
+        0.5,
+    );
+    app.update();
+    assert!(
+        !app.world()
+            .resource::<CinematicPresentation>()
+            .ready(11, 0.5)
+    );
+    write_frame(app.world_mut(), &doc, 12, FrameMode::Export, 0.5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        app.update();
+        let presented = app.world().resource::<CinematicPresentation>();
+        assert!(presented.error(12, 0.5).is_none());
+        if presented.ready(12, 0.5) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "动画指令应完成后台准备"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    write_frame(app.world_mut(), &doc, 12, FrameMode::Export, 0.75);
+    app.update();
+    let presented = app.world().resource::<CinematicPresentation>();
+    assert!(!presented.ready(12, 0.75));
+    assert!(presented.error(12, 0.75).unwrap().contains("missing"));
+    assert_eq!(app.world().get::<Transform>(camera), Some(&origin));
+
+    write_frame(app.world_mut(), &doc, 12, FrameMode::Export, 0.5);
+    app.update();
+    assert!(
+        app.world()
+            .resource::<CinematicPresentation>()
+            .ready(12, 0.5)
+    );
+}
+
+#[test]
 fn only_addressed_child_takes_its_local_pose_and_slot_restore_uses_the_same_instance() {
     let mut app = fixture();
     let source = SceneId::parse("MAP-room").unwrap();

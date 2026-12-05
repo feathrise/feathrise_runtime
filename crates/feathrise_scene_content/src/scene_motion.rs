@@ -29,6 +29,20 @@ pub enum SceneMotionPlayback {
     PingPong,
 }
 
+impl SceneMotionPlayback {
+    /// 转成曲线的周期相位。往返相位由 glTF 曲线映回片段时间。
+    pub fn phase(self, elapsed: f64, duration: f64) -> f64 {
+        if duration <= 0.0 {
+            return 0.0;
+        }
+        match self {
+            Self::Once => elapsed.clamp(0.0, duration),
+            Self::Loop => elapsed.rem_euclid(duration),
+            Self::PingPong => elapsed.rem_euclid(2.0 * duration),
+        }
+    }
+}
+
 /// 标准 glTF 片段及已装配轨道，身份独立于可改的显示名称。
 #[derive(Debug)]
 pub struct SceneMotionClip {
@@ -39,6 +53,17 @@ pub struct SceneMotionClip {
     pub auto_play: bool,
     pub regions: Vec<MotionRegion>,
     tracks: HashMap<String, Arc<SceneMotionTrack>>,
+}
+
+impl SceneMotionClip {
+    /// 直接访问此片段键控的摆放，供定向采样，避免遍历场景实例。
+    pub fn placements(&self) -> impl Iterator<Item = &str> {
+        self.tracks.keys().map(String::as_str)
+    }
+
+    pub fn track(&self, placement: &str) -> Option<&SceneMotionTrack> {
+        self.tracks.get(placement).map(Arc::as_ref)
+    }
 }
 
 /// 摆放通过索引直接取得自己的轨道，固定步共享同一份资产。

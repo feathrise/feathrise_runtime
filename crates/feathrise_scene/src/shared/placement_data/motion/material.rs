@@ -5,6 +5,10 @@ use feathrise_scene_content::SceneMotionMaterialSample;
 
 use super::super::components::{AnimatedBuiltinMaterial, BuiltinPlacementVisual, BuiltinPlacementVisualRoot};
 
+/// 纯材质动画只盖住场景播放器的材质输出，物理照常运行。
+#[derive(Component)]
+pub struct CinematicMotionMaterialOwner;
+
 #[derive(SystemParam)]
 pub struct SceneMotionMaterialOverrides<'w, 's> {
     roots: Query<'w, 's, &'static mut BuiltinPlacementVisualRoot>,
@@ -13,6 +17,14 @@ pub struct SceneMotionMaterialOverrides<'w, 's> {
 }
 
 impl SceneMotionMaterialOverrides<'_, '_> {
+    pub fn current(&self, root: Entity) -> SceneMotionMaterialSample {
+        self.roots.get(root).ok().and_then(|registered| {
+            let value = registered.1.as_deref()?;
+            let (parent, visual) = self.visuals.get(registered.0).ok()?;
+            (parent.parent() == root && visual.0 == value.animated).then_some(value.sampled)
+        }).unwrap_or_default()
+    }
+
     pub fn apply(&mut self, root: Entity, sample: SceneMotionMaterialSample) {
         let Ok(mut registered) = self.roots.get_mut(root) else { return; };
         if sample.is_empty() && registered.1.is_none() { return; }

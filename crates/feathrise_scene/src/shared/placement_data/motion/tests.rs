@@ -430,6 +430,25 @@ fn cinematic_sampling_uses_only_the_named_placement_track_without_advancing_game
     assert!(app.world().resource::<FinishedClips>().0.is_empty());
 }
 
+#[test]
+fn cinematic_scene_clip_samples_match_playback_modes_without_fixed_steps() {
+    let scene = SceneId::parse("SCENE-motion").unwrap();
+    for (playback, x) in [("once", 4.0), ("loop", 1.0), ("ping_pong", 3.0)] {
+        let (mut app, clips) = manual_motion_app_with_playback(json!([]), playback);
+        let [door, lift] = use_motion_clips(app.world_mut(), &scene, clips, None);
+        let world = app.world();
+        let clips = crate::active_scene_motion_clips(world, None, &scene).unwrap();
+        let clip = &clips.clips()[clips.clip_index("door").unwrap()];
+        assert_eq!(clip.placements().collect::<Vec<_>>(), ["door"]);
+        let sample = crate::sample_scene_placement_clip(world, door, "door", 1.25).unwrap();
+        assert_eq!(sample.pose.unwrap().translation, Vec3::new(x, 1.0, 0.0));
+        assert!(sample.material.is_none());
+        assert!(crate::sample_scene_placement_clip(world, lift, "door", 1.25).is_err());
+        assert_eq!(world.get::<Transform>(door).unwrap().translation, Vec3::Y);
+        assert!(world.resource::<FinishedClips>().0.is_empty());
+    }
+}
+
 fn manual_motion_app() -> (App, Arc<SceneMotionClips>) {
     manual_motion_app_with_triggers(json!([{
         "center":[0,1,0],"half_extents":[2,1,2],"enter":"play","exit":"reverse"
@@ -437,6 +456,10 @@ fn manual_motion_app() -> (App, Arc<SceneMotionClips>) {
 }
 
 fn manual_motion_app_with_triggers(regions: Value) -> (App, Arc<SceneMotionClips>) {
+    manual_motion_app_with_playback(regions, "once")
+}
+
+fn manual_motion_app_with_playback(regions: Value, playback: &str) -> (App, Arc<SceneMotionClips>) {
     let binary: Vec<_> = [0.0, 1.0, 0.0, 1.0, 0.0, 4.0, 1.0, 0.0, 0.0, 1.0, 4.0, 0.0, 3.0, 4.0,
         0.0, 1.0, 0.0, -2.0, 1.0, 0.0]
         .into_iter().flat_map(f32::to_le_bytes).collect();
@@ -447,6 +470,7 @@ fn manual_motion_app_with_triggers(regions: Value) -> (App, Arc<SceneMotionClips
         "samplers":[{"input":0,"output":output}],
     }));
     animations[0]["extras"]["feathrise_motion_triggers"] = regions;
+    animations[0]["extras"]["feathrise_playback"] = json!(playback);
     let document = json!({
         "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],"nodes":nodes,
         "buffers":[{"byteLength":binary.len()}],

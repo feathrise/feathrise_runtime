@@ -2,6 +2,42 @@
 use super::*;
 
 #[test]
+fn scene_animation_reconstructs_clip_time_and_activation_when_seeking_backwards() {
+    let doc = Cinematic::from_slice(
+        br#"{"version":1,"id":"f","name":"film","duration":10,"scene_animations":[
+          {"clip_id":"gate","cues":[{"time":0,"action":"resume"},{"time":1,"action":"play"},
+           {"time":3,"action":"pause"},{"time":4,"action":"pause"},{"time":5,"action":"resume"},
+           {"time":6,"action":"resume"},{"time":8,"action":"play"}]}]}"#,
+    )
+    .unwrap();
+    let track = doc.scene_animations[0].prepare();
+    for (time, seconds, playing, activated_at) in [
+        (9., 1., true, 8.),
+        (8., 0., true, 8.),
+        (7., 4., true, 5.),
+        (5., 2., true, 5.),
+        (4.5, 2., false, 1.),
+        (3., 2., false, 1.),
+        (2., 1., true, 1.),
+    ] {
+        assert_eq!(track.sample(time), Some(SceneAnimationSample {
+            seconds, playing, activated_at,
+        }));
+    }
+    assert_eq!(track.sample(0.5), None);
+    let mut conflicting = doc.clone();
+    conflicting.scene_animations[0].cues[1].time = 0.;
+    assert!(conflicting.validate().is_err());
+}
+
+#[test]
+fn legacy_cinematics_keep_omitting_empty_scene_animation_tracks() {
+    let doc = Cinematic::from_slice(br#"{"version":1,"id":"a","name":"film","duration":5}"#).unwrap();
+    assert!(doc.scene_animations.is_empty());
+    assert!(serde_json::to_value(doc).unwrap().get("scene_animations").is_none());
+}
+
+#[test]
 fn recurring_cinematic_keeps_only_the_latest_pose_per_instance_in_completion_order() {
     let document = std::sync::Arc::new(Cinematic::new("sword", "拔剑"));
     let mut state = CinematicWorldState::default();

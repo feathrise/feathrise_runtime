@@ -35,6 +35,20 @@ impl Cinematic {
         {
             return Err("镜头键须按时间递增，使用有效姿态及 0 至 180 度之间的视场角".into());
         }
+        let mut animation_bindings = HashSet::new();
+        for track in &self.scene_animations {
+            if !named(&track.clip_id)
+                || track.instance.as_deref().is_some_and(|path| !named(path))
+                || !animation_bindings.insert((&track.instance, &track.clip_id))
+            {
+                return Err(format!("场景动画 {:?} 片段 ID 为空、实例无效或重复绑定", track.clip_id));
+            }
+            if track.cues.iter().any(|cue| !time_ok(cue.time))
+                || track.cues.windows(2).any(|cues| cues[0].time >= cues[1].time)
+            {
+                return Err(format!("场景动画 {} 的动作键须按时间递增且在演出时长内", track.clip_id));
+            }
+        }
         for tracks in [&self.actors, &self.objects] {
             let mut bindings = HashSet::new();
             for t in tracks {

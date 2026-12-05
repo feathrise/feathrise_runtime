@@ -7,7 +7,7 @@ use avian3d::prelude::{
 use bevy::{ecs::system::EntityCommands, prelude::*};
 use bevy_tnua::TnuaNotPlatform;
 use feathrise_scene_content::{SceneMotionMaterialSample, SceneMotionPlacementTrack, SceneMotionTrack, ScenePlacementRecord};
-use feathrise_scene_core::{input::EditorInputState, residency::SceneInstanceOwner};
+use feathrise_scene_core::{cinematic::CinematicPoseOwner, input::EditorInputState, residency::SceneInstanceOwner};
 use std::sync::Arc;
 
 use super::ScenePlacementInstance;
@@ -15,9 +15,9 @@ use super::ScenePlacementInstance;
 mod playback;
 mod material;
 use playback::MotionOwners;
-pub use material::SceneMotionMaterialOverrides;
+pub use material::{CinematicMotionMaterialOwner, SceneMotionMaterialOverrides};
 pub use playback::{SceneMotionAction, SceneMotionCommand, SceneMotionDirection, SceneMotionFinished, SceneMotionTriggerHit, SceneMotionTriggerTrace};
-pub use playback::sample_placement_clip;
+pub use playback::{ScenePlacementMotionSample, active_scene_motion_clips, sample_placement_clip, sample_scene_placement_clip};
 pub(super) use playback::{MotionController, advance as advance_playback, apply_commands, carry as carry_playback};
 
 #[derive(Clone, Debug)]
@@ -115,15 +115,16 @@ pub(super) fn drive(
     mut materials: SceneMotionMaterialOverrides,
     mut platforms: Query<(
         Entity, &ScenePlacementInstance, &ChildOf, &mut MotionPlatform, Option<&SceneInstanceOwner>,
+        Has<CinematicPoseOwner>, Has<CinematicMotionMaterialOwner>,
         Option<(&mut Position, &mut Rotation, &mut LinearVelocity, &mut AngularVelocity,
             &ComputedCenterOfMass, &mut Transform, Has<RigidBodyDisabled>)>,
-    ), Without<feathrise_scene_core::cinematic::CinematicPoseOwner>>,
+    )>,
 ) {
     let Some(physics) = physics else { return; };
     let delta = time.delta_secs_f64() * physics.relative_speed_f64();
     // 独立作者宿主继续跑碰撞调试，但作者预览拥有变换，游戏轨迹既不写入也不计时。
     let paused = physics.is_paused() || editor.is_some_and(|input| input.scene_editor_open);
-    for (entity, placement, parent, mut platform, owner, body) in &mut platforms {
+    for (entity, placement, parent, mut platform, owner, cinematic_pose, cinematic_material, body) in &mut platforms {
         let Ok((frame, visibility)) = parents.get(parent.parent()) else { continue; };
         // 子场景候选可能已采用内部摆放，祖先可见性仍挡住尚未发布的整图及已停放的副本。
         let enabled = placement.is_active() && visibility.get();
@@ -139,9 +140,10 @@ pub(super) fn drive(
         } else if body.as_ref().is_some_and(|body| body.6) {
             continue; // 不解除外部物理停用，也不推进该平台的相位。
         }
+        if cinematic_pose { continue; } // 演出持有姿态时，碰撞仍服从同一批次的启停门。
         let advancing = enabled && !paused && delta > 0.0;
         let sample = advancing.then(|| sample(&mut platform, &owners, owner, placement, &controllers, delta)).flatten();
-        if platform.animates_material && advancing {
+        if platform.animates_material && advancing && !cinematic_material {
             materials.apply(entity, sample.as_ref().map_or_else(SceneMotionMaterialSample::default, |sample| sample.2));
         }
         let Some((mut position, mut rotation, mut linear, mut angular, center, mut transform, _)) = body else { continue; };
