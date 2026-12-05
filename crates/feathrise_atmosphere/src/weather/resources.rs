@@ -96,8 +96,8 @@ pub struct WeatherOutput {
     pub precipitation: f32, // 零至一供雨粒子使用，并为后续独立雨声资源预留同源输入。
     /// 归一化能见度。
     pub visibility: f32, // 零至一供DistanceFog和玩法修正参考。
-    /// 归一化风力。
-    pub wind: f32, // 零至一供雨向、云层和植被统一读取。
+    /// 天气或作者采用的连续风级，范围为零至二十。
+    pub wind_grade: f32,
     /// 水平世界风向。
     pub wind_direction: Vec2, // 归一化+X东、+Z南方向供雨、云和植被读取同一向量。
     /// 直射天体光倍率。
@@ -113,3 +113,10 @@ pub struct WeatherOutput {
     /// 战斗与AI连续修正。
     pub gameplay: WeatherGameplayModifiers, // 只影响视认、瞄准和火铳动作速度。
 } // 结束连续天气输出声明。
+
+impl WeatherOutput {
+    /// 统一将背景风级转换为相对于 20 级的速度比例，供风场和视效消费。
+    pub fn wind_strength(&self) -> f32 {
+        feathrise_scene_content::wind_grade_strength(self.wind_grade)
+    }
+}

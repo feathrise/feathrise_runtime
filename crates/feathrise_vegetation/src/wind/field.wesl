@@ -2,19 +2,20 @@
 
 struct VegetationWindWeather {
     wind: vec4<f32>,
-    phase: vec4<f32>,
-    background: vec4<f32>, // x 为背景摆幅，y 为该帧的作者累计秒。
+    slot: vec4<u32>,
 }
 
 struct VegetationWindSample {
     direction: vec2<f32>,
-    tip: f32,
-    speed: f32,
-    phase_offset: f32,
-    author_seconds: f32,
+    strength: f32,
+    seconds_offset: f32,
 }
 
-const VEGETATION_WIND_MAX_TIP: f32 = 0.35;
+// 轻风也有可见响应，12 至 20 级仍连续增强。满风达到各预设的摆幅上限。
+fn wind_response(strength: f32) -> f32 {
+    let root = sqrt(clamp(strength, 0.0, 1.0));
+    return root / (0.45 + 0.55 * root);
+}
 
 // 草叶 group3 与共享 Mesh 材质 group3 使用同一 ABI，统一由本库声明。
 @group(3) @binding(103) var<storage, read> wind_box_first: array<vec4<u32>>;
@@ -75,33 +76,24 @@ fn sample_wind_boxes(slot: u32, root_world: vec3<f32>) -> vec3<f32> {
 fn sample_vegetation_wind(
     root_world: vec3<f32>,
     previous: bool,
-    fallback: VegetationWindSample,
 ) -> VegetationWindSample {
     let weather = vegetation_wind_weather[select(0u, 1u, previous)];
-    let slot = u32(weather.phase.w);
+    let slot = weather.slot.x;
     if slot == 0u {
-        return fallback; // 独立草地和 Mesh 风示例可以继续直接设置旧风参数。
+        return VegetationWindSample(vec2<f32>(1.0, 0.0), 0.0, 0.0);
     }
-    if weather.wind.w <= 0.0 {
-        return VegetationWindSample(weather.wind.xy, 0.0, 0.0, 0.0, weather.background.y);
-    }
-    var local = vec3<f32>(0.0);
     if slot < 3u {
-        local = sample_wind_boxes(slot, root_world);
-    } // 退役的场景等待完整替代场时只读天气风。
-    if local.z == 0.0 {
-        return VegetationWindSample(weather.wind.xy, weather.background.x, weather.phase.x, weather.phase.y, weather.background.y);
+        let local = sample_wind_boxes(slot, root_world);
+        if local.z > 0.0 {
+            // 按向量混合，反向重叠可以抵消；最大边缘权重决定背景风仍占多少。
+            let vector = mix(weather.wind.xy * weather.wind.z, local.xy, local.z);
+            let speed = length(vector);
+            if speed <= 0.000001 {
+                return VegetationWindSample(weather.wind.xy, 0.0, weather.wind.w);
+            }
+            return VegetationWindSample(vector / speed, min(speed, 1.0), weather.wind.w);
+        }
     }
-    // 按向量混合，反向重叠可以抵消；最大边缘权重决定背景风仍占多少。
-    let vector = mix(weather.wind.xy * weather.wind.z, local.xy, local.z);
-    let strength = min(length(vector), 1.0);
-    if strength <= 0.000001 {
-        return VegetationWindSample(weather.wind.xy, 0.0, 0.0, 0.0, weather.background.y);
-    }
-    let direction = vector / strength;
-    // 晴天保持原 0.15 对应的基线。局部风的时钟在天气无风时仍可独立推进。
-    let tip = min(weather.wind.w * (2.0 * strength / (strength + 0.15)), VEGETATION_WIND_MAX_TIP);
-    let speed = mix(weather.phase.x, 1.10, local.z);
-    let phase_offset = mix(weather.phase.y, weather.phase.z, local.z);
-    return VegetationWindSample(direction, tip, speed, phase_offset, weather.background.y);
+    // 盒外仍直接使用已解析的背景风，草、Mesh 和风声共享同一风速比例。
+    return VegetationWindSample(weather.wind.xy, weather.wind.z, weather.wind.w);
 }

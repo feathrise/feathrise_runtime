@@ -377,8 +377,11 @@ pub fn write_scene_placements_glb(
         let mut extras = json!({PLACEMENT_ID: record.id});
         let mesh = match &record.asset_target {
             ScenePlacementAssetTarget::WindZone { zone } => {
-                // 位置、朝向和全边长由标准 TRS 持有。空节点 extras 只保存风力和过渡距离。
-                extras[WIND_ZONE] = json!(zone);
+                // 位置、朝向和全边长由标准 TRS 持有。空节点 extras 保存风级和过渡距离。
+                let zone = crate::LocalWindZone::from(*zone);
+                // GLB 的 JSON 数字使用 f64，保存作者分位值以免展开 f32 的舍入误差。
+                let wind_grade = (f64::from(zone.wind_grade) * 100.0).round() / 100.0;
+                extras[WIND_ZONE] = json!({"wind_grade": wind_grade, "edge_fade": zone.edge_fade});
                 None
             }
             ScenePlacementAssetTarget::Light { light } => {
@@ -760,14 +763,14 @@ mod tests {
         wind.translation = [5.0, 1.0, -10.0];
         wind.scale = [12.0, 4.0, 6.0];
         wind.set_rotation(Quat::from_rotation_y(1.25)).unwrap();
-        wind.asset_target = ScenePlacementAssetTarget::from_wind_zone(0.75, 1.5).unwrap();
+        wind.asset_target = ScenePlacementAssetTarget::from_wind_zone(12.73, 1.5).unwrap();
         draft.placements.push(wind.clone());
 
         let bytes = write_scene_placements_glb(&draft, PATH, None).unwrap();
         let (mut document, bin) = read_chunks(&bytes).unwrap();
         let node = &document["nodes"][2];
         assert!(node.get("mesh").is_none() && node.get("extensions").is_none());
-        assert_eq!(node["extras"][WIND_ZONE], json!({"strength":0.75, "edge_fade":1.5}));
+        assert_eq!(node["extras"][WIND_ZONE], json!({"wind_grade":12.73, "edge_fade":1.5}));
         assert_eq!(node["translation"], json!(wind.translation));
         assert_eq!(node["scale"], json!(wind.scale));
 
@@ -777,14 +780,14 @@ mod tests {
         // Blender 层级与标准 TRS 都经同一份世界矩阵分解，允许亚毫米的舍入。
         assert!(Vec3::from_array(restored.scale).abs_diff_eq(Vec3::from_array(wind.scale), 1e-5));
         assert!(restored.rotation().dot(wind.rotation()).abs() > 0.999999);
-        assert_eq!(restored.asset_target.wind_zone_parameters(), Some((0.75, 1.5)));
+        assert_eq!(restored.asset_target.wind_zone_parameters(), Some((12.73, 1.5)));
         assert!(restored.asset_path.is_empty());
 
         // 由 Blender 或手工编辑引入的非法参数与混合节点都应拒收。
-        document["nodes"][2]["extras"][WIND_ZONE]["strength"] = json!(1.5);
+        document["nodes"][2]["extras"][WIND_ZONE]["wind_grade"] = json!(20.01);
         let invalid = write_chunks(&document, bin).unwrap();
         assert!(read_scene_placements(&invalid, PATH).unwrap_err().contains("river-wind"));
-        document["nodes"][2]["extras"][WIND_ZONE]["strength"] = json!(0.75);
+        document["nodes"][2]["extras"][WIND_ZONE]["wind_grade"] = json!(12.73);
         document["nodes"][2]["mesh"] = json!(0);
         let invalid = write_chunks(&document, bin).unwrap();
         assert!(read_scene_placements(&invalid, PATH).unwrap_err().contains("空节点"));

@@ -67,7 +67,7 @@ pub(crate) const fn weather_profile(kind: WeatherKind) -> WeatherOutput {
             cloud_cover: 0.05,    // 晴天只保留少量高空云感，天空基本通透。
             precipitation: 0.0,   // 晴天没有降水粒子与雨声。
             visibility: 1.0,      // 晴天使用完整地形视距。
-            wind: 0.15,           // 晴天保持轻微空气流动与植被摆动。
+            wind_grade: 2.0,      // 晴天轻风。
             wind_direction: DEFAULT_WIND_DIRECTION, // 晴天与其他天气共享不绑定地域的默认+X风向。
             direct_light_factor: 1.0, // 晴天保留世界时间完整太阳或月光照度。
             ambient_factor: 1.0,  // 晴天保留完整昼夜环境光。
@@ -87,7 +87,7 @@ pub(crate) const fn weather_profile(kind: WeatherKind) -> WeatherOutput {
             cloud_cover: 0.75,    // 阴天大部分天空被云幕覆盖。
             precipitation: 0.0,   // 阴天本身尚未形成降水。
             visibility: 0.90,     // 阴天只轻微降低远景清晰度。
-            wind: 0.30,           // 阴天使用中低风力推动云层和植被。
+            wind_grade: 3.0,      // 阴天微风。
             wind_direction: DEFAULT_WIND_DIRECTION, // 区域风向保持稳定，过渡只连续改变风力。
             direct_light_factor: 0.55, // 阴云显著削弱直射天体光。
             ambient_factor: 0.90, // 散射环境光只小幅降低。
@@ -107,7 +107,7 @@ pub(crate) const fn weather_profile(kind: WeatherKind) -> WeatherOutput {
             cloud_cover: 0.90,    // 小雨需要接近完整云幕避免晴空下雨。
             precipitation: 0.40,  // 小雨使用四成归一化雨量。
             visibility: 0.75,     // 小雨轻雾与雨丝适度压缩远景。
-            wind: 0.45,           // 小雨使用中等风力统一推动雨向和植被。
+            wind_grade: 4.0,      // 小雨和风。
             wind_direction: DEFAULT_WIND_DIRECTION, // 雨丝、云幕和植被统一读取同一方向。
             direct_light_factor: 0.35, // 小雨云层进一步压低直射天体光。
             ambient_factor: 0.82, // 小雨保留足够散射环境亮度。
@@ -127,7 +127,7 @@ pub(crate) const fn weather_profile(kind: WeatherKind) -> WeatherOutput {
             cloud_cover: 1.0,     // 大雨使用完整厚云覆盖。
             precipitation: 1.0,   // 大雨使用完整归一化雨量。
             visibility: 0.45,     // 大雨明显降低远景能见度。
-            wind: 0.90,           // 大雨使用接近风暴级风力但保留首版上限余量。
+            wind_grade: 7.0,      // 大雨时为疾风，极端风级留给作者设置。
             wind_direction: DEFAULT_WIND_DIRECTION, // 暴雨增强风速但不让各表现层自行改变方向。
             direct_light_factor: 0.18, // 厚重雨云只保留少量直射天体光。
             ambient_factor: 0.70, // 大雨环境光降低但不能与午夜叠加成全黑。
@@ -147,7 +147,7 @@ pub(crate) const fn weather_profile(kind: WeatherKind) -> WeatherOutput {
             cloud_cover: 0.45,    // 薄雾允许看到部分天空但保持湿润朦胧感。
             precipitation: 0.0,   // 薄雾不生成雨粒子或雨声。
             visibility: 0.35,     // 薄雾是首版能见度最低的天气。
-            wind: 0.05,           // 薄雾使用极弱风避免视觉上迅速吹散。
+            wind_grade: 1.0,      // 薄雾保持低风速。
             wind_direction: DEFAULT_WIND_DIRECTION, // 薄雾仍保留同一区域风向，只显著降低风力。
             direct_light_factor: 0.45, // 薄雾散射并削弱直射太阳光。
             ambient_factor: 0.78, // 薄雾环境光降低并保持柔和散射感。
@@ -183,7 +183,7 @@ fn interpolate_output(from: WeatherOutput, to: WeatherOutput, factor: f32) -> We
         cloud_cover: lerp(from.cloud_cover, to.cloud_cover, t), // 连续插值云层覆盖程度。
         precipitation: lerp(from.precipitation, to.precipitation, t), // 连续插值降水强度。
         visibility: lerp(from.visibility, to.visibility, t), // 连续插值归一化能见度。
-        wind: lerp(from.wind, to.wind, t), // 连续插值归一化风力。
+        wind_grade: lerp(from.wind_grade, to.wind_grade, t), // 天气过渡保留连续的风级精度。
         wind_direction: safe_wind_direction(from.wind_direction.lerp(to.wind_direction, t)), // 风向未来扩展到不同区域时也使用最短连续向量插值并重新归一化。
         direct_light_factor: lerp(from.direct_light_factor, to.direct_light_factor, t), // 连续插值直射光倍率。
         ambient_factor: lerp(from.ambient_factor, to.ambient_factor, t), // 连续插值环境光倍率。
@@ -256,7 +256,7 @@ fn interpolate_automatic_transition(
         cloud_cover: cloud_output.cloud_cover, // 云覆盖随聚云或散云阶段推进。
         precipitation: rain_output.precipitation, // 雨量使用延后开始或提前结束的独立进度。
         visibility: rain_output.visibility, // 能见度与雨幕出现和消失保持同步。
-        wind: rain_output.wind, // 风力与降雨阶段同步，避免先出现暴雨风再出现雨滴。
+        wind_grade: rain_output.wind_grade, // 风级与降雨阶段同步，避免先出现暴雨风再出现雨滴。
         wind_direction: rain_output.wind_direction, // 风向与雨势阶段使用同一连续输出供所有表现层共享。
         direct_light_factor: cloud_output.direct_light_factor, // 直射光先被云幕压暗、停雨后再恢复。
         ambient_factor: cloud_output.ambient_factor, // 环境光跟随云幕阶段连续变化。
@@ -353,7 +353,7 @@ mod tests {
         assert!(output.cloud_cover > 0.85); // 中点时云幕应已接近小雨目标，建立先聚云的视觉前奏。
         assert!(output.direct_light_factor < 0.42); // 中点时直射光应已被云幕明显压暗。
         assert!(output.precipitation > 0.0 && output.precipitation < 0.20); // 雨滴已经出现，但必须落后于普通同步中点雨量。
-        assert!(output.wind > 0.30 && output.wind < 0.375); // 风力与实际雨势同步延后增长。
+        assert!(output.wind_grade > 3.0 && output.wind_grade < 3.5); // 风级与实际雨势同步延后增长。
     } // 结束自动天气先聚云测试。
 
     #[test] // 自动停雨过渡前段必须先减弱雨势，云幕和压光仍保持降雨天气水平。

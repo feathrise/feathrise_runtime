@@ -54,9 +54,7 @@ pub use mesh::ensure_vertical_blade_uv; // 通用库只提供叶片网格准备�
 pub use render::GpuBladeDiagnosticsPlugin;
 pub use render::GpuBladePlugin; // 消费者安装一次通用 GPU 草地核心渲染后端。
 pub use resources::{
-    GPU_GRASS_DEFAULT_WIND_TIP_STRENGTH, // 测试设置默认值与正式渲染默认风摆保持一致。
     GPU_GRASS_INTERACTION_SOURCE_CAPACITY, // 场景足迹采样严格遵守绘制shader固定八槽上限。
-    GPU_GRASS_MAX_WIND_TIP_STRENGTH,     // F1风力滑块使用渲染端同一安全上限。
     GpuBladeInteraction,                 // 对场景层和F3开放一份全局风场与固定容量足迹uniform。
     GpuBladeInteractionSource,           // 对场景层开放米制世界空间局部压草源。
     GpuBladeProfile, // 对内容层开放固定叶片profile结构，便于测试面板或后续场景显式覆盖。

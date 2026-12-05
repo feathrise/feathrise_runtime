@@ -194,14 +194,14 @@ pub(super) fn tree_wind_reference_aabb(source: Aabb) -> Aabb {
 
 /// 扩展实体局部剔除边界以覆盖顶点风最大位移。
 /// 不改变用于树高权重的参考边界。
-pub(super) fn expanded_tree_wind_culling_aabb(source: Aabb) -> Aabb {
+pub(super) fn expanded_tree_wind_culling_aabb(source: Aabb, strength_scale: f32) -> Aabb {
     // 从静止完整树边界生成动态保守边界。
     let margin = Vec3::new(
         // 三轴分别使用水平与垂直最坏位移。
         TREE_WIND_CULL_HORIZONTAL_MARGIN, // X方向覆盖任意世界风向转入局部后的位移。
         TREE_WIND_CULL_VERTICAL_MARGIN,   // Y方向覆盖树冠轻微上下起伏。
         TREE_WIND_CULL_HORIZONTAL_MARGIN, // Z方向与X使用相同最坏位移预算。
-    ); // 完成局部扩边向量。
+    ) * strength_scale; // 剔除边界和材质使用同一部件弯曲倍率。
     Aabb::from_min_max(
         // 同时外扩最小和最大端。
         Vec3::from(source.min()) - margin, // 最小边界向三个方向外扩。
@@ -311,7 +311,7 @@ mod tests {
         // 同时锁定地表根部与视锥剔除安全范围。
         let source = Aabb::from_min_max(Vec3::new(-2.0, -0.4, -1.5), Vec3::new(2.0, 15.0, 1.5)); // 构造与现有松树相同的跨地表边界。
         let reference = tree_wind_reference_aabb(source); // 构造着色器树高参考。
-        let culling = expanded_tree_wind_culling_aabb(source); // 构造可见性保守边界。
+        let culling = expanded_tree_wind_culling_aabb(source, 1.0); // 构造可见性保守边界。
         assert_eq!(reference.min().y, 0.0); // 地表及负Y根须必须获得零高度权重。
         let root_weight =
             ((0.0 - reference.min().y) / (reference.max().y - reference.min().y)).clamp(0.0, 1.0); // 复现WGSL根部高度权重公式。

@@ -165,7 +165,10 @@ fn apply_motion(
     motion: &BladePresetMotion,  // 每个数据Blade都必须明确声明世界风或水流。
 ) -> Result<GpuBladeProfile, String> {
     match motion {
-        BladePresetMotion::Wind => Ok(appearance.with_wind()), // 风驱动清除外观中可能残留的水流参数。
+        BladePresetMotion::Wind {
+            swing_speed,
+            max_tip_displacement,
+        } => Ok(appearance.with_wind(*swing_speed, *max_tip_displacement)),
         BladePresetMotion::WaterFlow {
             direction,
             speed,
@@ -220,6 +223,18 @@ mod tests {
     use super::*; // 纯运动转换测试不启动 RenderApp 或请求真实资产。
 
     #[test]
+    fn wind_preset_puts_speed_and_tip_limit_in_the_gpu_profile() {
+        let motion = BladePresetMotion::Wind {
+            swing_speed: 1.75,
+            max_tip_displacement: 0.19,
+        };
+        let profile = apply_motion(GpuBladeProfile::DEFAULT, &motion).unwrap();
+        assert!(!profile.uses_water_flow());
+        assert_eq!(profile.motion.w, 1.75);
+        assert_eq!(profile.motion_params.x, 0.19);
+    }
+
+    #[test]
     fn water_flow_is_normalized_and_does_not_use_world_wind() {
         let motion = BladePresetMotion::WaterFlow {
             direction: [3.0, 4.0], // 使用可精确验证的三四五向量。
@@ -232,6 +247,6 @@ mod tests {
         assert_eq!(profile.motion.y, 0.6); // X 流向被归一化。
         assert_eq!(profile.motion.z, 0.8); // Z 流向被归一化。
         assert_eq!(profile.motion.w, 0.7); // 速度不读取世界风。
-        assert_eq!(profile.motion_params.x, 0.12); // 摆幅不读取 F1 风力滑块。
+        assert_eq!(profile.motion_params.x, 0.12); // 水流摆幅独立于背景风。
     }
 }

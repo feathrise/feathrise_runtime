@@ -9,7 +9,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::Face; // 显式单面覆盖恢复标准背面剔除。
 use feathrise_environment::mesh_wind::{
     MeshWindLodLevel, MeshWindPart, TreeWindMaterial, TreeWindNoiseTexture,
-    bind_tree_wind_to_scene, create_tree_wind_material, expanded_tree_wind_culling_aabb,
+    bind_tree_wind_to_scene, create_tree_wind_material,
 };
 use feathrise_environment::vegetation::{
     VegetationHeightWeightedWind, VegetationMeshBatchVertexMode, VegetationMeshBillboard,
@@ -312,20 +312,23 @@ pub(super) fn build_generic_mesh_profile(
                                 let lod_level = wind_lod(lod.descriptor.level);
                                 let part_role = wind_part(spec.part);
                                 let mut material = create_tree_wind_material(base, source_aabb, noise, lod_level, part_role);
-                                // 部件倍率和植株根偏移在创建时固定。普通画面、阴影和运动矢量都读取同一场景风场。
-                                bind_tree_wind_to_scene(&mut material, lod_level, part_role, local_transform, spec.strength, spec.frequency);
+                                let wind_spec = VegetationHeightWeightedWind {
+                                    root_height: spec.root_height,
+                                    tip_height: spec.tip_height,
+                                    strength: spec.strength,
+                                    frequency: spec.frequency,
+                                };
+                                // 普通画面、阴影和运动矢量使用相同部件设定与虚拟风时钟。
+                                let culling_aabb = bind_tree_wind_to_scene(
+                                    &mut material, lod_level, part_role, local_transform, wind_spec, source_aabb,
+                                );
                                 let handle = wind_materials.add(material);
                                 wind.push(handle.clone()); // 仅用于装配失败回收；成功后原型的强句柄即提供所有权。
                                 (
                                     handle.into(),
-                                    expanded_tree_wind_culling_aabb(source_aabb),
+                                    culling_aabb,
                                     VegetationMeshBatchVertexMode::Wind,
-                                    Some(VegetationHeightWeightedWind {
-                                        root_height: spec.root_height,
-                                        tip_height: spec.tip_height,
-                                        strength: spec.strength,
-                                        frequency: spec.frequency,
-                                    }),
+                                    Some(wind_spec),
                                 )
                             } else if let Some(mode) = billboard.filter(|mode| mode.requires_camera())
                             {

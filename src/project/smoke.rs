@@ -245,7 +245,7 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
             // 风区必须从实际激活的组件与世界变换回读，源 GLB 只能证明保存。
             let wind_zone = zone.map(|zone| {
                 let (scale, rotation, _) = transform.to_scale_rotation_translation();
-                serde_json::json!({"strength":zone.strength,"edge_fade":zone.edge_fade,
+                serde_json::json!({"wind_grade":zone.wind_grade,"edge_fade":zone.edge_fade,
                     "scale":scale.to_array(),"rotation":rotation.to_array()})
             });
             serde_json::json!({

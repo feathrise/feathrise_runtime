@@ -223,7 +223,14 @@ fn validate_view_lod(view: &BladePresetViewLod, lod_count: usize) -> bool {
 
 fn validate_motion(motion: &BladePresetMotion) -> bool {
     match motion {
-        BladePresetMotion::Wind => true, // 世界风参数由运行时公共资源继续校验。
+        BladePresetMotion::Wind {
+            swing_speed,
+            max_tip_displacement,
+        } => {
+            finite_slice(&[*swing_speed, *max_tip_displacement])
+                && *swing_speed >= 0.0
+                && *max_tip_displacement >= 0.0 // 零速度可保留静态风偏，零摆幅禁用形变。
+        }
         BladePresetMotion::WaterFlow {
             direction,
             speed,

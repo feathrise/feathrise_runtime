@@ -6,7 +6,7 @@
 
 use bevy::prelude::*; // 系统参数只读取唯一玩家、时间和两份固定大小资源。
 use crate::VegetationInteractionSource; // 真实玩家物理根是唯一压草来源。
-use feathrise_environment::vegetation::blade::GpuBladeInteraction; // 全部Blade窗口共享固定176字节风场、相位与足迹uniform。
+use feathrise_environment::vegetation::blade::GpuBladeInteraction; // 全部 Blade 窗口共享一份固定容量的踩踏 uniform。
 
 use crate::gpu_grass_content::trail::BladeTrailState;
 use feathrise_environment::vegetation::blade::{GpuBladeInteractionSource, GPU_GRASS_INTERACTION_SOURCE_CAPACITY};
@@ -14,7 +14,7 @@ use feathrise_environment::vegetation::blade::{GpuBladeInteractionSource, GPU_GR
 /// 进入、切离动态场景时同时清空CPU路径和GPU源，禁止相邻世界坐标之间串出旧足迹。
 pub(in crate::scenes::dynamic_scene) fn reset_dynamic_blade_interaction(
     mut trail: ResMut<BladeTrailState>, // 七个历史槽与两份位置历史都属于当前场景会话。
-    mut interaction: ResMut<GpuBladeInteraction>, // 只清局部源，保留F1设置的统一世界风。
+    mut interaction: ResMut<GpuBladeInteraction>,
 ) {
     trail.clear(); // 下一次出现唯一玩家时从其绝对世界X/Z重新建立路径。
     interaction.clear_sources(); // RenderApp下一帧不再读取上一场景玩家或足迹。
@@ -29,7 +29,7 @@ pub(in crate::scenes::dynamic_scene) fn update_dynamic_blade_interaction(
 ) {
     let Ok(player_transform) = players.single() else {
         trail.clear(); // 玩家尚未生成或切换场景清理时丢弃旧路径，防止重进场景连接两处位置。
-        interaction.clear_sources(); // RenderApp 下一帧只保留世界风场，不再执行局部足迹循环。
+        interaction.clear_sources(); // RenderApp 下一帧跳过足迹取样，继续从独立风场取样。
         return; // 没有唯一玩家时不猜测交互中心。
     };
     let player_xz = player_transform.translation.xz(); // 跳跃高度不改变地面草叶的水平踩踏范围。
@@ -43,7 +43,7 @@ pub(in crate::scenes::dynamic_scene) fn update_dynamic_blade_interaction(
 #[cfg(test)]
 mod tests {
     use super::*; // 直接验证生产适配系统与生命周期清理函数。
-    use feathrise_environment::vegetation::blade::GpuBladeInteractionSource; // 构造清理前的非零GPU源。
+    use feathrise_environment::vegetation::wind::LocalWindWeather;
 
     #[test]
     fn dynamic_player_uploads_world_space_source_and_fixed_trail() {
@@ -105,12 +105,17 @@ mod tests {
     #[test]
     fn dynamic_interaction_reset_clears_sources_but_keeps_world_wind() {
         let mut app = App::new(); // 独立验证进图和离图共同使用的无副作用清理边界。
-        app.init_resource::<GpuBladeInteraction>()
+        let wind = LocalWindWeather {
+            direction: Vec2::X,
+            strength: 0.27,
+            ..default()
+        };
+        app.insert_resource(wind)
+            .init_resource::<GpuBladeInteraction>()
             .init_resource::<BladeTrailState>()
             .add_systems(Update, reset_dynamic_blade_interaction);
         {
             let mut interaction = app.world_mut().resource_mut::<GpuBladeInteraction>();
-            interaction.set_wind_tip_strength(0.27); // 模拟用户通过F1设置的全局草地风力。
             interaction.set_sources(&[GpuBladeInteractionSource::new(
                 Vec2::new(8.0, -3.0),
                 1.05,
@@ -122,6 +127,6 @@ mod tests {
 
         let interaction = app.world().resource::<GpuBladeInteraction>();
         assert_eq!(interaction.active_source_count(), 0); // 旧玩家与足迹不得串入下一个场景。
-        assert!((interaction.wind_tip_strength() - 0.27).abs() < 0.000_1); // 清理局部交互不能覆盖统一世界风设置。
+        assert!(*app.world().resource::<LocalWindWeather>() == wind);
     }
 }

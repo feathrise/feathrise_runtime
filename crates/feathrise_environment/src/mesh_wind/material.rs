@@ -21,6 +21,7 @@ use bevy::render::render_resource::{
 }; // 完成渲染资源类型导入。
 use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef; // 固定内部Shader句柄通过MaterialExtension返回。
+use feathrise_vegetation::VegetationHeightWeightedWind;
 use feathrise_vegetation::wind::{LocalWindPlugin, WIND_BOX_BUFFERS, WIND_WEATHER_BUFFER};
 
 use super::helpers::{
@@ -135,7 +136,7 @@ pub fn combine_tree_part_aabbs(trunk: Aabb, canopy: Aabb) -> Aabb {
 
 /// 扩展局部剔除边界以覆盖最大 GPU 位移。
 pub fn expanded_tree_wind_culling_aabb(source: Aabb) -> Aabb {
-    expanded_culling_aabb_internal(source) // 转交纯函数应用固定最坏位移预算。
+    expanded_culling_aabb_internal(source, 1.0) // 独立材质的通用上界按完整风响应保留。
 } // 完成公共GPU风剔除边界构造。
 
 /// 从现有 GLB 基础材质创建单个 LOD 部件的 GPU 风材质。
@@ -160,15 +161,15 @@ pub fn create_tree_wind_material(
     } // 返回可加入Assets并供同档全部固定实例共享的材质。
 } // 完成树木GPU风材质创建。
 
-/// 让目录 Mesh 直接使用与草叶共用的风场，部件的预设倍率只登记一次。
+/// 绑定目录部件的共享风场与高度权重，并返回覆盖满风位移的剔除边界。
 pub fn bind_tree_wind_to_scene(
     material: &mut TreeWindMaterial,
     level: MeshWindLodLevel,
     part: MeshWindPart,
     part_transform: Transform,
-    strength_scale: f32,
-    frequency_scale: f32,
-) {
+    spec: VegetationHeightWeightedWind,
+    source_aabb: Aabb,
+) -> Aabb {
     let frame = tree_wind_gpu_frame(tree_wind_parameters(level, part, Vec2::X, 1.0, 1.0));
     let uniform = &mut material.extension.uniform;
     uniform.current = frame;
@@ -178,8 +179,17 @@ pub fn bind_tree_wind_to_scene(
     if root.is_finite() {
         uniform.root_and_min_height = root.extend(uniform.root_and_min_height.w);
     }
-    uniform.height_and_profile.y = if strength_scale.is_finite() { strength_scale.max(0.0) } else { 0.0 };
-    uniform.height_and_profile.z = if frequency_scale.is_finite() { frequency_scale.max(0.0) } else { 0.0 };
+    // 风根与风梢以植株为参照，换算到当前部件网格。不同档的几何边界无需相同。
+    let local_heights = (Vec2::new(spec.root_height, spec.tip_height)
+        - Vec2::splat(part_transform.translation.y)) / part_transform.scale.y;
+    if local_heights.is_finite() && local_heights.x != local_heights.y {
+        uniform.root_and_min_height.w = local_heights.x;
+        uniform.height_and_profile.x = local_heights.y;
+    }
+    let strength_scale = if spec.strength.is_finite() { spec.strength.max(0.0) } else { 0.0 };
+    uniform.height_and_profile.y = strength_scale;
+    uniform.height_and_profile.z = if spec.frequency.is_finite() { spec.frequency.max(0.0) } else { 0.0 };
+    expanded_culling_aabb_internal(source_aabb, strength_scale)
 }
 
 /// 用统一世界风场推进材质的当前帧与上一帧参数。
@@ -235,7 +245,8 @@ mod tests {
     use bevy::prelude::*; // 构造默认PBR材质、弱纹理句柄和测试风向。
 
     use super::{
-        create_tree_wind_material, update_tree_wind_material, update_tree_wind_material_with_phase,
+        VegetationHeightWeightedWind, bind_tree_wind_to_scene, create_tree_wind_material,
+        update_tree_wind_material, update_tree_wind_material_with_phase,
     }; // 同时验证旧接口与天气连续相位入口。
     use crate::mesh_wind::types::{TreeWindGpuFrame, TreeWindUniform}; // 验证三个及八个vec4固定布局。
     use crate::mesh_wind::{MeshWindLodLevel, MeshWindPart, TreeWindNoiseTexture}; // 选择详细叶簇并构造自有资源。
@@ -245,6 +256,32 @@ mod tests {
         assert_eq!(size_of::<TreeWindGpuFrame>(), 48); // 单帧固定三个vec4。
         assert_eq!(size_of::<TreeWindUniform>(), 128); // 完整Uniform固定八个vec4。
     } // 完成GPU ABI字节布局回归。
+
+    #[test]
+    fn scene_mesh_wind_converts_preset_heights_and_bounds_to_the_part() {
+        let source = Aabb::from_min_max(Vec3::ZERO, Vec3::splat(10.0));
+        let level = MeshWindLodLevel::High;
+        let part = MeshWindPart::Foliage;
+        let mut material = create_tree_wind_material(
+            StandardMaterial::default(), source, &TreeWindNoiseTexture(Handle::default()), level, part,
+        );
+        let transform = Transform::from_xyz(0.0, 6.0, 0.0).with_scale(Vec3::new(1.0, -2.0, 1.0));
+        let envelope = bind_tree_wind_to_scene(
+            &mut material,
+            level,
+            part,
+            transform,
+            VegetationHeightWeightedWind { root_height: 0.0, tip_height: 20.0, strength: 2.0, frequency: 1.75 },
+            source,
+        );
+        let uniform = material.extension.uniform;
+        // 垂直镜像时局部风梢在根部下方，两端仍要对应植株空间的零权重和满权重。
+        assert_eq!(uniform.root_and_min_height.w, 3.0);
+        assert_eq!(uniform.height_and_profile.x, -7.0);
+        assert_eq!(uniform.height_and_profile.y, 2.0);
+        assert_eq!(uniform.height_and_profile.z, 1.75);
+        assert!((envelope.half_extents.x - source.half_extents.x - 3.6).abs() < 0.00001);
+    }
 
     #[test] // 天气桥的相位补偿必须与上一帧速度、幅度一并进入运动向量历史。
     fn weather_phase_uses_reserved_slot_without_losing_history() {

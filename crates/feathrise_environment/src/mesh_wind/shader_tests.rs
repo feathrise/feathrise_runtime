@@ -14,15 +14,14 @@ use feathrise_vegetation::wind::{LocalWindPlugin, LocalWindWeather, WIND_WEATHER
 use wgpu::util::{DeviceExt, DownloadBuffer};
 
 const QUERY: &str = r#"
-import feathrise_vegetation::wind::field::{VegetationWindSample, sample_vegetation_wind};
+import feathrise_vegetation::wind::field::sample_vegetation_wind;
 import feathrise_environment::mesh_wind::shaders::wind::scene_mesh_wind_phase;
 
 @group(3) @binding(106) var<storage, read_write> phases: array<f32, 4>;
 
 @compute @workgroup_size(1) fn probe() {
-    let fallback = VegetationWindSample(vec2<f32>(1.0, 0.0), 0.0, 0.0, 0.0, 0.0);
-    let current = sample_vegetation_wind(vec3<f32>(0.0), false, fallback);
-    let previous = sample_vegetation_wind(vec3<f32>(0.0), true, fallback);
+    let current = sample_vegetation_wind(vec3<f32>(0.0), false);
+    let previous = sample_vegetation_wind(vec3<f32>(0.0), true);
     phases[0] = scene_mesh_wind_phase(0.0, previous, 10.0);
     phases[1] = scene_mesh_wind_phase(0.0, current, 10.0);
     phases[2] = scene_mesh_wind_phase(0.1, current, 10.0);
@@ -76,7 +75,7 @@ fn phase_shader(app: &App) -> String {
 }
 
 #[test]
-fn mesh_wind_preview_respects_the_shader_speed_limit_in_both_frames() {
+fn mesh_wind_phase_follows_preset_speed_in_both_frames() {
     let mut app = App::new();
     app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
         .init_asset::<Shader>()
@@ -131,16 +130,14 @@ fn mesh_wind_preview_respects_the_shader_speed_limit_in_both_frames() {
     *app.world_mut().resource_mut::<LocalWindWeather>() = LocalWindWeather {
         direction: Vec2::X,
         strength: 0.15,
-        tip_baseline: 0.16,
-        background_tip: 0.16,
-        background_speed: 1.10,
-        author_seconds: 0.4,
-        ..default()
+        seconds_offset: 0.4,
     };
     app.update();
-    app.world_mut()
-        .resource_mut::<LocalWindWeather>()
-        .author_seconds = 0.5;
+    {
+        let mut weather = app.world_mut().resource_mut::<LocalWindWeather>();
+        weather.strength = 0.90;
+        weather.seconds_offset = 0.5;
+    }
     app.update();
     let assets = app.world().resource::<Assets<ShaderBuffer>>();
     let weather = assets
@@ -195,8 +192,8 @@ fn mesh_wind_preview_respects_the_shader_speed_limit_in_both_frames() {
         })
         .unwrap();
     let values = receive.recv_timeout(timeout).unwrap().unwrap();
-    // 高频按 8 而非 11 推进，虚拟时钟接管后仍为 8；普通频率维持晴天 1.10。
-    for (bytes, expected) in values.chunks_exact(4).zip([3.2, 4.0, 4.8, 0.55]) {
+    // 高频仍按原上限 8 推进；普通频率等于预设的 1 倍，天气增强只改变摆幅。
+    for (bytes, expected) in values.chunks_exact(4).zip([3.2, 4.0, 4.8, 0.5]) {
         let actual = f32::from_le_bytes(bytes.try_into().unwrap());
         assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
     }

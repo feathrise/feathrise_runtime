@@ -159,7 +159,7 @@ pub(super) fn update(
                 - Vec3::Y * 18.0; // 与雨盘前移中心同源，移回地面附近。
             helpers::capture_view(
                 center,
-                super::super::rain::rain_velocity(output.wind, output.wind_direction),
+                super::super::rain::rain_velocity(output.wind_strength(), output.wind_direction),
             )
             .map(|(transform, matrix)| (transform, matrix, camera.order.saturating_sub(2))) // 同源斜风雨。
         }); // 得到完整捕获需求。

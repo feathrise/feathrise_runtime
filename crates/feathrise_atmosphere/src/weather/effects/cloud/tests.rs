@@ -39,16 +39,17 @@ fn cloud_cover_continuously_controls_opacity_and_visibility() {
 fn wind_scroll_is_continuous_paused_and_wrapped() {
     let calm_output = WeatherOutput {
         cloud_cover: 0.8, // 确保参数属于可见云幕状态。
-        wind: 0.0,        // 使用最低风力获取基础缓慢漂移。
+        wind_grade: 0.0,  // 静风时云幕不继续漂移。
         ..default()       // 其余连续天气通道保持晴天默认值。
     }; // 构造具有可见云量的低风样本。
     let storm_output = WeatherOutput {
-        wind: 1.0,     // 使用满风力验证更快滚动。
+        wind_grade: 20.0, // 使用最高风级验证更快滚动。
         ..calm_output  // 复用其余字段只提高风力。
     };
     let sky = Some(Color::srgb(0.3, 0.5, 0.8)); // 风力测试使用固定日景天空排除色调变量。
     let calm = cloud_curtain_profile(&calm_output, sky, true, None); // 计算低风滚动向量。
     let storm = cloud_curtain_profile(&storm_output, sky, true, None); // 计算满风滚动向量。
+    assert_eq!(calm.scroll_velocity, Vec2::ZERO);
     assert!(storm.scroll_velocity.length() > calm.scroll_velocity.length()); // 大雨风力必须使云幕移动更快。
     assert!(storm.scroll_velocity.x > 0.0); // 默认风场沿+X推动云层。
     assert_eq!(storm.scroll_velocity.y, 0.0); // 不再叠加地点专属的第二方向偏移。
@@ -253,7 +254,7 @@ fn cloud_curtain_is_single_layered_hidden_when_clear_and_removed_in_menu() {
     app.insert_resource(Assets::<DynamicCloudMaterial>::default()); // 提供世界视线动态云材质资产容器。
     let output = WeatherOutput {
         cloud_cover: 0.9, // 使用高云量触发云幕创建。
-        wind: 0.8,        // 使用强风验证滚动参数路径不会影响实例去重。
+        wind_grade: 14.0, // 使用强风验证滚动参数路径不会影响实例去重。
         ..default()       // 其余天气通道保持晴天默认值。
     }; // 从有效晴天输出构造阴雨云量。
     app.insert_resource(output); // 提供被测云幕系统的连续输入。

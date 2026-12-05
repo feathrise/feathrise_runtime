@@ -200,7 +200,7 @@ impl Plugin for GameScenePlugin {
             shared::scene_detail_quality::SceneDetailQualityPlugin, // 固定景观新旧 LOD 节点统一继承持久场景细节档。
             ScenesPlugin, // 最后装配当前三个场景及其 GPU 叶片内容。
             shared::surface_weather::SurfaceWeatherPlugin, // 场景材质与区域天气只通过唯一固定GPU桥交汇。
-            shared::vegetation_weather::VegetationWeatherPlugin, // 天气解析后统一派生植被风向、摆幅和动画速度。
+            shared::vegetation_weather::VegetationWeatherPlugin, // 天气解析后同步背景风与共享动画时钟。
             shared::rain_shelter::RainShelterPlugin, // 无碰撞屋檐通过显式小代理接入所有雨效。
         )); // 完成场景公共插件与私有内容的稳定注册顺序。
         app.add_observer(shared::placement_data::animation_controller::bind_ready_model);

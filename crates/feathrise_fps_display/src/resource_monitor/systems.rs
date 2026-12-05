@@ -92,7 +92,7 @@ pub(super) struct ResourceMonitorPanelParams<'w, 's> {
     grass_render_stats: Option<Res<'w, GpuBladeRenderStats>>, // 上一完整RenderApp草地流水线快照。
     grass_gpu_stats: Option<Res<'w, GpuBladeGpuReadbackStats>>, // 三缓冲异步实例统计快照。
     grass_gpu_timing: Option<Res<'w, GpuBladeGpuTimingStats>>, // 时间戳与管线统计快照。
-    grass_interaction: Option<Res<'w, GpuBladeInteraction>>,  // 主世界三层风场与踩踏源快照。
+    grass_interaction: Option<Res<'w, GpuBladeInteraction>>,  // 主世界踩踏源快照。
     grass_streaming: Option<Res<'w, GpuBladeStreamingStats>>, // 阶段5预测、淡入与常驻资产生命周期快照。
     blade_adoption: Option<Res<'w, VegetationBladeAdoptionStatus>>, // 当前版本可见窗口采用阶段和分子/分母。
     mesh_queries: MeshMonitorQueries<'w>, // 只读当前Mesh页对应的原型及已有统计。
@@ -263,7 +263,7 @@ pub(super) fn update_resource_monitor_panel(
         grass_render_stats,      // 解构可选草地流水线快照。
         grass_gpu_stats,         // 解构可选草地实例回读。
         grass_gpu_timing,        // 解构可选草地GPU查询。
-        grass_interaction,       // 解构可选风场与踩踏源。
+        grass_interaction,       // 解构可选踩踏源。
         grass_streaming,         // 解构可选流送状态。
         blade_adoption,          // 解构可选解析密度采用快照。
         mesh_queries,

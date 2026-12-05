@@ -27,8 +27,7 @@ pub use diagnostics::{GpuBladeStreamingPhase, GpuBladeStreamingStats};
 pub(crate) use frame_counters::GpuBladeRenderFrameCounters;
 pub use frame_counters::GpuBladeRenderStats;
 pub use interaction::{
-    GPU_GRASS_DEFAULT_WIND_TIP_STRENGTH, GPU_GRASS_INTERACTION_SOURCE_CAPACITY,
-    GPU_GRASS_MAX_WIND_TIP_STRENGTH, GpuBladeInteraction, GpuBladeInteractionSource,
+    GPU_GRASS_INTERACTION_SOURCE_CAPACITY, GpuBladeInteraction, GpuBladeInteractionSource,
 };
 pub use profiles::{GpuBladeProfile, GpuBladeProfileBank, GpuBladeProfileBanks, GpuBladeProfiles}; // 四槽兼容表与任意数量动态批次同时保持公开。
 
