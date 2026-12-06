@@ -560,10 +560,10 @@ mod tests {
         assert!(common.contains("@binding(122)")); // 采样器与 Rust AsBindGroup 同槽。
         assert!(common.contains("@binding(123)")); // 整数页表与 Rust AsBindGroup 同槽。
         assert!(common.contains("fn stable_world_xz")); // 粗层不能随组合实体的最细格平移而游动。
-        assert!(main_vertex.contains("clipmap_height::height_at")); // 主顶点位移。
-        assert!(prepass_vertex.contains("clipmap_height::height_at")); // 阴影/预通道位移。
-        assert!(main_vertex.contains("clipmap_height::stable_world_xz")); // Forward 使用世界稳定层中心。
-        assert!(prepass_vertex.contains("clipmap_height::stable_world_xz")); // 深度/阴影位置必须一致。
+        assert!(main_vertex.contains("clipmap_height::surface_position")); // 主顶点位移。
+        assert!(prepass_vertex.contains("clipmap_height::surface_position")); // 阴影/预通道位移。
+        assert!(main_vertex.contains("clipmap_height::surface_xz")); // Forward 使用世界稳定层中心。
+        assert!(prepass_vertex.contains("clipmap_height::surface_xz")); // 深度/阴影位置必须一致。
         assert!(prepass_vertex.contains("previous_world_position = out.world_position")); // 静止世界地形的运动向量。
         assert!(main_fragment.contains("clipmap_height::inside_surface")); // 主画面场景边界与洞口一致裁切。
         assert!(prepass_fragment.contains("clipmap_height::inside_surface")); // 阴影/深度不能封住洞口。

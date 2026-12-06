@@ -1,15 +1,18 @@
-//! 工作背景下的选中投影。原始网格绘入单通道遮罩，合成时只在覆盖范围外画橙边。
+//! 原始网格绘入同一选中遮罩，合成时只在实际投影外画轮廓。
 
-use super::ShadingView;
+use crate::DynamicSparseClipmapPrimitive;
 use bevy::{
     asset::{embedded_asset, load_embedded_asset},
     camera::{MainPassResolutionOverride, Viewport},
     core_pipeline::{Core3dSystems, FullscreenShader, core_3d, schedule::Core3d},
     mesh::{MeshVertexBufferLayoutRef, VertexAttributeValues},
+    pbr::{PreparedMaterial, RenderMaterialInstances},
     prelude::*,
     render::{
         Extract, ExtractSchedule, RenderApp, RenderStartup,
         camera::ExtractedCamera,
+        erased_render_asset::ErasedRenderAssets,
+        material_bind_groups::MaterialBindGroupAllocators,
         mesh::{RenderMesh, RenderMeshBufferInfo, allocator::MeshAllocator},
         render_asset::RenderAssets,
         render_phase::TrackedRenderPass,
@@ -18,13 +21,11 @@ use bevy::{
             *,
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
-        sync_world::RenderEntity,
+        sync_world::{MainEntity, RenderEntity},
         texture::TextureCache,
         view::{ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms},
     },
 };
-
-const MAX_PRIMITIVES: usize = 64; // 与选择解析的完整发布上限一致。
 
 /// 仅引用已有网格实体。提取时读取已经传播的世界变换，包括父级非均匀缩放和剪切。
 #[derive(Component, PartialEq, Eq)]
@@ -32,7 +33,7 @@ pub struct SelectionOutline(Vec<Entity>);
 
 impl SelectionOutline {
     pub fn new(entities: Vec<Entity>) -> Self {
-        debug_assert!(!entities.is_empty() && entities.len() <= MAX_PRIMITIVES);
+        debug_assert!(!entities.is_empty());
         Self(entities)
     }
 }
@@ -52,7 +53,7 @@ pub fn supports_selection_outline(mesh: &Mesh, material: &StandardMaterial) -> b
 }
 
 #[derive(Component)]
-struct OutlineSources(Vec<(AssetId<Mesh>, Mat4)>);
+pub(super) struct OutlineSources(Vec<(AssetId<Mesh>, Mat4, Option<MainEntity>)>);
 
 fn extract_selection(
     mut commands: Commands,
@@ -61,31 +62,30 @@ fn extract_selection(
             (
                 &RenderEntity,
                 Option<&SelectionOutline>,
-                Option<&ShadingView>,
+                &Camera,
             ),
             With<Camera3d>,
         >,
     >,
-    meshes: Extract<Query<(&Mesh3d, &GlobalTransform, &InheritedVisibility)>>,
+    meshes: Extract<Query<(&Mesh3d, &GlobalTransform, &InheritedVisibility, Has<DynamicSparseClipmapPrimitive>)>>,
 ) {
-    for (camera, selection, shading) in &views {
+    for (render_entity, selection, camera) in &views {
         let sources = selection
-            .filter(|selection| (1..=MAX_PRIMITIVES).contains(&selection.0.len()))
-            .filter(|_| shading.is_some_and(ShadingView::uses_work_background))
+            .filter(|_| camera.is_active)
             .and_then(|selection| {
                 selection
                     .0
                     .iter()
                     .map(|entity| {
-                        let (mesh, transform, visible) = meshes.get(*entity).ok()?;
-                        visible.get().then(|| (mesh.0.id(), transform.to_matrix()))
+                        let (mesh, transform, visible, height) = meshes.get(*entity).ok()?;
+                        visible.get().then(|| (mesh.0.id(), transform.to_matrix(), height.then(|| MainEntity::from(*entity))))
                     })
                     .collect::<Option<Vec<_>>>()
             });
         if let Some(sources) = sources {
-            commands.entity(camera.id()).insert(OutlineSources(sources));
+            commands.entity(render_entity.id()).insert(OutlineSources(sources));
         } else {
-            commands.entity(camera.id()).remove::<OutlineSources>();
+            commands.entity(render_entity.id()).remove::<OutlineSources>();
         }
     }
 }
@@ -99,23 +99,26 @@ struct OutlinePipelines {
 }
 
 impl SpecializedMeshPipeline for OutlinePipelines {
-    type Key = ();
+    type Key = Option<BindGroupLayoutDescriptor>;
 
     fn specialize(
         &self,
-        _: (),
+        height_layout: Self::Key,
         layout: &MeshVertexBufferLayoutRef,
     ) -> Result<RenderPipelineDescriptor, SpecializedMeshPipelineError> {
-        let positions = layout
-            .0
-            .get_layout(&[Mesh::ATTRIBUTE_POSITION.at_shader_location(0)])?;
-        let defs = vec![bevy::shader::ShaderDefVal::Bool(
-            "SELECTION_MASK".into(),
-            true,
-        )];
+        let mut attributes = vec![Mesh::ATTRIBUTE_POSITION.at_shader_location(0)];
+        let mut groups = vec![self.mask_layout.clone()];
+        let mut defs = vec!["SELECTION_MASK".into()];
+        if let Some(height_layout) = height_layout {
+            attributes.push(Mesh::ATTRIBUTE_UV_1.at_shader_location(1));
+            groups.push(height_layout);
+            defs.push("SELECTION_HEIGHT".into());
+            defs.push(bevy::shader::ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 1));
+        }
+        let positions = layout.0.get_layout(&attributes)?;
         Ok(RenderPipelineDescriptor {
             label: Some("editor_selection_mask".into()),
-            layout: vec![self.mask_layout.clone()],
+            layout: groups,
             vertex: VertexState {
                 shader: self.shader.clone(),
                 shader_defs: defs.clone(),
@@ -136,9 +139,9 @@ impl SpecializedMeshPipeline for OutlinePipelines {
 }
 
 impl SpecializedRenderPipeline for OutlinePipelines {
-    type Key = TextureFormat;
+    type Key = (TextureFormat, u32);
 
-    fn specialize(&self, format: TextureFormat) -> RenderPipelineDescriptor {
+    fn specialize(&self, (format, samples): Self::Key) -> RenderPipelineDescriptor {
         RenderPipelineDescriptor {
             label: Some("editor_selection_outline".into()),
             layout: vec![self.composite_layout.clone()],
@@ -154,6 +157,7 @@ impl SpecializedRenderPipeline for OutlinePipelines {
                 ..default()
             }),
             depth_stencil: Some(super::render::author_color_depth()),
+            multisample: MultisampleState { count: samples, ..default() },
             ..default()
         }
     }
@@ -217,6 +221,24 @@ impl PreparedOutline {
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+struct HeightMaterials<'w> {
+    materials: Option<Res<'w, ErasedRenderAssets<PreparedMaterial>>>,
+    instances: Option<Res<'w, RenderMaterialInstances>>,
+    bindings: Option<Res<'w, MaterialBindGroupAllocators>>,
+}
+
+impl HeightMaterials<'_> {
+    fn get(&self, entity: MainEntity) -> Option<(&BindGroupLayoutDescriptor, &BindGroup)> {
+        // 直接借用当前地形实际使用的高度页、实例矩阵和洞口参数，无需同步生成代理网格。
+        let instance = self.instances.as_ref()?.instances.get(&entity)?;
+        let material = self.materials.as_ref()?.get(instance.asset_id)?;
+        let allocator = self.bindings.as_ref()?.get(&instance.asset_id.type_id())?;
+        let binding = allocator.get(material.binding.group)?.bind_group()?;
+        Some((material.properties.material_layout.as_ref()?, binding))
+    }
+}
+
 fn prepare_outline(
     view: ViewQuery<(
         Option<&OutlineSources>,
@@ -232,6 +254,7 @@ fn prepare_outline(
     meshes: Res<RenderAssets<RenderMesh>>,
     allocator: Res<MeshAllocator>,
     views: Res<ViewUniforms>,
+    material_sources: HeightMaterials,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     mut textures: ResMut<TextureCache>,
@@ -244,18 +267,23 @@ fn prepare_outline(
     let (selection, target, camera, view_offset, resolution) = view.into_inner();
     let Some(selection) = selection else { return; };
     let size = target.main_texture().size();
-    // 工作背景持有单采样附件租约；换挡时跳过尚未归还的旧附件。
-    if target.sampled_main_texture().is_some() || size.width == 0 || size.height == 0 {
+    if size.width == 0 || size.height == 0 {
         return;
     }
-    let composite = composite_pipelines.specialize(&cache, &programs, target.main_texture_format());
+    let samples = target.sampled_main_texture().map_or(1, |texture| texture.sample_count());
+    let composite = composite_pipelines.specialize(&cache, &programs, (target.main_texture_format(), samples));
     transforms.clear();
     let mut draws = Vec::with_capacity(selection.0.len());
-    for (id, world_from_model) in &selection.0 {
+    for (id, world_from_model, height) in &selection.0 {
         let (Some(mesh), Some(vertex)) = (meshes.get(*id), allocator.mesh_vertex_slice(id)) else {
             return;
         };
-        let Ok(pipeline) = mask_pipelines.specialize(&cache, &programs, (), &mesh.layout) else {
+        let height = if let Some(entity) = height {
+            let Some(source) = material_sources.get(*entity) else { return; };
+            Some(source)
+        } else { None };
+        let key = height.as_ref().map(|(layout, _)| (*layout).clone());
+        let Ok(pipeline) = mask_pipelines.specialize(&cache, &programs, key, &mesh.layout) else {
             return;
         };
         let Some(pipeline) = cache.get_render_pipeline(pipeline) else {
@@ -279,6 +307,7 @@ fn prepare_outline(
             mesh.vertex_count,
             index,
             transforms.push(world_from_model),
+            height.map(|(_, binding)| binding),
         ));
     }
     if cache.get_render_pipeline(composite).is_none() {
@@ -326,9 +355,10 @@ fn prepare_outline(
         if let Some(viewport) = &viewport {
             pass.set_camera_viewport(viewport);
         }
-        for (pipeline, vertex, vertex_count, index, offset) in draws {
+        for (pipeline, vertex, vertex_count, index, offset, height) in draws {
             pass.set_render_pipeline(pipeline);
             pass.set_bind_group(0, &mask_uniforms, &[view_offset.offset, offset]);
+            if let Some(height) = height { pass.set_bind_group(1, height, &[]); }
             pass.set_vertex_buffer(0, vertex.buffer.slice(..));
             if let Some((index, count, format)) = index {
                 pass.set_index_buffer(index.buffer.slice(..), format);
