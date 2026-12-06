@@ -12,6 +12,7 @@ use bevy::{
         Extract, ExtractSchedule, RenderApp, RenderStartup,
         camera::ExtractedCamera,
         erased_render_asset::ErasedRenderAssets,
+        extract_component::{ComponentUniforms, DynamicUniformIndex, UniformComponentPlugin},
         material_bind_groups::MaterialBindGroupAllocators,
         mesh::{RenderMesh, RenderMeshBufferInfo, allocator::MeshAllocator},
         render_asset::RenderAssets,
@@ -28,13 +29,24 @@ use bevy::{
 };
 
 /// 仅引用已有网格实体。提取时读取已经传播的世界变换，包括父级非均匀缩放和剪切。
-#[derive(Component, PartialEq, Eq)]
-pub struct SelectionOutline(Vec<Entity>);
+#[derive(Component, PartialEq)]
+pub struct SelectionOutline {
+    entities: Vec<Entity>,
+    color: LinearRgba,
+}
 
 impl SelectionOutline {
+    pub const DEFAULT_COLOR: LinearRgba = LinearRgba::rgb(1.55, 0.46, 0.014);
+
     pub fn new(entities: Vec<Entity>) -> Self {
         debug_assert!(!entities.is_empty());
-        Self(entities)
+        Self { entities, color: Self::DEFAULT_COLOR }
+    }
+
+    /// 线性颜色由作者视口提供，描边宽度和遮罩继续共用。
+    pub fn with_color(mut self, color: LinearRgba) -> Self {
+        self.color = color;
+        self
     }
 }
 
@@ -55,6 +67,11 @@ pub fn supports_selection_outline(mesh: &Mesh, material: &StandardMaterial) -> b
 #[derive(Component)]
 pub(super) struct OutlineSources(Vec<(AssetId<Mesh>, Mat4, Option<MainEntity>)>);
 
+#[derive(Component, Clone, ShaderType)]
+struct OutlineColor {
+    rgba: Vec4,
+}
+
 fn extract_selection(
     mut commands: Commands,
     views: Extract<
@@ -73,19 +90,21 @@ fn extract_selection(
         let sources = selection
             .filter(|_| camera.is_active)
             .and_then(|selection| {
-                selection
-                    .0
+                let sources = selection
+                    .entities
                     .iter()
                     .map(|entity| {
                         let (mesh, transform, visible, height) = meshes.get(*entity).ok()?;
                         visible.get().then(|| (mesh.0.id(), transform.to_matrix(), height.then(|| MainEntity::from(*entity))))
                     })
-                    .collect::<Option<Vec<_>>>()
+                    .collect::<Option<Vec<_>>>()?;
+                let color = selection.color;
+                Some((OutlineSources(sources), OutlineColor { rgba: Vec4::new(color.red, color.green, color.blue, 1.0) }))
             });
         if let Some(sources) = sources {
-            commands.entity(render_entity.id()).insert(OutlineSources(sources));
+            commands.entity(render_entity.id()).insert(sources);
         } else {
-            commands.entity(render_entity.id()).remove::<OutlineSources>();
+            commands.entity(render_entity.id()).remove::<(OutlineSources, OutlineColor)>();
         }
     }
 }
@@ -177,9 +196,9 @@ fn setup(mut commands: Commands, assets: Res<AssetServer>, fullscreen: Res<Fulls
         ),
         composite_layout: BindGroupLayoutDescriptor::new(
             "editor_selection_outline",
-            &BindGroupLayoutEntries::single(
+            &BindGroupLayoutEntries::sequential(
                 ShaderStages::FRAGMENT,
-                texture_2d(TextureSampleType::Float { filterable: false }),
+                (texture_2d(TextureSampleType::Float { filterable: false }), uniform_buffer::<OutlineColor>(true)),
             ),
         ),
         shader: load_embedded_asset!(assets.as_ref(), "selection_outline.wesl"),
@@ -189,6 +208,7 @@ fn setup(mut commands: Commands, assets: Res<AssetServer>, fullscreen: Res<Fulls
 
 pub(super) fn install(app: &mut App) {
     embedded_asset!(app, "selection_outline.wesl");
+    app.add_plugins(UniformComponentPlugin::<OutlineColor>::default());
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render
             .init_resource::<SpecializedMeshPipelines<OutlinePipelines>>()
@@ -206,17 +226,17 @@ pub(super) fn install(app: &mut App) {
 }
 
 #[derive(Resource, Default)]
-pub(super) struct PreparedOutline(Option<(Entity, CachedRenderPipelineId, BindGroup)>);
+pub(super) struct PreparedOutline(Option<(Entity, CachedRenderPipelineId, BindGroup, u32)>);
 
 impl PreparedOutline {
     pub(super) fn draw<'w>(&'w self, entity: Entity, cache: &'w PipelineCache, pass: &mut TrackedRenderPass<'w>) {
-        let Some((view, pipeline, binding)) = &self.0 else { return; };
+        let Some((view, pipeline, binding, color_offset)) = &self.0 else { return; };
         if *view != entity {
             return;
         }
         let Some(pipeline) = cache.get_render_pipeline(*pipeline) else { return; };
         pass.set_render_pipeline(pipeline);
-        pass.set_bind_group(0, binding, &[]);
+        pass.set_bind_group(0, binding, &[*color_offset]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -242,6 +262,7 @@ impl HeightMaterials<'_> {
 fn prepare_outline(
     view: ViewQuery<(
         Option<&OutlineSources>,
+        Option<&DynamicUniformIndex<OutlineColor>>,
         &ViewTarget,
         &ExtractedCamera,
         &ViewUniformOffset,
@@ -254,6 +275,7 @@ fn prepare_outline(
     meshes: Res<RenderAssets<RenderMesh>>,
     allocator: Res<MeshAllocator>,
     views: Res<ViewUniforms>,
+    colors: Res<ComponentUniforms<OutlineColor>>,
     material_sources: HeightMaterials,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
@@ -264,8 +286,9 @@ fn prepare_outline(
 ) {
     let entity = view.entity();
     prepared.0 = None;
-    let (selection, target, camera, view_offset, resolution) = view.into_inner();
-    let Some(selection) = selection else { return; };
+    let (selection, color_index, target, camera, view_offset, resolution) = view.into_inner();
+    let (Some(selection), Some(color_index)) = (selection, color_index) else { return; };
+    let Some(color_uniform) = colors.uniforms().binding() else { return; };
     let size = target.main_texture().size();
     if size.width == 0 || size.height == 0 {
         return;
@@ -375,7 +398,7 @@ fn prepare_outline(
     let outline = device.create_bind_group(
         "editor_selection_outline",
         &cache.get_bind_group_layout(&programs.composite_layout),
-        &BindGroupEntries::single(&mask.default_view),
+        &BindGroupEntries::sequential((&mask.default_view, color_uniform)),
     );
-    prepared.0 = Some((entity, composite, outline));
+    prepared.0 = Some((entity, composite, outline, color_index.index()));
 }

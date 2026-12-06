@@ -1,6 +1,6 @@
-// 当前视图射线与工作平面解析求交；不依赖场景边界、有限窗口或实体深度。
+// 当前视图射线与工作平面解析求交，并用同一相机的场景深度裁定遮挡。
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
-import bevy_render::view::View;
+import bevy_render::view::{View, view_z_to_depth_ndc};
 
 @group(0) @binding(0) var<uniform> view: View;
 struct Grid {
@@ -10,6 +10,11 @@ struct Grid {
     axis_v: vec4<f32>,
 }
 @group(0) @binding(1) var<uniform> grid: Grid;
+
+struct GridFragment {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+}
 
 fn lines(coordinate: vec2<f32>, footprint: vec2<f32>, spacing: f32) -> f32 {
     let cell = coordinate / spacing;
@@ -33,7 +38,7 @@ fn over(base: vec4<f32>, color: vec3<f32>, alpha: f32) -> vec4<f32> {
     return vec4<f32>(color * alpha + base.rgb * (1.0-alpha), alpha + base.a * (1.0-alpha));
 }
 @fragment
-fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+fn fragment(in: FullscreenVertexOutput) -> GridFragment {
     let uv = (in.position.xy - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;
     let ndc = uv * vec2<f32>(2.0,-2.0) + vec2<f32>(-1.0,1.0);
     // z=0在透视无限反向投影下会落到无穷远，使用1与0.5兼容透视和正交。
@@ -41,9 +46,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let mid_h = view.view_from_clip * vec4<f32>(ndc,0.5,1.0);
     let near_view = near_h.xyz / near_h.w;
     let mid_view = mid_h.xyz / mid_h.w;
+    let view_ray = mid_view - near_view;
     // 先在观察空间相减，避免大坐标抵消不足一米的射线；方向以w=0转世界，不叠加相机平移。
     let near = (view.world_from_view * vec4<f32>(near_view,1.0)).xyz;
-    let ray = (view.world_from_view * vec4<f32>(mid_view-near_view,0.0)).xyz;
+    let ray = (view.world_from_view * vec4<f32>(view_ray,0.0)).xyz;
     let denominator = dot(ray,grid.plane.xyz);
     let safe_denominator = select(-1.0,1.0,denominator>=0.0) * max(abs(denominator),0.000001);
     let t = (grid.plane.w - dot(near,grid.plane.xyz)) / safe_denominator;
@@ -76,6 +82,11 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // 先统一计算导数再裁无交点/近平行射线，避免非一致控制流的导数和地平线闪烁。
     let angle = abs(denominator) / max(length(ray),0.000001);
     let fade = smoothstep(0.0002,0.003,angle);
-    let valid = t>=0.0 && all(uv>=vec2<f32>(0.0)) && all(uv<=vec2<f32>(1.0));
-    return color * fade * select(0.0,1.0,valid);
+    // 同一交点在观察空间还原深度，避免世界大坐标来回转换损失精度。
+    let depth = view_z_to_depth_ndc(near_view.z + view_ray.z*t, view.clip_from_view);
+    let valid = t>=0.0 && depth>=0.0 && depth<=1.0
+        && all(uv>=vec2<f32>(0.0)) && all(uv<=vec2<f32>(1.0));
+    if !valid { discard; }
+    // 微量反向 Z 前移抵消浮点舍入，让同平面格线保持稳定。
+    return GridFragment(color * fade, min(1.0, depth * 1.0000005));
 }
