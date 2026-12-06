@@ -28,6 +28,7 @@ fn mask_fragment(input: MaskOutput) -> @location(0) f32 {
 }
 
 @if(!SELECTION_MASK) @group(0) @binding(0) var coverage: texture_2d<f32>;
+@if(!SELECTION_MASK) @group(0) @binding(1) var<uniform> outline_color: vec4<f32>;
 @if(!SELECTION_MASK)
 fn sample_coverage(p: vec2<i32>, edge: vec2<i32>) -> f32 {
     return textureLoad(coverage, clamp(p, vec2<i32>(0), edge), 0).r;
@@ -53,5 +54,5 @@ fn outline_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4
                     neighbor_coverage(p, edge, vec2<i32>(3, 0)));
     let alpha = max(max(core, transition * 0.92), outer * 0.78);
     if alpha == 0.0 { discard; }
-    return vec4<f32>(1.55, 0.46, 0.014, alpha); // 补偿 HDR 色调映射，让橙边在浅色表面旁仍然清楚。
+    return vec4<f32>(outline_color.rgb, alpha);
 }

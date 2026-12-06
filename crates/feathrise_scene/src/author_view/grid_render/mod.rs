@@ -84,10 +84,11 @@ impl SpecializedRenderPipeline for GridPipeline {
             depth_stencil: Some(DepthStencilState {
                 format: CORE_3D_DEPTH_FORMAT,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(CompareFunction::Always),
+                // 交点的反向 Z 来自片元，复用相机实际场景深度及当前 MSAA 采样数。
+                depth_compare: Some(CompareFunction::GreaterEqual),
                 stencil: StencilState::default(),
                 bias: DepthBiasState::default(),
-            }), // 匹配正式透明通道附件，只叠加参考线，不改真实深度、遮挡或拾取。
+            }), // 参考线参与遮挡，但不会写入真实深度或改变后续绘制。
             multisample: MultisampleState { count: samples, ..default() },
             ..default()
         }
