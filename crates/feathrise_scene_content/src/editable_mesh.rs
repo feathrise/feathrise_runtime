@@ -124,7 +124,7 @@ impl EditableMeshGeometry {
         }
         let [x, z] = size_mm.map(|size| size as i32);
         let vertices = vec![[-x, 0, -z], [-x, 0, z], [x, 0, z], [x, 0, -z]];
-        Self::construct(vertices, vec![MeshFace::new(&[0, 1, 2, 3])?], true)
+        Self::from_open_surface(vertices, vec![MeshFace::new(&[0, 1, 2, 3])?])
     }
 
     pub fn is_open(&self) -> bool { self.0.open_surface }
@@ -146,6 +146,11 @@ impl EditableMeshGeometry {
 
     pub fn from_owned_parts(vertices: Vec<[i32; 3]>, faces: Vec<MeshFace>) -> Result<Self, String> {
         Self::construct(vertices, faces, false)
+    }
+
+    /// 同一套作者网格也用于有开口边的曲面，例如平面、折面和环形围挡。
+    pub fn from_open_surface(vertices: Vec<[i32; 3]>, faces: Vec<MeshFace>) -> Result<Self, String> {
+        Self::construct(vertices, faces, true)
     }
 
     /// 拓扑操作继承作者来源的开口或闭合约定，不能让坏闭壳悄悄降级为开口面。

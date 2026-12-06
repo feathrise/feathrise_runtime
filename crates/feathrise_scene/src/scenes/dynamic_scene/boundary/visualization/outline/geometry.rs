@@ -1,9 +1,9 @@
-//! 按原始作者线段生成固定批次地表轮廓，端点高度与编辑器调用同一函数。
+//! 按作者网格边或旧折线生成固定批次辅助线。
 use bevy::prelude::*;
 use feathrise_scene_content::{
-    SceneBoundariesAsset, SceneManifestAsset, boundary_display_point, boundary_footprint_lines,
+    SceneBoundariesAsset, SceneManifestAsset, boundary_display_point,
 };
-const PARTS_PER_BATCH: usize = 256; // 每批最多1536顶点；隐藏路径也占预算。
+const PARTS_PER_BATCH: usize = 256; // 每批最多512顶点；隐藏路径也占预算。
 #[derive(Clone, Copy, Default)]
 pub(super) struct Cursor {
     path: usize,
@@ -24,24 +24,25 @@ pub(super) fn build(
     while cursor.path < document.paths.len() && budget > 0 {
         let path = &document.paths[cursor.path];
         let len = path.points.len();
-        let count = len.saturating_sub(1) + usize::from(path.closed && len >= 3);
+        let count = path.surface.as_ref().map_or_else(
+            || len.saturating_sub(1) + usize::from(path.closed && len >= 3),
+            |surface| surface.geometry.edges().len(),
+        );
         if !path.visible || cursor.segment >= count {
             cursor.path += 1;
             cursor.segment = 0;
             budget -= 1; // 空/隐藏路径同样消耗预算，不能绕过上限扫描百万条。
             continue;
         }
-        let start = path.points[cursor.segment];
-        let end = path.points[(cursor.segment + 1) % len];
-        if let Some(lines) = boundary_footprint_lines(start, end, path.thickness) {
-            for (start, end) in lines {
-                asset.line(
-                    boundary_display_point(Some(heights), manifest, start),
-                    boundary_display_point(Some(heights), manifest, end),
-                    Color::srgba(0.45, 0.68, 0.67, 0.55),
-                ); // 普通选择轮廓，不含控制点/整面/高亮。
-            }
-        }
+        let (start, end) = if let Some(surface) = &path.surface {
+            let [a, b] = surface.geometry.edges()[cursor.segment];
+            (surface.world_point(a), surface.world_point(b))
+        } else {
+            // 旧折线仍沿用贴地中心辅助线；网格使用实际拓扑边。
+            let display = |point| boundary_display_point(Some(heights), manifest, point);
+            (display(path.points[cursor.segment]), display(path.points[(cursor.segment + 1) % len]))
+        };
+        asset.line(start, end, Color::srgba(0.45, 0.68, 0.67, 0.55));
         cursor.segment += 1;
         budget -= 1;
     }
@@ -73,7 +74,7 @@ mod tests {
         let heights = [u16::MAX; 4];
         let first = build(&document, &manifest, &heights, Cursor::default());
         let vertices = &first.asset.buffer().list_positions;
-        assert_eq!(vertices.len(), 6); // 890m原始段仍是3条完整线，不能使用128m物理切段制造额外贴地点。
+        assert_eq!(vertices.len(), 2); // 890m原始段保持一条中心线，不显示物理分块接缝。
         assert!(vertices.iter().all(|p| (p.y - 10.35).abs() < 0.0001));
         assert_eq!(vertices[0], Vec3::new(10.0, 10.35, 10.0));
         assert_eq!(vertices[1], Vec3::new(900.0, 10.35, 10.0));

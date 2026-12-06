@@ -1,4 +1,4 @@
-//! 只在构造／解码时校验有向闭壳或单边界开口面的邻接、坐标及自交。
+//! 只在构造／解码时校验有向闭壳或开口面的邻接、坐标及自交。
 
 use super::{EDITABLE_CUBOID_EDGES, MeshFace, spatial::TriangleIndex, triangulation::visit_face_triangles};
 use bevy::math::DVec3;
@@ -88,11 +88,12 @@ type EdgesWithFaces = (Vec<[usize; 2]>, Vec<[usize; 2]>);
 
 fn validate_topology(count: usize, faces: &[MeshFace], open_surface: bool) -> Result<EdgesWithFaces, String> {
     let mut canonical_faces = HashSet::with_capacity(faces.len());
-    // 连通闭壳的 Euler 值为2，单边界开口面的 Euler 值为1。
-    let expected_edges = count + faces.len() - 2 + usize::from(open_surface);
-    let topology_error = if open_surface { "开口网格必须保持单一连续边界" } else { "当前编辑网格必须保持单一无孔闭壳" };
-    let mut edge_lookup = HashMap::with_capacity(expected_edges);
-    let mut edges = Vec::<EdgeUse>::with_capacity(expected_edges);
+    // 无柄曲面的 Euler 值为 2 - 边界环数。每个边界环至少消耗三个不同的边界点。
+    let closed_edges = count + faces.len() - 2;
+    let edge_budget = closed_edges + if open_surface { count / 3 } else { 0 };
+    let topology_error = if open_surface { "开口网格必须保持连续，边界须分别组成闭环" } else { "当前编辑网格必须保持单一无孔闭壳" };
+    let mut edge_lookup = HashMap::with_capacity(closed_edges);
+    let mut edges = Vec::<EdgeUse>::with_capacity(closed_edges);
     let mut incident = vec![Vec::new(); count];
 
     for (face_index, face) in faces.iter().enumerate() {
@@ -110,7 +111,7 @@ fn validate_topology(count: usize, faces: &[MeshFace], open_surface: bool) -> Re
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     // 及早拒绝不能满足当前 Euler 值的输入，限制临时邻接占用。
-                    if edges.len() == expected_edges {
+                    if edges.len() == edge_budget {
                         return Err(topology_error.into());
                     }
                     let index = edges.len();
@@ -131,12 +132,16 @@ fn validate_topology(count: usize, faces: &[MeshFace], open_surface: bool) -> Re
     if incident.iter().any(Vec::is_empty) {
         return Err("可编辑网格不能保留无关联顶点".into());
     }
-    if expected_edges != edges.len() || edges.iter().any(|edge| edge.sides.contains(&None)) != open_surface {
+    if edges.iter().any(|edge| edge.sides.contains(&None)) != open_surface {
         return Err(topology_error.into());
     }
     // 耳切边界最多16点，理论边数也已由Euler约束；临时邻接与校验哈希可先释放。
     validate_connected(&incident, &edges)?;
     validate_one_rings(&incident, &edges, faces.len())?;
+    let boundary_loops = if open_surface { count_boundary_loops(&incident, &edges) } else { 0 };
+    if closed_edges + boundary_loops != edges.len() {
+        return Err(topology_error.into());
+    }
     drop(incident);
 
     let mut ordered_edges = Vec::with_capacity(edges.len());
@@ -167,6 +172,30 @@ fn validate_topology(count: usize, faces: &[MeshFace], open_surface: bool) -> Re
 
 fn face_index(face: Option<NonZeroU32>) -> usize {
     face.map_or(usize::MAX, |index| (index.get() - 1) as usize)
+}
+
+fn count_boundary_loops(incident: &[Vec<usize>], edges: &[EdgeUse]) -> usize {
+    let mut visited = vec![false; incident.len()];
+    let mut pending = Vec::new();
+    let mut loops = 0;
+    for (start, adjoining) in incident.iter().enumerate() {
+        if visited[start] || !adjoining.iter().any(|&i| edges[i].sides.contains(&None)) {
+            continue;
+        }
+        loops += 1;
+        visited[start] = true;
+        pending.push(start);
+        while let Some(vertex) = pending.pop() {
+            for edge in incident[vertex].iter().map(|&i| &edges[i]).filter(|edge| edge.sides.contains(&None)) {
+                let [a, b] = edge.endpoints;
+                let next = if a == vertex { b } else { a };
+                if !std::mem::replace(&mut visited[next], true) {
+                    pending.push(next);
+                }
+            }
+        }
+    }
+    loops
 }
 
 fn validate_connected(incident: &[Vec<usize>], edges: &[EdgeUse]) -> Result<(), String> {
