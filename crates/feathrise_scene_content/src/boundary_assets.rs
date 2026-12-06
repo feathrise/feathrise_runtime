@@ -1,10 +1,12 @@
-//! 区域边界作者数据、校验规则与静态碰撞线段派生。
-mod footprint; // 游戏与编辑器共用地表辅助线，避免两种显示越改越不同。
-pub use footprint::{boundary_display_point, boundary_footprint_lines}; // 保持跨crate唯一轮廓及贴地算法。
+//! 区域边界登记、旧折线路径和公共可编辑墙面。
+mod footprint; // 旧折线的贴地辅助显示。
+mod surface;
+pub use footprint::boundary_display_point;
+pub use surface::SceneBoundarySurface;
 
 use std::collections::BTreeSet; // 稳定校验边界路径ID，错误顺序不会受哈希随机种子影响。
 
-use bevy::prelude::{Asset, Rect, Vec2}; // 公共资产、世界矩形与二维X/Z坐标。
+use bevy::prelude::{Asset, Rect, Vec2, Vec3Swizzles}; // 公共资产、世界矩形与二维X/Z坐标。
 use bevy::reflect::TypePath; // 自定义JSON资产通过TypePath登记到Bevy资产系统。
 use serde::{Deserialize, Serialize}; // F12保存与正式运行时读取共享同一数据格式。
 
@@ -50,7 +52,7 @@ impl SceneBoundaryCapture {
                     closed: path.closed, // 点数组分帧累积。
                     bottom_y: path.bottom_y,
                     top_y: path.top_y,
-                    thickness: path.thickness, // 物理规格。
+                    surface: path.surface.clone(), // 拓扑和加速索引共享引用，不在主线程复制。
                 });
             }
             let count = (path.points.len() - self.point_index).min(points_left); // 当前帧剩余切片。
@@ -94,9 +96,6 @@ pub const MIN_SCENE_BOUNDARY_SEGMENT_METERS: f32 = 0.25; // 退化薄片不进�
 /// 新建场景的安全墙从地形几何边缘向内退让的距离。
 pub const DEFAULT_SCENE_BOUNDARY_INSET_METERS: f32 = 2.0; // 保证墙体中心仍位于白模地形覆盖范围内。
 
-/// 新建场景区域空气墙的默认厚度。
-pub const DEFAULT_SCENE_BOUNDARY_THICKNESS_METERS: f32 = 2.0; // 足以阻止高速角色穿越，同时不会明显侵占可玩区域。
-
 /// 单个场景全部可热加载区域边界。
 #[derive(Asset, TypePath, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SceneBoundariesAsset {
@@ -122,16 +121,18 @@ pub struct SceneBoundaryPath {
     pub enabled: bool,
     /// 是否显示作者辅助线，不影响正式碰撞。
     pub visible: bool,
-    /// 世界X/Z控制点；闭合路径会额外连接最后一点与第一点。
+    /// 旧文件和放置时的折线。外框保留这份基线供传送方向回退。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<[f32; 2]>,
     /// true表示闭合多边形，false表示仅连接相邻点的补充挡墙。
     pub closed: bool,
-    /// 碰撞墙最低世界Y。
+    /// 旧折线起始高度；保存网格后以网格顶点为准。
     pub bottom_y: f32,
-    /// 碰撞墙最高世界Y。
+    /// 旧折线结束高度。
     pub top_y: f32,
-    /// 碰撞墙沿路径法线方向的完整厚度。
-    pub thickness: f32,
+    /// 确认公共网格编辑后，由这份几何同时驱动显示、拾取和物理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<SceneBoundarySurface>,
 }
 
 /// 空气墙语义与是否闭合分离，内部挡墙也可以闭合成围挡。
@@ -212,8 +213,6 @@ pub struct SceneBoundarySegment {
     pub bottom_y: f32,
     /// 碰撞墙最高世界Y。
     pub top_y: f32,
-    /// 碰撞墙完整厚度。
-    pub thickness: f32,
 }
 
 impl SceneBoundariesAsset {
@@ -250,7 +249,7 @@ impl SceneBoundariesAsset {
             closed: true,                // 新场景从第一次进入玩法起就拥有完整闭合保护。
             bottom_y: base_height - 8.0, // 低于最低可雕刻地形八米，防止从河床边缘钻出。
             top_y: base_height + height_scale + 32.0, // 高于最高可雕刻地形三十二米，覆盖跳跃与坡顶。
-            thickness: DEFAULT_SCENE_BOUNDARY_THICKNESS_METERS, // 统一使用受检默认厚度。
+            surface: None,
         };
         let asset = Self {
             schema_version: SCENE_SCHEMA_VERSION, // 新文件始终使用当前公共格式版本。
@@ -298,6 +297,13 @@ impl SceneBoundariesAsset {
             {
                 return Err(format!("区域边界路径ID无效或重复：{}", path.id)); // 路径ID同时服务诊断和实体稳定命名。
             }
+            if let Some(surface) = &path.surface {
+                surface.validate()?;
+                // 内部墙保存后只保留网格。外框基线仍参与出口方向推导。
+                if path.role == SceneBoundaryRole::Internal && path.points.is_empty() {
+                    continue;
+                }
+            }
             let minimum_points = if path.closed { 3 } else { 2 }; // 闭合多边形比开放挡墙多需要一个非共线控制点。
             if path.points.len() < minimum_points
                 || path.points.len() > MAX_SCENE_BOUNDARY_POINTS_PER_PATH
@@ -314,9 +320,6 @@ impl SceneBoundariesAsset {
             {
                 return Err(format!("区域边界{}垂直范围无效", path.id)); // 负高或非有限墙体不能进入物理世界。
             }
-            if !path.thickness.is_finite() || !(0.25..=32.0).contains(&path.thickness) {
-                return Err(format!("区域边界{}厚度必须为0.25..=32米", path.id)); // 保持足够阻挡能力并限制异常宽墙。
-            }
             total_points = total_points.saturating_add(path.points.len()); // 饱和累加避免损坏大输入溢出。
             if total_points > MAX_SCENE_BOUNDARY_POINTS_TOTAL {
                 return Err(format!(
@@ -331,7 +334,7 @@ impl SceneBoundariesAsset {
             }
             for segment in path.points.windows(2) {
                 let start = Vec2::from_array(segment[0]); // 相邻点构成一段开放或闭合路径主体。
-                let end = Vec2::from_array(segment[1]); // 终点与起点距离必须足以生成稳定盒体。
+                let end = Vec2::from_array(segment[1]); // 终点与起点距离必须足以生成非退化墙面。
                 if start.distance(end) < MIN_SCENE_BOUNDARY_SEGMENT_METERS {
                     return Err(format!("区域边界{}包含过短或重复线段", path.id)); // 零长度旋转会产生NaN。
                 }
@@ -356,7 +359,7 @@ impl SceneBoundariesAsset {
     pub fn collision_segments(&self) -> Vec<SceneBoundarySegment> {
         let mut segments = Vec::new(); // 容量随受检控制点上限固定，不进入稳定帧重复分配。
         for path in &self.paths {
-            if !path.enabled {
+            if !path.enabled || path.surface.is_some() {
                 continue; // 仅停用碰撞会移除线段，隐藏辅助线不改变碰撞。
             }
             for (segment_index, pair) in path.points.windows(2).enumerate() {
@@ -366,7 +369,7 @@ impl SceneBoundariesAsset {
                 let segment_index = path.points.len() - 1; // 闭合段使用最后控制点编号，诊断稳定。
                 push_segment(
                     &mut segments, // 把最后一点到第一点加入同一完整结果。
-                    path,          // 沿用当前路径厚度和垂直范围。
+                    path,          // 沿用当前路径的垂直范围。
                     segment_index, // 保存闭合段稳定编号。
                     *path.points.last().expect("闭合草稿至少三个点"), // 经过长度门后安全读取最后一点。
                     path.points[0],                                   // 首点完成闭环。
@@ -383,20 +386,26 @@ impl SceneBoundariesAsset {
     /// 传送点或边界修订变化时计算，并在没有可用主边界时保留旧作者角度作为兼容回退。
     pub fn nearest_main_boundary_direction_degrees(&self, world_xz: Vec2) -> Option<f32> {
         let path = self.main_outer_path()?; // 显式角色优先，不让列表首个内部挡墙改变出口方向。
-        if !world_xz.is_finite() || path.points.len() < 2 {
+        if !world_xz.is_finite() {
             return None; // 不完整作者笔划或损坏坐标不能生成NaN旋转。
         }
 
         let mut nearest = None; // 固定上限内单次扫描，不分配碰撞线段临时Vec。
-        for pair in path.points.windows(2) {
-            consider_nearest_boundary_point(
+        if let Some(surface) = &path.surface {
+            for &[a, b] in surface.geometry.edges() {
+                consider_nearest_boundary_point(&mut nearest, world_xz, surface.world_point(a).xz(), surface.world_point(b).xz());
+            }
+        } else {
+            for pair in path.points.windows(2) {
+                consider_nearest_boundary_point(
                 &mut nearest,
                 world_xz,
                 Vec2::from_array(pair[0]),
                 Vec2::from_array(pair[1]),
-            ); // 相邻控制点贡献一段真实可达边界。
+                ); // 旧外框沿用原世界路径。
+            }
         }
-        if path.closed && path.points.len() >= 3 {
+        if path.surface.is_none() && path.closed && path.points.len() >= 3 {
             consider_nearest_boundary_point(
                 &mut nearest,
                 world_xz,
@@ -522,10 +531,8 @@ fn push_segment(
         || !path.top_y.is_finite()
         || path.top_y <= path.bottom_y
         || !(path.top_y - path.bottom_y).is_finite()
-        || !path.thickness.is_finite()
-        || path.thickness <= 0.0
     {
-        return; // F12正在绘制的中间状态不得向物理世界注入无效盒体。
+        return; // F12 正在绘制的中间状态不得生成无效墙面碰撞。
     }
     segments.push(SceneBoundarySegment {
         path_id: path.id.clone(),  // 诊断实体保留稳定路径身份。
@@ -534,13 +541,33 @@ fn push_segment(
         end,                       // 复制二维终点。
         bottom_y: path.bottom_y,   // 每条路径可以拥有独立最低高度。
         top_y: path.top_y,         // 每条路径可以拥有独立最高高度。
-        thickness: path.thickness, // 使用作者指定完整厚度。
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*; // 回归只验证纯数据构造、校验和线段数量。
+
+    #[test]
+    fn old_wall_thickness_is_ignored_and_closed_strips_become_shared_meshes() {
+        let scene = SceneId::parse("MAP-legacy-sheet").unwrap();
+        let doc = SceneBoundariesAsset::rectangular_default(&scene, [-10.0; 2], [10.0; 2], -2.0, 8.0).unwrap();
+        let mut raw = serde_json::to_value(&doc.paths[0]).unwrap();
+        raw["thickness"] = serde_json::json!(12.0);
+        let mut path: SceneBoundaryPath = serde_json::from_value(raw).unwrap();
+        let surface = path.editable_surface().unwrap();
+        assert_eq!(surface.geometry.vertex_count(), 8);
+        assert_eq!(surface.geometry.edges().len(), 12);
+        assert_eq!(surface.geometry.face_count(), 4);
+        let [x, z] = path.points[0];
+        // 普通网格以半毫米为坐标单位，保留旧墙点位到相同精度。
+        assert!(surface.world_point(0).abs_diff_eq(bevy::prelude::Vec3::new(x, path.bottom_y, z), 0.0005));
+        assert!(surface.world_point(1).abs_diff_eq(bevy::prelude::Vec3::new(x, path.top_y, z), 0.0005));
+        path.surface = Some(surface);
+        let saved = serde_json::to_value(&path).unwrap();
+        assert!(saved.get("thickness").is_none());
+        assert_eq!(serde_json::from_value::<SceneBoundaryPath>(saved).unwrap(), path);
+    }
 
     #[test]
     fn independent_internal_walls_and_empty_documents_are_valid() {
@@ -697,7 +724,7 @@ mod tests {
                 closed: true,
                 bottom_y: -10.0,
                 top_y: 20.0,
-                thickness: 2.0,
+                surface: None,
             }],
         };
         let angle = boundaries
@@ -738,7 +765,7 @@ mod tests {
                 closed: false,
                 bottom_y: -10.0,
                 top_y: 20.0,
-                thickness: 2.0,
+                surface: None,
             }],
         };
         assert_eq!(

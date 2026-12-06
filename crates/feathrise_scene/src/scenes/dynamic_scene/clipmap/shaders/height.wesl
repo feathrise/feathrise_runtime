@@ -106,6 +106,14 @@ fn stable_world_xz(flat_world_xz: vec2<f32>, fine_center: vec2<f32>, vertex_lod:
     return stitch_position(flat_world_xz + level_center - fine_center,clipmap_params.scene_bounds);
 }
 
+// 地形表面、预通道与作者选择遮罩都使用实际环带吸附和高度页。
+fn surface_xz(flat_world: vec3<f32>, center_world: vec3<f32>, lod: vec2<f32>) -> vec2<f32> {
+    return stable_world_xz(source_position(flat_world).xz, source_position(center_world).xz, lod);
+}
+fn surface_position(xz: vec2<f32>, lod: vec2<f32>) -> vec4<f32> {
+    return world_position(vec3<f32>(xz.x, height_at(xz, lod), xz.y));
+}
+
 fn table_row_offset(level: u32) -> u32 {
     var offset = 0u; // 各层按实际 Z 页数纵向紧凑排列，不上传九份 256² 空表。
     var current = 0u;

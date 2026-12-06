@@ -15,9 +15,8 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
     @if(VERTEX_UVS_B) let lod = input.uv_b; // x=细边或本级，y=组合 Mesh 的当前级。
     @if(VERTEX_UVS_B) out.uv_b = input.uv_b; // 保留 Bevy 顶点输出契约。
     @if(!VERTEX_UVS_B) let lod = vec2<f32>(1.0, 0.0); // 非本项目 Mesh 的安全编译回退。
-    let world_xz = clipmap_height::stable_world_xz(clipmap_height::source_position(flat.xyz).xz,
-        clipmap_height::source_position(world_from_local[3].xyz).xz, lod);
-    out.world_position = clipmap_height::world_position(vec3<f32>(world_xz.x, clipmap_height::height_at(world_xz, lod), world_xz.y));
+    let world_xz = clipmap_height::surface_xz(flat.xyz, world_from_local[3].xyz, lod);
+    out.world_position = clipmap_height::surface_position(world_xz, lod);
     out.position = position_world_to_clip(out.world_position.xyz); // Forward 与深度路径使用相同世界面。
     out.world_normal = clipmap_height::world_normal(clipmap_height::normal_at(world_xz, lod));
     @if(VERTEX_UVS_A) out.uv = input.uv; // 保留可选基础 UV 以兼容 StandardMaterial。

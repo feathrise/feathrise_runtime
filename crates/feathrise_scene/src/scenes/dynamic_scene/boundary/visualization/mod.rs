@@ -140,7 +140,6 @@ pub(in crate::scenes::dynamic_scene) fn show_air_walls(
 
 #[cfg(test)]
 mod tests {
-    use super::super::helpers::BoundaryColliderSpec;
     use super::*;
     use std::time::{Duration, Instant};
     #[test]
@@ -153,11 +152,7 @@ mod tests {
             .init_resource::<Assets<StandardMaterial>>()
             .add_systems(Update, show_air_walls);
         let chunk = Chunk {
-            specs: vec![BoundaryColliderSpec {
-                name: "wall".into(),
-                size: Vec3::splat(2.0),
-                transform: Transform::IDENTITY,
-            }],
+            specs: vec![[Vec3::ZERO, Vec3::X, Vec3::Y]],
             collider: avian3d::prelude::Collider::cuboid(2.0, 2.0, 2.0),
         }; // 模拟一块已安装的碰撞规格。
         app.world_mut()

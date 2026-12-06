@@ -1,6 +1,6 @@
 //! 每视图预通道后处理；固定一次全屏绘制，不捕获或遍历场景对象。
 use super::components::ShadingView;
-use super::selection_outline::PreparedOutline;
+use super::selection_outline::{OutlineSources, PreparedOutline};
 use bevy::{
     asset::{embedded_asset, load_embedded_asset},
     core_pipeline::{
@@ -16,7 +16,7 @@ use bevy::{
             ComponentUniforms, DynamicUniformIndex, ExtractComponentPlugin, UniformComponentPlugin,
         },
         render_phase::{AddRenderCommand, DrawFunctions, PhaseItemExtraIndex, RenderCommand,
-            RenderCommandResult, SetItemPipeline, TrackedRenderPass, ViewSortedRenderPhases},
+            RenderCommandResult, TrackedRenderPass, ViewSortedRenderPhases},
         render_resource::{
             binding_types::{texture_2d, texture_depth_2d, uniform_buffer},
             *,
@@ -46,7 +46,7 @@ impl Plugin for ShadingRenderPlugin {
             render
                 .init_resource::<SpecializedRenderPipelines<SolidPipeline>>()
                 .init_resource::<PreparedSolid>()
-                .add_render_command::<Transparent3d, (SetItemPipeline, DrawAuthorColor)>()
+                .add_render_command::<Transparent3d, DrawAuthorColor>()
                 .add_systems(RenderStartup, init_pipeline)
                 .add_systems(Render, queue_author_color
                     .in_set(RenderSystems::Queue)
@@ -135,7 +135,7 @@ fn uses_author_color(view: &ShadingView) -> bool {
 }
 
 fn queue_author_color(
-    views: Query<(Entity, &ExtractedView, &ShadingView, &Msaa)>,
+    views: Query<(Entity, &ExtractedView, &ShadingView, &Msaa, Has<OutlineSources>)>,
     draw_functions: Res<DrawFunctions<Transparent3d>>,
     pipeline: Option<Res<SolidPipeline>>,
     cache: Res<PipelineCache>,
@@ -143,14 +143,15 @@ fn queue_author_color(
     mut phases: ResMut<ViewSortedRenderPhases<Transparent3d>>,
 ) {
     let Some(pipeline) = pipeline else { return; };
-    let draw_function = draw_functions.read().id::<(SetItemPipeline, DrawAuthorColor)>();
-    for (entity, view, settings, msaa) in &views {
-        if !uses_author_color(settings) || *msaa != Msaa::Off {
+    let draw_function = draw_functions.read().id::<DrawAuthorColor>();
+    for (entity, view, settings, msaa, outline) in &views {
+        let color = uses_author_color(settings) && *msaa == Msaa::Off;
+        if !color && !outline {
             continue;
         }
         let Some(phase) = phases.get_mut(&view.retained_view_entity) else { continue; };
         let id = pipelines.specialize(&cache, &pipeline, view.target_format);
-        if cache.get_render_pipeline(id).is_none() {
+        if cache.get_render_pipeline(id).is_none() && !outline {
             continue;
         }
         // 大气会混合天空和实体颜色。进入原透明通道后先原位调色，再画网格和手柄。
@@ -262,12 +263,16 @@ impl RenderCommand<Transparent3d> for DrawAuthorColor {
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let entity = item.entity.0;
-        if let Some((_, binding)) = solid.into_inner().0.as_ref().filter(|(view, _)| *view == entity) {
+        let cache = cache.into_inner();
+        if let Some((_, binding)) = solid.into_inner().0.as_ref().filter(|(view, _)| *view == entity)
+            && let Some(pipeline) = cache.get_render_pipeline(item.pipeline)
+        {
+            pass.set_render_pipeline(pipeline);
             pass.set_bind_group(0, binding, &[settings.index(), view.offset]);
             pass.draw(0..3, 0..1);
         }
         // 选中蒙版先在同一视图离屏绘制。橙边在实体替色后合成，透明工具仍排在最上方。
-        outline.into_inner().draw(entity, cache.into_inner(), pass);
+        outline.into_inner().draw(entity, cache, pass);
         RenderCommandResult::Success
     }
 }

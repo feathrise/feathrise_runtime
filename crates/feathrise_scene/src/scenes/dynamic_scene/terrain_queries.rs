@@ -268,21 +268,13 @@ impl TerrainObjectQueries<'_, '_> {
     /// 作者预热与辅助显示复用已采用对象的几何；固定地址查询不扫描其他地形或子场景。
     /// 返回源框架与显示局部姿态的完整组合，调用方不得再叠加一次对象变换。
     pub fn render_mesh(&self, owner: &SceneId, id: &TerrainId) -> Option<(Handle<Mesh>, Mat4, feathrise_scene_content::SceneTerrainKind)> {
-        let entity = self.instance(owner, id)?;
-        let (instance, object, frame) = self.definitions.get(entity).ok()?;
-        if &instance.source_scene_id != owner || !instance.path.instances.is_empty()
-            || object.definition.id != *id || !object.definition.enabled || !self.active.contains(instance.batch) {
-            return None;
-        }
-        let kind = object.definition.terrain.kind;
+        let (entity, object, frame) = self.instance_source(owner, id)?;
+        let kind = object.terrain.kind;
         let map = self.scenes.as_ref()?.values.get(&entity)?;
         if map.active_scene_id.as_ref() != Some(owner) { return None; }
         let display = match kind {
             feathrise_scene_content::SceneTerrainKind::SparseClipmap => {
-                let clipmap = self.clipmaps.as_ref()?.values.get(&entity)?;
-                let applied = clipmap.applied.as_ref()?;
-                if applied.scene_id != *owner || Some(applied.root) != map.root { return None; }
-                clipmap.display?
+                self.height_display(Some(entity), owner)?
             }
             feathrise_scene_content::SceneTerrainKind::Voxel => {
                 // 首块只证明共同顶点布局，足够GPU材质预热；不能代表整套体素块辅助覆盖。
@@ -298,14 +290,35 @@ impl TerrainObjectQueries<'_, '_> {
     pub fn root_render_mesh(&self, owner: &SceneId) -> Option<(Handle<Mesh>, Mat4, feathrise_scene_content::SceneTerrainKind)> {
         let map = self.root_scene.as_ref()?;
         if map.active_scene_id.as_ref() != Some(owner) { return None; }
-        let (display, kind) = if map.sparse_height_path.is_some() {
-            let clipmap = self.root_clipmap.as_ref()?;
-            let applied = clipmap.applied.as_ref()?;
-            if applied.scene_id != *owner || Some(applied.root) != map.root { return None; }
-            (clipmap.display?, feathrise_scene_content::SceneTerrainKind::SparseClipmap)
-        } else { return None; };
+        let display = self.height_display(None, owner)?;
         let (mesh, local) = self.render_meshes.get(display).ok()?;
-        Some((mesh.0.clone(), local.to_matrix(), kind))
+        Some((mesh.0.clone(), local.to_matrix(), feathrise_scene_content::SceneTerrainKind::SparseClipmap))
+    }
+
+    /// 选择、取景和预热按已采用的场景地址共享同一显示实体。
+    /// 旧单高度图沿用独立根地址，不能误取其他对象或候选批次。
+    #[cfg(feature = "author_view")]
+    pub fn height_render_entity(&self, owner: &SceneId, id: &TerrainId) -> Option<Entity> {
+        if let Some((entity, object, _)) = self.instance_source(owner, id) {
+            return (object.terrain.kind == feathrise_scene_content::SceneTerrainKind::SparseClipmap)
+                .then(|| self.height_display(Some(entity), owner)).flatten();
+        }
+        (id == &TerrainId::legacy()).then(|| self.height_display(None, owner)).flatten()
+    }
+
+    fn height_display(&self, instance: Option<Entity>, owner: &SceneId) -> Option<Entity> {
+        let (map, clipmap) = if let Some(entity) = instance {
+            (self.scenes.as_ref()?.values.get(&entity)?, self.clipmaps.as_ref()?.values.get(&entity)?)
+        } else {
+            (self.root_scene.as_deref()?, self.root_clipmap.as_deref()?)
+        };
+        let applied = clipmap.applied.as_ref()?;
+        if map.active_scene_id.as_ref() != Some(owner) || map.sparse_height_path.is_none()
+            || &applied.scene_id != owner || Some(applied.root) != map.root
+        {
+            return None;
+        }
+        clipmap.display
     }
     /// BTreeMap游标只访问本帧固定数量的上下文；不会反复从头跳过整个实体查询。
     pub fn next_instance(&self, after: Option<Entity>) -> Option<Entity> {
