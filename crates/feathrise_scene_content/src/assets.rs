@@ -1,6 +1,6 @@
 //! 场景目录、单图清单、传送图和显式实例资产结构。
 
-use std::collections::{BTreeMap, BTreeSet}; // 院落成员在整份场景内按稳定身份检查一致性。
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc}; // 院落身份和网格来源快照均随作者记录共享。
 
 use bevy::prelude::*; // Asset、Vec2和Vec3序列化桥接由纯数组避免反射耦合。
 use bevy::reflect::TypePath; // 自定义资产通过TypePath注册到Bevy资产系统。
@@ -889,10 +889,30 @@ fn placement_terrain_offset_is_zero(value: &f32) -> bool {
     *value == 0.0 // 正负零都具有相同作者语义，可安全省略。
 }
 
+/// 主场景网格按图元顺序保存原材质；克隆来源快照不复制任意长度的列表。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SceneMeshMaterials(Arc<[Option<u32>]>);
+
+impl SceneMeshMaterials {
+    pub fn as_slice(&self) -> &[Option<u32>] { &self.0 }
+}
+
+impl From<Vec<Option<u32>>> for SceneMeshMaterials {
+    fn from(materials: Vec<Option<u32>>) -> Self { Self(materials.into()) }
+}
+
+impl PartialEq for SceneMeshMaterials {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+impl Eq for SceneMeshMaterials {}
+
 /// 一条显式摆放记录采用的GLB/GLTF子资产或内置参数化几何。
 ///
-/// 【功能设计】旧场景与完整模型继续省略本字段并默认实例化`Scene0`；作者在F12预览中
-/// 明确选择单个primitive后，则把网格编号和当时的原关联材质编号一并写入场景数据，
+/// 【功能设计】旧场景与完整模型继续省略本字段并默认实例化`Scene0`；明确选择单个primitive后，
+/// 把网格编号和当时的原关联材质编号一并写入场景数据，
 /// 避免保存、撤销或重新进入场景后退化成完整场景或统一白材质。内置立方体保存整数规格，
 /// 不伪造磁盘模型路径，仍沿用同一稳定实例、变换、历史和保存证明。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -922,6 +942,13 @@ pub enum ScenePlacementAssetTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         material: Option<u32>,
         /// GLB 节点可显式启用与可见网格同源的静态碰撞。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        collision: bool,
+    },
+    /// 主场景内一个完整多图元网格；每个图元保留原关联材质和同一节点身份。
+    Mesh {
+        mesh: u32,
+        materials: SceneMeshMaterials,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         collision: bool,
     },
@@ -985,7 +1012,7 @@ impl ScenePlacementAssetTarget {
 
     /// GLB 节点的碰撞使用实际网格，跟随 Blender 的形状变化。
     pub const fn has_primitive_collision(&self) -> bool {
-        matches!(self, Self::Primitive { collision: true, .. })
+        matches!(self, Self::Primitive { collision: true, .. } | Self::Mesh { collision: true, .. })
     }
 
     /// 完整GLB实例可独立启用真实网格碰撞，保留源模型的节点变换。
@@ -1000,6 +1027,9 @@ impl ScenePlacementAssetTarget {
 
     /// 固定大小参数在作者预览、保存及正式采用前共用同一合法范围。
     pub fn validate(&self) -> Result<(), String> {
+        if let Self::Mesh { materials, .. } = self && materials.as_slice().is_empty() {
+            return Err("场景网格必须包含至少一个图元".into());
+        }
         if let Some(path) = self.animation_controller()
             && (!path.ends_with(".animation_controller.json")
                 || path.contains(['\\', ':', '#'])
@@ -1085,6 +1115,7 @@ impl ScenePlacementAssetTarget {
             Self::Primitive {
                 mesh, primitive, ..
             } => format!("Mesh{mesh}/Primitive{primitive}"),
+            Self::Mesh { mesh, .. } => format!("Mesh{mesh}"),
         }
     }
 }

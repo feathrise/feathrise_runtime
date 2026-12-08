@@ -2,7 +2,6 @@
 
 use feathrise_scene_core::residency::InstanceQuery; // 实例实体查询只借用当前来源域。
 use feathrise_scene_core::residency::{InstanceResMut}; // 每个子场景借用独立状态，父图保留原资源。
-use bevy::asset::{DependencyLoadState, LoadState, RecursiveDependencyLoadState}; // 子网格与原材质三层加载状态共同决定候选资格。
 use bevy::prelude::*; // 候选实体生成、场景根强持有、容器显隐与固定预算标记清理。
 use feathrise_scene_content::SceneId; // 候选容器名称继续使用重建系统已解析的当前场景身份。
 use avian3d::prelude::{RigidBody, RigidBodyDisabled}; // 所有内置盒共享禁用候选刚体，采用/退役只切换一次物理门。
@@ -12,14 +11,14 @@ use crate::shared::large_scene::DynamicWaterMeshOverrides; // 候选根携带当
 
 use super::super::building_placement_collision; // 建筑正式根与F12预览共用真实网格静态碰撞。
 use super::super::components::{
-    ScenePlacementInstance, ScenePlacementPrimitiveVisual, ScenePlacementWaterEvidence,
+    ScenePlacementInstance, ScenePlacementWaterEvidence,
     PlacementBuildingCollisionGeneration, PlacementInstanceGate, PlacementPendingInstance,
     PlacementPendingRevision, PlacementStagingRoot,
 }; // 候选批次通过共享门保持作者身份原子切换。
-use super::super::direct_primitive_requires_skinning; // 编辑器与正式候选共用完全相同的蒙皮安全判定。
+use super::super::{SceneDirectMeshAdvance, SceneDirectMeshBuilder};
 use super::super::resources::{
-    ScenePlacementRuntimePhase, ScenePlacementRuntimeState, ScenePlacementRuntimeStatus,
-    PendingPlacementPlan, PlacementActiveBatch, PlacementStaging,
+    ScenePlacementGateEpoch, ScenePlacementRuntimePhase, ScenePlacementRuntimeState, ScenePlacementRuntimeStatus,
+    PendingPlacementPlan, PlacementActiveBatch, PlacementDirectMeshSpawn, PlacementStaging,
 }; // 候选构建游标、联合Ready信用与公开运行时状态。
 use super::fail_revision; // 候选身份或容器失效时沿用整份修订失败语义。
 use super::retirement::{queue_retired_tree, retire_plan_data}; // 原子采用后旧活动树与大计划分别O(1)转移到固定预算回收器。
@@ -36,6 +35,7 @@ pub(super) fn advance_placement_candidate(
     commands: &mut Commands,
     asset_server: &AssetServer, // 单primitive在生成前非阻塞确认网格及原材质完整Ready。
     primitive_meshes: &Assets<Mesh>, // 已采用Mesh只做常数次属性查询，禁止裸生成蒙皮primitive。
+    gate_epoch: &ScenePlacementGateEpoch, // 各场景域的正式批次共用一份变化凭据。
     scene_id: &SceneId,
     state: &mut ScenePlacementRuntimeState,
     status: &mut ScenePlacementRuntimeStatus,
@@ -45,7 +45,7 @@ pub(super) fn advance_placement_candidate(
 ) {
     if state.staging.is_none() {
         let pending = state.pending.as_ref().expect("上方已确认候选计划存在");
-        let gate = PlacementInstanceGate::new(false); // 候选根从创建到整批采用前共享同一个关闭作者门。
+        let gate = PlacementInstanceGate::new_with_epoch(false, gate_epoch); // 正式候选关闭作者门并接入跨域凭据。
         let mut root = commands
             .spawn((
                 Name::new(format!("场景显式实例候选_{scene_id}")),
@@ -61,6 +61,8 @@ pub(super) fn advance_placement_candidate(
         }
         let root = root.id();
         state.staging = Some(PlacementStaging {
+            direct_mesh: None,
+            direct_built: false,
             reuse: Default::default(),
             terrain_roots: Vec::new(),
             primitive_collision_roots: Vec::new(),
@@ -105,40 +107,42 @@ pub(super) fn advance_placement_candidate(
     );
 }
 
-/// 直接primitive的Mesh和StandardMaterial必须同时完整就绪，不能先显示白模或空网格。
-fn primitive_assets_ready(
-    asset_server: &AssetServer,
-    primitive_meshes: &Assets<Mesh>, // Loaded状态与主世界Assets采用可能相差一帧。
-    primitive: &super::super::resources::PendingPlacementPrimitive,
-) -> Result<bool, String> {
-    for (id, label) in [
-        (primitive.mesh.id().untyped(), "primitive网格"),
-        (primitive.material.id().untyped(), "primitive原关联材质"),
-    ] {
-        let Some((direct, dependencies, recursive)) = asset_server.get_load_states(id) else {
-            return Ok(false); // 刚登记的子资产尚未进入状态表，下帧继续固定预算轮询。
-        };
-        if matches!(direct, LoadState::Failed(_))
-            || matches!(dependencies, DependencyLoadState::Failed(_))
-            || matches!(recursive, RecursiveDependencyLoadState::Failed(_))
-        {
-            return Err(format!("显式摆放的{label}加载失败")); // 不用默认材质掩盖坏编号或损坏依赖。
-        }
-        if !asset_server.is_loaded_with_dependencies(id) {
-            return Ok(false); // 一个计划最多检查两个固定句柄，不扫描GLTF目录。
-        }
+/// 单图元和完整网格共用同一个实例根；多图元未完整建立前不得启动碰撞或授信。
+fn spawn_direct_root(
+    commands: &mut Commands, scene_id: &SceneId, plan: &PendingPlacementPlan,
+    staging_root: Entity, gate: &PlacementInstanceGate, generation: u32, revision: u32,
+) -> Entity {
+    let mut root = commands.spawn((
+        Name::new(format!("场景子资产实例_{}", plan.record.id)),
+        plan.transform, Visibility::Inherited,
+        ScenePlacementInstance::new_pending(scene_id, &plan.record, gate.clone()),
+        PlacementPendingInstance, PlacementPendingRevision { generation, revision }, ChildOf(staging_root),
+    ));
+    if let Some(track) = &plan.motion {
+        super::super::motion::spawn(&mut root, plan.transform, &plan.record, track.clone());
     }
-    if !primitive_meshes.contains(primitive.mesh.id()) {
-        // 句柄完整Loaded后仍等待主世界Mesh实际可读。
-        return Ok(false); // 不把短暂采用窗口误报成损坏或蒙皮失败。
-    } // 下一帧继续检查当前精确计划，不跳过生成顺序。
-    Ok(true)
+    root.id()
+}
+
+/// 只在完整图元组生成之后启动真实网格碰撞；此前候选保持隐藏且没有 Ready 信用。
+fn finish_direct_root(commands: &mut Commands, root: Entity, plan: &PendingPlacementPlan) -> bool {
+    let requires_collision = plan.motion.is_none() && (plan.record.building_preset_id.is_some()
+        || plan.record.terrain_patch.is_some() || plan.record.asset_target.has_gltf_collision());
+    let mut root_commands = commands.entity(root);
+    if let Some(collision) = building_placement_collision(&plan.record) {
+        root_commands.insert(collision).insert(PlacementBuildingCollisionGeneration::default())
+            .observe(super::super::settlement::on_placement_building_collision_ready);
+    }
+    if plan.motion.is_none() && let Some(collision) = super::super::terrain_placement_collision(&plan.record) {
+        root_commands.insert(collision).insert(PlacementBuildingCollisionGeneration::default())
+            .observe(super::super::settlement::on_placement_building_collision_ready);
+    }
+    !requires_collision
 }
 
 /// 生成一条依赖已经完整Ready的候选根；返回值说明是否可立即获得Ready信用。
 fn spawn_ready_placement(
     commands: &mut Commands,
-    primitive_meshes: &Assets<Mesh>, // 直接primitive在任何调用路径中都必须先通过顶点布局复验。
     scene_id: &SceneId,
     plan: &PendingPlacementPlan,
     staging_root: Entity,
@@ -164,64 +168,7 @@ fn spawn_ready_placement(
         // 灯光与风区组件随根的同一批命令安装；网格须等实际几何与碰撞的完成回执。
         return Ok((root, !plan.record.asset_target.is_builtin_mesh()));
     }
-    if let Some(primitive_asset) = plan.primitive.as_ref() {
-        let (mesh, primitive) = match plan.record.asset_target {
-            feathrise_scene_content::ScenePlacementAssetTarget::Primitive {
-                mesh, primitive, ..
-            } => (mesh, primitive),
-            _ => {
-                unreachable!("直接primitive句柄必须对应primitive作者目标")
-            }
-        };
-        let primitive_mesh = primitive_meshes // 完整Ready后句柄必须已进入主世界Assets。
-            .get(&primitive_asset.mesh) // 只读取当前一个候选Mesh，不扫描目录或顶点。
-            .ok_or_else(|| "显式摆放的primitive网格尚未进入主世界Assets".to_owned())?;
-        if direct_primitive_requires_skinning(primitive_mesh) {
-            // JOINTS与WEIGHTS会令PBR管线要求Skin绑定组。
-            return Err(format!(
-                // 保留上一完整活动批次并公开精确坏记录身份。
-                "显式摆放记录{}的Mesh{mesh}/Primitive{primitive}是蒙皮网格；请改用完整Scene0", // 直接primitive格式不携带Skin、关节或逆绑定矩阵。
-                plan.record.id, // 作者可回F12场景树定位并删除或改为完整场景。
-            )); // 任何Mesh3d实体生成前终止，避免GPU校验错误退出应用。
-        } // 静态primitive继续走唯一可视子实体路径。
-        let mut root_commands = commands.spawn((
-            Name::new(format!("场景子资产实例_{}", plan.record.id)),
-            plan.transform,
-            Visibility::Inherited, // 候选期继承隐藏容器，整批采用后自动同时显示。
-            ScenePlacementInstance::new_pending(scene_id, &plan.record, gate.clone()),
-            PlacementPendingInstance,
-            PlacementPendingRevision {
-                generation,
-                revision,
-            },
-            ChildOf(staging_root),
-        ));
-        let requires_collision = plan.motion.is_none() && (plan.record.building_preset_id.is_some()
-            || plan.record.terrain_patch.is_some() || plan.record.asset_target.has_gltf_collision());
-        if let Some(collision) = building_placement_collision(&plan.record) {
-            root_commands
-                .insert(collision)
-                .insert(PlacementBuildingCollisionGeneration::default()) // World与碰撞边沿从零代开始配对。
-                .observe(super::super::settlement::on_placement_building_collision_ready);
-        }
-        if let Some(track) = &plan.motion {
-            super::super::motion::spawn(&mut root_commands, plan.transform, &plan.record, track.clone());
-        } else if let Some(collision) = super::super::terrain_placement_collision(&plan.record) {
-            root_commands
-                .insert(collision)
-                .insert(PlacementBuildingCollisionGeneration::default())
-                .observe(super::super::settlement::on_placement_building_collision_ready);
-        }
-        root_commands.with_child((
-            Name::new(format!("场景子资产_Mesh{mesh}_Primitive{primitive}")),
-            ScenePlacementPrimitiveVisual, // 直接网格没有Scene0层级，视口据此只选择所属完整placement根。
-            Mesh3d(primitive_asset.mesh.clone()), // 直接引用完整验证过的精确子网格。
-            MeshMaterial3d(primitive_asset.material.clone()), // 保留预览选择时冻结的原/std材质。
-            Transform::IDENTITY,         // 与单体预览一致，不继承源Scene0节点变换。
-            Visibility::Inherited,       // 只跟随当前placement根，不越过隐藏候选原子门。
-        ));
-        Ok((root_commands.id(), !requires_collision)) // 带碰撞的 GLB 网格必须与后台三角碰撞共同就绪。
-    } else {
+    {
         let has_water_surfaces = !plan.record.water_surfaces.is_empty();
         let mut root_commands = commands.spawn((
             Name::new(format!("场景实例_{}", plan.record.id)),
@@ -287,31 +234,51 @@ fn spawn_placement_batch(
     let (Some(pending), Some(staging)) = (state.pending.as_ref(), state.staging.as_mut()) else {
         return Ok(());
     };
-    let end = (staging.next_plan + PLACEMENT_SPAWN_BUDGET_PER_FRAME).min(pending.plans.len());
-    let mut next_plan = staging.next_plan; // 子资产等待时只停在当前精确计划，不跳过生成顺序。
-    while next_plan < end {
-        let plan = &pending.plans[next_plan];
-        if let Some((entity, ready)) = reuse::reuse_placement(commands, &pending.scene_id, plan, staging, active, reusable_roots) {
+    let mut budget = PLACEMENT_SPAWN_BUDGET_PER_FRAME;
+    while staging.next_plan < pending.plans.len() && budget > 0 {
+        let plan = &pending.plans[staging.next_plan];
+        if staging.direct_mesh.is_none()
+            && let Some((entity, ready)) = reuse::reuse_placement(commands, &pending.scene_id, plan, staging, active, reusable_roots) {
             if ready { staging.ready_roots.insert(entity); }
             staging.roots.push(entity);
-            next_plan += 1;
+            staging.next_plan += 1;
+            budget -= 1;
+            status.advance_progress();
             continue;
         }
-        if let Some(primitive) = plan.primitive.as_ref()
-            && !primitive_assets_ready(asset_server, primitive_meshes, primitive)?
-        {
-            break; // 异步句柄尚未完整Ready，隐藏候选和旧活动批次都保持原状。
-        }
-        let (entity, immediately_ready) = spawn_ready_placement(
-            commands,
-            primitive_meshes, // 生成函数自身仍执行最终蒙皮安全门，不能依赖调用方约定。
-            &pending.scene_id,
-            plan,
-            staging.root,
-            &staging.gate,
-            staging.generation,
-            staging.revision,
-        )?; // Scene0与静态primitive共享稳定根身份，蒙皮primitive在生成前使整批失败。
+        let (entity, immediately_ready) = if matches!(&plan.record.asset_target,
+            feathrise_scene_content::ScenePlacementAssetTarget::Mesh { .. }
+                | feathrise_scene_content::ScenePlacementAssetTarget::Primitive { .. }) {
+            if staging.direct_mesh.is_none() {
+                let root = spawn_direct_root(commands, &pending.scene_id, plan, staging.root, &staging.gate,
+                    staging.generation, staging.revision);
+                let builder = SceneDirectMeshBuilder::for_record(&plan.record).ok_or("GLB 图元来源无效")?;
+                staging.direct_mesh = Some(PlacementDirectMeshSpawn { root, builder });
+                staging.direct_built = true;
+                status.advance_progress();
+            }
+            let direct = staging.direct_mesh.as_mut().expect("刚建立或延续的完整网格候选");
+            match direct.builder.advance(commands, asset_server, primitive_meshes, direct.root)? {
+                SceneDirectMeshAdvance::Waiting => break,
+                SceneDirectMeshAdvance::Requested => { status.advance_progress(); break; }
+                SceneDirectMeshAdvance::Advanced => {
+                    budget -= 1; // 每帧按图元而不是节点计费，任意多材质不会集中到一帧。
+                    status.advance_progress();
+                    continue;
+                }
+                SceneDirectMeshAdvance::Finished => {
+                    budget -= 1;
+                    status.advance_progress();
+                }
+            }
+            let root = direct.root;
+            staging.direct_mesh = None;
+            (root, finish_direct_root(commands, root, plan))
+        } else {
+            budget -= 1;
+            spawn_ready_placement(commands, &pending.scene_id, plan, staging.root,
+                &staging.gate, staging.generation, staging.revision)?
+        };
         if immediately_ready {
             staging.ready_roots.insert(entity); // 两个依赖已Ready且无Scene水体事务，可直接取得候选信用。
         }
@@ -321,11 +288,8 @@ fn spawn_placement_batch(
         } else if plan.motion.is_none() && plan.record.asset_target.has_gltf_collision() {
             staging.primitive_collision_roots.push(entity);
         }
-        next_plan += 1; // 根及其全部句柄/observer命令完整建立后才推进游标。
-    }
-    if next_plan > staging.next_plan {
-        staging.next_plan = next_plan;
-        status.advance_progress(); // 一帧排入一个或多个根只记一次真实生成游标推进。
+        staging.next_plan += 1; // 根及全部图元、observer命令完整建立后才推进。
+        status.advance_progress();
     }
     Ok(())
 }

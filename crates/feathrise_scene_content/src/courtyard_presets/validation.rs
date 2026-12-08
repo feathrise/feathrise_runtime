@@ -137,6 +137,7 @@ fn valid_asset_target(target: &ScenePlacementAssetTarget) -> bool {
     match *target {
         ScenePlacementAssetTarget::Light { .. } | ScenePlacementAssetTarget::WindZone { .. } => false, // 院落成员仍需建筑或可摆放的几何。
         ScenePlacementAssetTarget::Scene { .. } => true, // 完整场景目标无额外编号。
+        ScenePlacementAssetTarget::Mesh { .. } => target.validate().is_ok(), // 主场景完整网格沿用来源目标校验，不人为限制图元数量。
         ScenePlacementAssetTarget::Cuboid { .. } | ScenePlacementAssetTarget::EditableCuboid { .. } | ScenePlacementAssetTarget::EditableMesh { .. } => target.validate().is_ok(), // 内置成员复用相同几何与材质边界。
         ScenePlacementAssetTarget::Primitive {
             mesh,

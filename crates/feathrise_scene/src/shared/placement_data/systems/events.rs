@@ -103,6 +103,11 @@ pub(crate) fn observe_world_asset_event(
     if !world_asset_event_is_relevant(state, asset_id) {
         return;
     }
+    if invalidation.is_some() && state.staging.as_ref().is_some_and(|staging| staging.direct_built) {
+        // 直接图元不持有 WorldAssetRoot，无法接收其重生事件；已生成前缀不能与新来源拼接。
+        state.dirty = true;
+        status.advance_progress();
+    }
     let positive = matches!(
         event,
         AssetEvent::Added { .. }

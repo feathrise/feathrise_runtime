@@ -188,6 +188,16 @@ pub(super) fn build_glb_surface(
                 Mat4::IDENTITY,
             )?);
         }
+        ScenePlacementAssetTarget::Mesh { mesh, materials, .. } => {
+            // 种植面在后台读取同一节点的全部原生图元，与正式可见网格保持一致。
+            for primitive in 0..materials.as_slice().len() {
+                primitives.push(read_primitive(
+                    &document, bin, mesh as usize, primitive,
+                    u32::try_from(primitive).map_err(|_| "GLB primitive 数量溢出")?,
+                    Mat4::IDENTITY,
+                )?);
+            }
+        }
         ScenePlacementAssetTarget::Scene { .. } => {
             let scene = document["scenes"]
                 .as_array()

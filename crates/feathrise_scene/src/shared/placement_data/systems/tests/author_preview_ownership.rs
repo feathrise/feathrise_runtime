@@ -3,6 +3,7 @@
 use super::*;
 use avian3d::prelude::{Collider, ColliderDisabled, RigidBody, RigidBodyDisabled};
 use bevy::ecs::system::RunSystemOnce;
+use feathrise_scene_content::ScenePlacementAssetTarget;
 
 /// 沿用父夹具已经完成依赖就绪的边界，第二份保存候选仍经过生产最终复验和原子采用。
 fn install_followup_candidate(app: &mut App, map: &SceneId, record: &ScenePlacementRecord) -> (Entity, Entity) {
@@ -22,6 +23,8 @@ fn install_followup_candidate(app: &mut App, map: &SceneId, record: &ScenePlacem
     let mut state = app.world_mut().resource_mut::<ScenePlacementRuntimeState>();
     assert!(state.staging.is_none() && state.retired_plan.is_none());
     state.staging = Some(PlacementStaging {
+        direct_mesh: None,
+        direct_built: false,
         reuse: Default::default(),
         terrain_roots: Vec::new(),
         primitive_collision_roots: Vec::new(),

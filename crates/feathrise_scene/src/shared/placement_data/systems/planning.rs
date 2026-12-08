@@ -17,7 +17,7 @@ use feathrise_scene_content::{
 }; // 运行时与编辑器复用同一水体格式与数量硬门。
 
 use super::super::resources::{
-    PendingPlacementPlan, PendingPlacementPrimitive, PendingPlacementRevision, PlacementPlanning,
+    PendingPlacementPlan, PendingPlacementRevision, PlacementPlanning,
     PlacementRecordPlanning, PlacementSceneLoadTracker,
 }; // 规划游标存入唯一运行时事务。
 
@@ -168,7 +168,7 @@ pub(super) fn advance_planning(
     building_registry: &BuildingPresetRegistry, // 建筑引用、模型来源和净空都从同一原子目录快照解析。
     load_assets: &mut impl FnMut(
         &ScenePlacementRecord,
-    ) -> (Handle<WorldAsset>, Option<PendingPlacementPrimitive>), // 生产路径请求Scene0锚点及可选直接网格，测试可注入弱句柄。
+    ) -> Handle<WorldAsset>, // 生产路径请求Scene0锚点；直接网格由公共构建器逐帧请求。
 ) -> Result<PlacementPlanningAdvance, String> {
     advance_planning_bound(planning,document,building_registry,load_assets,&mut |_|Ok(None))
 }
@@ -177,7 +177,7 @@ pub(super) fn advance_planning_bound(
     planning: &mut PlacementPlanning,
     document: &ScenePlacementsAsset,
     building_registry: &BuildingPresetRegistry,
-    load_assets: &mut impl FnMut(&ScenePlacementRecord)->(Handle<WorldAsset>,Option<PendingPlacementPrimitive>),
+    load_assets: &mut impl FnMut(&ScenePlacementRecord)->Handle<WorldAsset>,
     resolve_binding: &mut impl FnMut(&ScenePlacementRecord)->Result<Option<feathrise_scene_content::TerrainObjectTransform>,String>,
 ) -> Result<PlacementPlanningAdvance, String> {
     if building_registry.revision != planning.building_preset_revision {
@@ -366,7 +366,7 @@ pub(super) fn advance_planning_bound(
                 return Err("场景三维地形实例超过32项预算，请拆分场景内容".into());
             }
         }
-        let (scene, primitive) = load_assets(&current.record); // 每帧请求次数不超过记录预算。
+        let scene = load_assets(&current.record); // 每帧请求次数不超过记录预算。
         let scene_id = scene.id(); // 复用同一GLB的所有记录共享一个依赖身份。
         if !current.record.asset_target.is_builtin() && planning.scene_ids.insert(scene_id) {
             planning.queued_scene_ids.insert(scene_id); // 初始检查队列与去重集同步建立。
@@ -408,7 +408,6 @@ pub(super) fn advance_planning_bound(
             motion,
             record: current.record,       // 已校验完整快照移入候选计划。
             scene,                        // Scene0锚点与上述记录的asset_path精确对应。
-            primitive,                    // 子资产记录额外持有精确网格及其原关联材质句柄。
             transform: current.transform, // 变换不在候选生成帧重新校验或转换。
         });
         planning.next_record += 1; // 只有计划所有权完整存入后才推进文档游标。

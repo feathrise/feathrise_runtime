@@ -1,5 +1,10 @@
 //! 场景摆放 GLB 的读写。节点变换和真实网格是 Blender 与 Feathrise 共用的作者源。
 
+mod author_patch; // 在完整版本校验后只追加作者网格，并保护动画保存时的配方身份。
+pub use author_patch::{rebind_scene_animation_geometry_hash, replace_scene_author_mesh,
+    read_scene_author_mesh_node, rebind_scene_native_geometry_hash, replace_scene_author_placements, scene_node_has_valid_author_recipe,
+    verify_scene_author_geometry_preserved};
+
 use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::{Mat4, Quat, Vec3};
@@ -132,6 +137,15 @@ pub(crate) fn placement_node_id(custom_id: Option<&str>, name: Option<&str>, mes
     })
 }
 
+/// 所有场景读取路径共享同一套摆放身份判定，几何配方读取不必解析无关网格。
+fn placement_identity(node: &Value, mesh: bool, local_light: bool, wind: bool) -> Result<Option<String>, String> {
+    let custom = node["extras"][PLACEMENT_ID].as_str();
+    if !mesh && custom.is_none() && !local_light && !wind { return Ok(None); }
+    let name = node["name"].as_str().filter(|name| !name.is_empty());
+    placement_node_id(custom, name, mesh || local_light || wind)
+        .map(Some).ok_or_else(|| "新增的 GLB 网格、灯光或风区节点需要名称".into())
+}
+
 fn read_node<'a>(
     document: &'a Value,
     node: &'a Value,
@@ -150,12 +164,10 @@ fn read_node<'a>(
         .map(|i| document["extensions"][LIGHTS]["lights"].get(i).ok_or("GLB 灯光索引越界")).transpose()?
         .filter(|light| matches!(light["type"].as_str(), Some("point" | "spot")));
     let local_light = rect_light.is_some() || light.is_some();
-    if owned_mesh.is_none() && custom_id.is_none() && !local_light && wind_zone.is_none() {
+    let Some(id) = placement_identity(node, owned_mesh.is_some(), local_light, wind_zone.is_some())? else {
         return Ok(None); // 场景标识及 Blender 中的普通分组空节点没有摆放语义。
-    }
+    };
     let name = node["name"].as_str().filter(|name| !name.is_empty());
-    let id = placement_node_id(custom_id, name, owned_mesh.is_some() || local_light || wind_zone.is_some())
-        .ok_or("新增的 GLB 网格、灯光或风区节点需要名称")?;
     if rect_light.is_some() && (owned_mesh.is_some() || punctual_index.is_some()) {
         return Err(format!("节点 {id} 的矩形面光源须单独使用空节点"));
     }
@@ -186,7 +198,7 @@ fn read_node<'a>(
         let collision = extras[COLLISION].as_bool()
             .or_else(|| extras[COLLISION].as_u64().map(|value| value != 0))
             .unwrap_or(false);
-        let material = mesh_material(document, mesh)?;
+        let materials = mesh_materials(document, mesh)?;
         let mesh_matches = extras[BUILTIN_MESH].as_u64() == Some(mesh as u64);
         let recipe = if let Some(encoded) = extras[BUILTIN_RECIPE].as_str().filter(|_| preserve_recipes && mesh_matches) {
             // 相同配方跨摆放复用已验证 Arc 几何，不重复解码、三角化或构建空间索引。
@@ -202,17 +214,19 @@ fn read_node<'a>(
         } else {
             None
         };
-        let target = if let Some(recipe) = recipe.filter(|target| target.is_builtin_mesh() && builtin_material(target).2 == collision) {
+        let target = if let Some(recipe) = recipe.filter(|target| materials.len() == 1
+            && target.is_builtin_mesh() && builtin_material(target).2 == collision) {
             fields["asset_path"] = json!("");
             recipe.validate()?;
             recipe
         } else {
             fields["asset_path"] = json!(asset_path);
-            ScenePlacementAssetTarget::Primitive {
-                mesh: u32::try_from(mesh).map_err(|_| "GLB 网格索引过大")?,
-                primitive: 0,
-                material,
-                collision,
+            let mesh = u32::try_from(mesh).map_err(|_| "GLB 网格索引过大")?;
+            if let [material] = materials.as_slice() {
+                ScenePlacementAssetTarget::Primitive { mesh, primitive: 0, material: *material, collision }
+            } else {
+                // 多材质仍是同一个 glTF 节点；不得拆成多个独立摆放或只显示首个图元。
+                ScenePlacementAssetTarget::Mesh { mesh, materials: materials.into(), collision }
             }
         };
         fields.as_object_mut().expect("已核对摆放字段对象").remove("asset_target");
@@ -250,19 +264,20 @@ fn read_local_light(punctual: Option<&Value>, rect: Option<&Value>) -> Result<Op
     punctual.map(|value| serde_json::from_value(value.clone())).transpose().map_err(|error| error.to_string())
 }
 
-fn mesh_material(document: &Value, mesh: usize) -> Result<Option<u32>, String> {
+fn mesh_materials(document: &Value, mesh: usize) -> Result<Vec<Option<u32>>, String> {
     let mesh = array(document, "meshes")?.get(mesh).ok_or("GLB 网格索引越界")?;
-    let [primitive] = array(mesh, "primitives")?.as_slice() else {
-        return Err("场景 GLB 的每个摆放节点必须使用单材质网格，可在 Blender 按材质拆分".into());
-    };
-    if primitive["mode"].as_u64().unwrap_or(4) != 4 || primitive["attributes"].get("POSITION").is_none() {
-        return Err("场景 GLB 的摆放网格必须是三角面".into());
-    }
-    primitive.get("material").map(|material| {
-        let material = index(material)?;
-        array(document, "materials")?.get(material).ok_or("GLB 材质索引越界")?;
-        u32::try_from(material).map_err(|_| "GLB 材质索引过大".into())
-    }).transpose()
+    let primitives = array(mesh, "primitives")?;
+    if primitives.is_empty() { return Err("场景 GLB 的摆放网格缺少图元".into()); }
+    primitives.iter().map(|primitive| {
+        if primitive["mode"].as_u64().unwrap_or(4) != 4 || primitive["attributes"].get("POSITION").is_none() {
+            return Err("场景 GLB 的摆放网格必须是三角面".into());
+        }
+        primitive.get("material").map(|material| {
+            let material = index(material)?;
+            array(document, "materials")?.get(material).ok_or("GLB 材质索引越界")?;
+            u32::try_from(material).map_err(|_| "GLB 材质索引过大".into())
+        }).transpose()
+    }).collect()
 }
 
 fn node_transform(node: &Value) -> Result<Mat4, String> {
@@ -413,8 +428,16 @@ pub fn write_scene_placements_glb(
             }
             ScenePlacementAssetTarget::Primitive { mesh, primitive: 0, material, collision }
                 if record.asset_path == asset_path => {
-                if mesh_material(&document, *mesh as usize)? != *material {
+                if mesh_materials(&document, *mesh as usize)?.as_slice() != [*material] {
                     return Err(format!("场景 GLB 网格 {} 的材质已换代，请重新打开场景", record.id));
+                }
+                extras[COLLISION] = json!(collision);
+                Some(*mesh as usize)
+            }
+            ScenePlacementAssetTarget::Mesh { mesh, materials, collision }
+                if record.asset_path == asset_path => {
+                if mesh_materials(&document, *mesh as usize)?.as_slice() != materials.as_slice() {
+                    return Err(format!("场景 GLB 网格 {} 的图元或材质已换代，请重新打开场景", record.id));
                 }
                 extras[COLLISION] = json!(collision);
                 Some(*mesh as usize)
@@ -475,7 +498,10 @@ pub fn write_scene_placements_glb(
     document["nodes"] = json!(nodes);
     document["scenes"] = json!([{"nodes": (0..nodes.len()).collect::<Vec<_>>() }]);
     document["scene"] = json!(0);
-    write_chunks(&document, &bin)
+    match previous {
+        Some(bytes) => write_chunks_preserving(&document, &bin, bytes),
+        None => write_chunks(&document, &bin),
+    }
 }
 
 /// 交换或删除场景对象时按稳定 ID 重绑标准动画通道，保留采样器、时间、片段属性和 BIN。
@@ -543,18 +569,23 @@ fn append_builtin(
         normals.iter().flatten().flat_map(|value| value.to_le_bytes()))?;
     let indices = append_accessor(document, bin, triangles.len(), "SCALAR", 5125, 34963,
         (0..triangles.len() as u32).flat_map(u32::to_le_bytes))?;
-    let (color, roughness, _) = builtin_material(target);
-    let [r, g, b] = color;
-    let color = bevy::color::Color::srgb_u8(r, g, b).to_linear();
-    let open_surface = matches!(target, ScenePlacementAssetTarget::EditableMesh { geometry, .. } if geometry.is_open());
-    let material = push(document, "materials", json!({"doubleSided": open_surface, "pbrMetallicRoughness": {
-        "baseColorFactor": [color.red, color.green, color.blue, color.alpha],
-        "metallicFactor": 0.0, "roughnessFactor": f32::from(roughness) / 1000.0
-    }}))?;
+    let material = append_builtin_material(document, target)?;
     push(document, "meshes", json!({"primitives": [{
         "attributes": {"POSITION": position, "NORMAL": normal}, "indices": indices,
         "material": material, "mode": 4
     }]}))
+}
+
+/// 原有写入器与局部事务共用同一作者材质编码；局部事务再合并原材质的其他字段。
+fn append_builtin_material(document: &mut Value, target: &ScenePlacementAssetTarget) -> Result<usize, String> {
+    let (color, roughness, _) = builtin_material(target);
+    let [r, g, b] = color;
+    let color = bevy::color::Color::srgb_u8(r, g, b).to_linear();
+    let open_surface = matches!(target, ScenePlacementAssetTarget::EditableMesh { geometry, .. } if geometry.is_open());
+    push(document, "materials", json!({"doubleSided": open_surface, "pbrMetallicRoughness": {
+        "baseColorFactor": [color.red, color.green, color.blue, color.alpha],
+        "metallicFactor": 0.0, "roughnessFactor": f32::from(roughness) / 1000.0
+    }}))
 }
 
 fn append_accessor(
@@ -628,7 +659,8 @@ fn read_chunks(bytes: &[u8]) -> Result<(Value, &[u8]), String> {
                 document = Some(serde_json::from_slice(chunk).map_err(|error| error.to_string())?);
             }
             BIN_CHUNK if document.is_some() && bin.is_none() => bin = Some(chunk),
-            _ => return Err("场景 GLB 包含重复或不支持的数据块".into()),
+            JSON_CHUNK | BIN_CHUNK => return Err("场景 GLB 包含重复的数据块".into()),
+            _ => {} // GLB 允许其他数据块；读取场景时忽略，但后续保存必须保留其原字节。
         }
         offset = end;
     }
@@ -655,6 +687,30 @@ fn write_chunks(document: &Value, bin: &[u8]) -> Result<Vec<u8>, String> {
         bytes.extend_from_slice(&BIN_CHUNK);
         bytes.extend_from_slice(bin);
     }
+    Ok(bytes)
+}
+
+/// 非 JSON/BIN 数据块属于源文件，场景作者事务不能重建或丢弃它们。
+fn unknown_chunks(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
+    read_chunks(bytes)?; // 统一校验头、总长、块边界、四字节对齐和重复标准块。
+    let mut result = Vec::new();
+    let mut offset = 12;
+    while offset < bytes.len() {
+        let length = u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("已校验块头")) as usize;
+        let end = offset + 8 + length;
+        let kind = &bytes[offset + 4..offset + 8];
+        if kind != JSON_CHUNK && kind != BIN_CHUNK { result.push(&bytes[offset..end]); }
+        offset = end;
+    }
+    Ok(result)
+}
+
+fn write_chunks_preserving(document: &Value, bin: &[u8], original: &[u8]) -> Result<Vec<u8>, String> {
+    let chunks = unknown_chunks(original)?;
+    let mut bytes = write_chunks(document, bin)?;
+    for chunk in chunks { bytes.extend_from_slice(chunk); }
+    let length = u32::try_from(bytes.len()).map_err(|_| "场景 GLB 超过格式容量")?;
+    bytes[8..12].copy_from_slice(&length.to_le_bytes());
     Ok(bytes)
 }
 
@@ -690,6 +746,40 @@ mod tests {
         }
         assert!(!bin.is_empty());
         assert_eq!(read_scene_placements(&bytes, PATH).unwrap().placements, draft.placements);
+    }
+
+    #[test]
+    fn multi_primitive_node_preserves_materials_shared_mesh_and_round_trips() {
+        let bytes = write_scene_placements_glb(&dock(), PATH, None).unwrap();
+        let (mut document, bin) = read_chunks(&bytes).unwrap();
+        let mut second = document["meshes"][0]["primitives"][0].clone();
+        second.as_object_mut().unwrap().remove("material"); // 第二图元使用真实默认材质。
+        document["meshes"][0]["primitives"].as_array_mut().unwrap().push(second);
+        let mut shared = document["nodes"][1].clone();
+        shared["name"] = json!("共享网格");
+        shared["extras"][PLACEMENT_ID] = json!("shared-mesh");
+        document["nodes"].as_array_mut().unwrap().push(shared);
+        document["scenes"][0]["nodes"].as_array_mut().unwrap().push(json!(2));
+        document["nodes"][1]["extras"]["vendor_field"] = json!({"keep": true});
+        let bytes = write_chunks(&document, bin).unwrap();
+        let mut placements = read_scene_placements(&bytes, PATH).unwrap();
+        assert_eq!(placements.placements.len(), 2);
+        assert!(matches!(&placements.placements[0].asset_target,
+            ScenePlacementAssetTarget::Mesh { mesh: 0, materials, collision: true }
+                if materials.as_slice() == [Some(0), None]));
+        assert_eq!(placements.placements[0].asset_target, placements.placements[1].asset_target);
+
+        placements.placements[0].translation[0] += 2.0;
+        let saved = replace_scene_author_placements(&bytes, PATH, &placements).unwrap().unwrap();
+        let (saved_document, saved_bin) = read_chunks(&saved).unwrap();
+        assert_eq!(saved_bin, bin);
+        assert_eq!(saved_document["nodes"][1]["extras"]["vendor_field"], json!({"keep": true}));
+        assert_eq!(saved_document["nodes"][1]["mesh"], saved_document["nodes"][2]["mesh"]);
+        assert_eq!(read_scene_placements(&saved, PATH).unwrap().placements, placements.placements);
+
+        let ScenePlacementAssetTarget::Mesh { materials, .. } = &mut placements.placements[0].asset_target else { unreachable!() };
+        *materials = vec![None, None].into();
+        assert!(write_scene_placements_glb(&placements, PATH, Some(&saved)).unwrap_err().contains("材质已换代"));
     }
 
     #[test]

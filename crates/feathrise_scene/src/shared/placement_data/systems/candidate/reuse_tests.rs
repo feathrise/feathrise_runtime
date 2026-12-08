@@ -28,6 +28,7 @@ fn candidate_app() -> App {
     app.add_plugins((MinimalPlugins, AssetPlugin::default(), MeshPlugin))
         .init_resource::<Assets<StandardMaterial>>()
         .init_resource::<WorldAssetLifecycleIndex>()
+        .init_resource::<ScenePlacementGateEpoch>()
         .init_resource::<ScenePlacementRuntimeStatus>()
         .init_resource::<BuildingVegetationClearanceState>()
         .insert_resource(ScenePlacementRuntimeState {
@@ -122,7 +123,6 @@ fn begin(app: &mut App, records: Vec<feathrise_scene_content::ScenePlacementReco
                 transform: Transform::from_translation(Vec3::from_array(record.translation)),
                 record,
                 scene: Default::default(),
-                primitive: None,
             })
             .collect(),
     });
@@ -132,6 +132,7 @@ fn tick(
     mut commands: Commands,
     server: Res<AssetServer>,
     meshes: Res<Assets<Mesh>>,
+    gate_epoch: Res<ScenePlacementGateEpoch>,
     mut state: ResMut<ScenePlacementRuntimeState>,
     mut status: ResMut<ScenePlacementRuntimeStatus>,
     mut clearances: ResMut<BuildingVegetationClearanceState>,
@@ -145,6 +146,7 @@ fn tick(
         &mut commands,
         &server,
         &meshes,
+        &gate_epoch,
         &SceneId("MAP-reuse".into()),
         &mut state,
         &mut status,
@@ -202,6 +204,33 @@ fn placement_reuse_create_delete_preserves_unmodified_gameplay_entity_and_childr
             .unwrap()
             .is_active()
     );
+}
+
+#[test]
+fn cancelling_formal_candidate_invalidates_ticket_even_when_waiting_status_is_unchanged() {
+    let mut app = candidate_app();
+    begin(&mut app, vec![record("cancelled")]);
+    app.update(); // 真实候选生成系统创建共享门，容器仍未完成采用。
+    assert!(app.world().resource::<ScenePlacementRuntimeState>().staging.is_some());
+    {
+        let mut status = app.world_mut().resource_mut::<ScenePlacementRuntimeStatus>();
+        status.phase = ScenePlacementRuntimePhase::Waiting; // 模拟依赖热更使候选等待的状态。
+        status.scene_id = Some(SceneId("MAP-reuse".into()));
+        status.revision = 7;
+        status.attempt_revision = 8;
+    }
+    let status_identity = |app: &App| {
+        let status = app.world().resource::<ScenePlacementRuntimeStatus>();
+        (status.scene_id.clone(), status.revision, status.attempt_revision, status.phase)
+    };
+    let before_status = status_identity(&app);
+    let before_ticket = app.world().resource::<ScenePlacementGateEpoch>().ticket();
+    app.world_mut().run_system_once(|mut commands: Commands, mut state: ResMut<ScenePlacementRuntimeState>| {
+        retire_candidate(&mut commands, &mut state); // 使用生产取消入口，而非直接模拟门赋值。
+    }).unwrap();
+    assert_eq!(before_status, status_identity(&app));
+    assert_ne!(before_ticket, app.world().resource::<ScenePlacementGateEpoch>().ticket());
+    assert!(app.world().resource::<ScenePlacementRuntimeState>().staging.is_none());
 }
 
 #[test]

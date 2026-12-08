@@ -8,7 +8,9 @@ use bevy::world_serialization::{WorldAsset, WorldAssetRoot};
 use feathrise_scene_content::{SceneId, ScenePlacementAssetTarget, ScenePlacementHeightMode, ScenePlacementRecord};
 
 use super::*;
-use crate::shared::placement_data::resources::{PendingPlacementPlan, PendingPlacementPrimitive};
+use crate::shared::placement_data::resources::PendingPlacementPlan;
+use crate::shared::placement_data::components::ScenePlacementPrimitiveVisual;
+use crate::shared::placement_data::direct_mesh::{PendingPlacementPrimitive, check_primitive, spawn_primitive};
 
 #[derive(Resource, Default)]
 struct SpawnedPrimitiveRoot(Option<Entity>);
@@ -65,23 +67,14 @@ fn primitive_plan_spawns_exact_mesh_and_material_without_world_scene_root() {
                 motion: None,
                 record,
                 scene: Handle::<WorldAsset>::default(), // 同源Scene0只负责规划加载锚点，实体不得实例化它。
-                primitive: Some(PendingPlacementPrimitive {
-                    mesh: expected_mesh.clone(),
-                    material: expected_material.clone(),
-                }),
                 transform: Transform::from_xyz(3.0, 4.0, 5.0),
             };
-            let (entity, immediately_ready) = spawn_ready_placement(
-                &mut commands,
-                &meshes, // 静态Mesh通过最终蒙皮属性安全门。
-                &scene_id,
-                &plan,
-                staging_root,
-                &PlacementInstanceGate::new(false),
-                7,
-                9,
-            )
-            .expect("静态primitive应允许直接生成"); // 正常建筑、道具和武器路径不得回归失败。
+            let asset = PendingPlacementPrimitive { mesh: expected_mesh.clone(), material: expected_material.clone() };
+            check_primitive(&meshes, &plan.record.id, 6, 0, &asset).expect("静态primitive应允许直接生成");
+            let entity = spawn_direct_root(&mut commands, &scene_id, &plan, staging_root,
+                &PlacementInstanceGate::new(false), 7, 9);
+            spawn_primitive(&mut commands, entity, 6, 0, Some(2), &asset);
+            let immediately_ready = finish_direct_root(&mut commands, entity, &plan);
             assert!(immediately_ready); // Mesh与材质已在调用前通过完整加载门，无需WorldReady观察器。
             commands.insert_resource(SpawnedPrimitiveRoot(Some(entity)));
         },
@@ -131,8 +124,8 @@ fn primitive_plan_spawns_exact_mesh_and_material_without_world_scene_root() {
     );
 }
 
-#[test] // 蒙皮primitive必须在任何场景实体生成前失败，旧JSON也不能触发GPU校验崩溃。
-fn skinned_primitive_plan_is_rejected_before_direct_mesh_spawn() {
+#[test] // 旧JSON指向裸蒙皮图元时，直接网格的生产安全门必须明确拒绝。
+fn skinned_primitive_is_rejected_by_direct_mesh_guard() {
     // 覆盖正式运行时候选的最终安全门。
     let mut app = App::new(); // 纯ECS测试不启动窗口或渲染器。
     app.init_resource::<Assets<Mesh>>() // 提供生产函数读取的主世界Mesh容器。
@@ -157,16 +150,11 @@ fn skinned_primitive_plan_is_rejected_before_direct_mesh_spawn() {
         .resource_mut::<Assets<Mesh>>() // 取得唯一Mesh容器。
         .add(skinned_mesh); // 返回稳定强句柄。
     app.add_systems(
-        // 一帧内执行实际生成入口。
+        // 一帧内执行生产安全门。
         Update, // 与生产候选相同调度阶段。
-        move |mut commands: Commands,    // 仅允许通过延迟命令生成实体。
-              meshes: Res<Assets<Mesh>>, // 读取当前真实蒙皮布局。
+        move |meshes: Res<Assets<Mesh>>, // 读取当前真实蒙皮布局。
               mut rejected: ResMut<RejectedSkinnedPrimitiveError>| {
             // 发布明确错误供帧后断言。
-            let scene_id = SceneId::parse("MAP-skinned-primitive").expect("测试场景ID合法"); // 建立稳定场景身份。
-            let staging_root = commands // 候选容器本身仍可安全创建。
-                .spawn((PlacementStagingRoot, Visibility::Hidden)) // 模拟正式隐藏事务根。
-                .id(); // 冻结父实体身份。
             let record = ScenePlacementRecord {
                 collision_layer: Default::default(), mesh_lod: None,
                 terrain_binding: None,
@@ -196,44 +184,24 @@ fn skinned_primitive_plan_is_rejected_before_direct_mesh_spawn() {
                 // 使用候选生成函数的真实计划结构。
                 record,                                 // 保留作者目标和诊断身份。
                 scene: Handle::<WorldAsset>::default(), // 同源Scene0锚点不应被生成。
-                primitive: Some(PendingPlacementPrimitive {
-                    // 提供已经Ready的直接子资产句柄。
-                    mesh: skinned_handle.clone(), // 指向当前主世界蒙皮Mesh。
-                    material: Handle::<StandardMaterial>::Uuid(Uuid::from_u128(303), PhantomData), // 材质句柄不参与最终蒙皮门。
-                }), // 完成直接primitive依赖。
                 transform: Transform::IDENTITY,         // 生成前不应采用任何变换。
             }; // 完成单项候选计划。
-            let error = spawn_ready_placement(
-                // 直接调用生产最终生成边界。
-                &mut commands, // 若安全门失败，不得登记placement根命令。
-                &meshes,       // 使用当前真实Mesh属性。
-                &scene_id,       // 保持完整场景身份。
-                &plan,         // 传入蒙皮目标计划。
-                staging_root,  // 模拟正式候选父根。
-                &PlacementInstanceGate::new(false), // 候选作者门保持关闭。
-                1,             // 测试场景代次。
-                1,             // 测试文档修订。
-            ) // 返回值必须是明确可报告失败。
+            let asset = PendingPlacementPrimitive { mesh: skinned_handle.clone(),
+                material: Handle::<StandardMaterial>::Uuid(Uuid::from_u128(303), PhantomData) };
+            let error = check_primitive(&meshes, &plan.record.id, 0, 0, &asset)
             .expect_err("蒙皮primitive不能生成直接Mesh3d"); // 若回归为成功，测试立即失败。
-            rejected.0 = Some(error); // 帧后检查错误内容与无实体副作用。
+            rejected.0 = Some(error); // 帧后检查具体拒绝原因。
         }, // 完成单次测试系统。
-    ); // 注册生产入口夹具。
+    ); // 注册生产安全门夹具。
 
-    app.update(); // 执行安全门并应用允许的候选容器命令。
+    app.update(); // 执行安全门。
 
     let error = app // 读取公开测试结果。
         .world() // 使用只读主世界。
         .resource::<RejectedSkinnedPrimitiveError>() // 取得生产错误。
         .0 // 访问可选错误文本。
         .as_deref() // 不复制诊断字符串。
-        .expect("生产入口应返回蒙皮拒绝原因"); // 必须有确定结果。
+        .expect("生产安全门应返回蒙皮拒绝原因"); // 必须有确定结果。
     assert!(error.contains("skinned-body-1")); // 错误定位具体作者记录。
     assert!(error.contains("完整Scene0")); // 错误给出安全替代路径。
-    let placement_count = {
-        // 查询任何可能被错误登记的placement根。
-        let world = app.world_mut(); // QueryState创建需要主世界可变访问。
-        let mut query = world.query::<&ScenePlacementInstance>(); // 只匹配正式或候选placement根。
-        query.iter(world).count() // 安全门前不得产生任何匹配实体。
-    }; // 释放查询借用。
-    assert_eq!(placement_count, 0); // 关键回归：RenderApp永远看不到裸蒙皮Mesh3d。
-} // 测试完成后只剩无可视内容的隐藏候选容器。
+}

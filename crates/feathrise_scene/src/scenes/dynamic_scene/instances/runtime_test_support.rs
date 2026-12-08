@@ -8,7 +8,7 @@ use feathrise_scene_core::residency::SceneSourceFrame;
 use std::{collections::BTreeMap, sync::Arc};
 
 pub use crate::shared::placement_data::runtime_test_support::{
-    PendingPlacementActivation, pending_placement_instance,
+    PendingPlacementActivation, pending_placement_instance, pending_placement_instance_with_epoch,
 }; // 统一测试入口；正式构建不包含可写的摆放批次门。
 
 /// 下游回归必须调用真实作者根资源交换，不得手设私有applied身份绕过生产所有权。

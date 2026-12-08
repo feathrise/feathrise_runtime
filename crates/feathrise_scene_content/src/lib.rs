@@ -35,12 +35,16 @@ pub use mesh_lod::{MeshCollisionLodSettings, MeshDisplayLodSettings, MeshLodMode
 mod courtyard_presets; // 全局院落组合预设及显式成员原型。
 mod distribution; // 编辑器和运行时共享的确定性植被散布纯函数。
 mod loaders; // 接管场景复合JSON和水域原始R8加载器。
+pub mod gltf_source; // 场景与独立动画宿主共用加载器和来源身份。
 mod placement_glb; // Blender 和 Feathrise 共享同一个摆放源。
 mod local_light;
 pub use local_light::{LocalLightParameters, RectLightParameters, SceneLocalLight};
 mod local_wind;
 pub use local_wind::{LocalWindZone, MAX_WIND_GRADE, SceneLocalWindZone, wind_grade_speed_mps, wind_grade_strength};
-pub use placement_glb::{read_scene_placements, write_scene_placements_glb};
+pub use placement_glb::{read_scene_author_mesh_node, read_scene_placements, rebind_scene_animation_geometry_hash, rebind_scene_native_geometry_hash,
+    scene_node_has_valid_author_recipe,
+    replace_scene_author_mesh, replace_scene_author_placements, verify_scene_author_geometry_preserved,
+    write_scene_placements_glb};
 mod paint_surface; // 模型和地形共用种植目标；稀疏模型密度不依赖编辑器或碰撞。
 pub use paint_surface::{SurfaceTarget, ModelSurfaceAnchor, ModelSurfaceVegetation, ModelSurfaceVegetationSample};
 mod model_vegetation_io; // 模型植被分块与现有场景植被文档共用保存事务。
@@ -102,7 +106,8 @@ pub use editable_mesh::{
     MAX_EDITABLE_MESH_FACES, MAX_EDITABLE_MESH_FACE_VERTICES, MAX_EDITABLE_MESH_TRIANGLES,
     MAX_EDITABLE_MESH_VERTICES, editable_mesh_required_bytes,
 };
-pub use mesh_extrusion::{extruded_placement_record, extrusion_normal};
+pub use mesh_extrusion::{FaceExtrusion, extrude_face, extrusion_face_normal, extruded_placement_record,
+    extruded_placement_record_in_world, extrusion_normal, extrusion_normal_in_world};
 pub use placement_editor::*;
 pub use scene_motion::{
     MotionRegionAction, SceneMotionAsset, SceneMotionClip, SceneMotionClips, SceneMotionPlacementTrack, SceneMotionPlayback,
@@ -132,6 +137,7 @@ pub struct SceneContentPlugin;
 
 impl Plugin for SceneContentPlugin {
     fn build(&self, app: &mut App) {
+        gltf_source::install_gltf_source_identity(app);
         collision_layers::install(app);
         scene_instances::install(app);
         scene_motion::install_gltf_motion(app);

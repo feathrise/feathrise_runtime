@@ -1,0 +1,206 @@
+//! 真实 glTF 加载与实例复制共用节点、图元来源的回归。
+
+use super::*;
+use bevy::{
+    asset::{AssetPlugin, io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}}},
+    ecs::reflect::AppTypeRegistry,
+    gltf::{Gltf, GltfAssetLabel, GltfPlugin},
+    mesh::{MeshPlugin, skinning::{SkinnedMesh, SkinnedMeshInverseBindposes}},
+    transform::TransformPlugin,
+    world_serialization::WorldAsset,
+};
+use serde_json::json;
+use std::{path::Path, time::{Duration, Instant}};
+
+#[test]
+fn native_nodes_use_only_valid_morph_overrides() {
+    let initial = [0.25, 0.5];
+    let cases: [(Option<&[f32]>, [f32; 2]); 4] = [
+        (Some(&[0.75, -0.25]), [0.75, -0.25]),
+        (None, initial),
+        (Some(&[1.0]), initial),
+        (Some(&[0.5, f32::INFINITY]), initial),
+    ];
+    let mut world = World::new();
+    for (defaults, expected) in cases {
+        let mut node = world.spawn(MorphWeights::new(initial.to_vec(), None).unwrap());
+        apply_node_morph_weights(&mut node, defaults);
+        assert_eq!(node.get::<MorphWeights>().unwrap().weights(), &expected);
+    }
+    let mut no_mesh = world.spawn_empty();
+    apply_node_morph_weights(&mut no_mesh, Some(&initial));
+    assert!(no_mesh.get::<MorphWeights>().is_none());
+}
+
+#[test]
+fn scene_and_independent_host_install_identity_once_in_both_orders() {
+    for scene_first in [false, true] {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        if scene_first {
+            app.add_plugins(crate::SceneContentPlugin);
+            let count = app.world().resource::<GltfExtensionHandlers>().0.try_read().unwrap().len();
+            install_gltf_source_identity(&mut app);
+            assert_eq!(app.world().resource::<GltfExtensionHandlers>().0.try_read().unwrap().len(), count);
+        } else {
+            install_gltf_source_identity(&mut app);
+            install_gltf_source_identity(&mut app);
+            assert_eq!(app.world().resource::<GltfExtensionHandlers>().0.try_read().unwrap().len(), 1);
+            app.add_plugins(crate::SceneContentPlugin);
+            let count = app.world().resource::<GltfExtensionHandlers>().0.try_read().unwrap().len();
+            install_gltf_source_identity(&mut app);
+            assert_eq!(app.world().resource::<GltfExtensionHandlers>().0.try_read().unwrap().len(), count);
+        }
+    }
+}
+
+fn fixture(external: bool) -> (Vec<u8>, Vec<u8>) {
+    let positions = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        .into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+    let mut binary = positions.clone();
+    binary.extend([0.0_f32, 1.0].into_iter().flat_map(f32::to_le_bytes));
+    binary.extend([0.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0].into_iter().flat_map(f32::to_le_bytes));
+    binary.extend([0_u16; 12].into_iter().flat_map(u16::to_le_bytes));
+    binary.extend([1.0_f32, 0.0, 0.0, 0.0].into_iter().cycle().take(12).flat_map(f32::to_le_bytes));
+    let mut doc = json!({
+        "asset":{"version":"2.0"}, "scene":1,
+        "scenes":[{"nodes":[0]},{"nodes":[1]}],
+        "nodes":[{"name":"同名","mesh":0},{"name":"同名","mesh":0,"skin":0,"scale":[-1,1,1],"children":[2]},
+                 {"name":"子网格","mesh":1}],
+        "skins":[{"joints":[2]}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":3,"WEIGHTS_0":4},"material":0},
+                                     {"attributes":{"POSITION":0,"JOINTS_0":3,"WEIGHTS_0":4},"material":1}]},
+                  {"primitives":[{"attributes":{"POSITION":0},"material":1}]}],
+        "materials":[{"doubleSided":true},{}],
+        "buffers":[{"byteLength":binary.len()}],
+        "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},
+                       {"buffer":0,"byteOffset":36,"byteLength":8},
+                       {"buffer":0,"byteOffset":44,"byteLength":24},
+                       {"buffer":0,"byteOffset":68,"byteLength":24},
+                       {"buffer":0,"byteOffset":92,"byteLength":48}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+                    {"bufferView":1,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+                    {"bufferView":2,"componentType":5126,"count":2,"type":"VEC3"},
+                    {"bufferView":3,"componentType":5123,"count":3,"type":"VEC4"},
+                    {"bufferView":4,"componentType":5126,"count":3,"type":"VEC4"}],
+        "animations":[{"name":"动作","samplers":[{"input":1,"output":2}],
+                       "channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]}]
+    });
+    if external {
+        // 旧钩子仅标记单 BIN 或带动画的 GLB；此夹具用无动画多缓冲复现遗漏。
+        doc.as_object_mut().unwrap().remove("animations");
+        doc["buffers"].as_array_mut().unwrap().push(json!({"uri":"more.bin","byteLength":positions.len()}));
+        doc["bufferViews"].as_array_mut().unwrap().push(json!({"buffer":1,"byteLength":positions.len()}));
+        doc["accessors"].as_array_mut().unwrap().push(json!({"bufferView":5,"componentType":5126,"count":3,
+            "type":"VEC3","min":[0,0,0],"max":[1,1,0]}));
+        doc["meshes"][1]["primitives"][0]["attributes"]["POSITION"] = json!(5);
+    }
+    let mut json = serde_json::to_vec(&doc).unwrap();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let mut glb = b"glTF".to_vec();
+    glb.extend(2_u32.to_le_bytes());
+    glb.extend(((28 + json.len() + binary.len()) as u32).to_le_bytes());
+    glb.extend((json.len() as u32).to_le_bytes());
+    glb.extend(b"JSON");
+    glb.extend(json);
+    glb.extend((binary.len() as u32).to_le_bytes());
+    glb.extend(b"BIN\0");
+    glb.extend(binary);
+    (glb, positions)
+}
+
+fn load_fixture(external: bool, scene_host: bool) -> (App, Handle<Gltf>) {
+    let files = Dir::default();
+    let (glb, positions) = fixture(external);
+    files.insert_asset(Path::new("test.glb"), glb);
+    files.insert_asset(Path::new("more.bin"), positions);
+    let mut app = App::new();
+    app.register_asset_source(AssetSourceId::Default, AssetSourceBuilder::new(move || {
+        Box::new(MemoryAssetReader { root: files.clone() })
+    }));
+    app.add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin, MeshPlugin, GltfPlugin::default()));
+    if scene_host {
+        app.add_plugins(crate::SceneContentPlugin);
+    } else {
+        install_gltf_source_identity(&mut app);
+    }
+    app.init_asset::<WorldAsset>().init_asset::<Image>().init_asset::<StandardMaterial>()
+        .init_asset::<AnimationClip>().init_asset::<SkinnedMeshInverseBindposes>();
+    app.finish();
+    app.cleanup();
+    let handle = app.world().resource::<AssetServer>().load::<Gltf>("test.glb");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.world().resource::<Assets<Gltf>>().get(&handle).is_none() {
+        app.update();
+        assert!(Instant::now() < deadline, "真实 GLB 加载超时：{:?}", app.world().resource::<AssetServer>().get_load_state(&handle));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    (app, handle)
+}
+
+fn identities(world: &World) -> Vec<(usize, usize, Option<usize>, bool, bool)> {
+    let mut result = Vec::new();
+    for entity in world.iter_entities() {
+        if let Some(primitive) = entity.get::<EmbeddedPrimitive>() {
+            let parent = entity.get::<ChildOf>().unwrap().parent();
+            let node = world.get::<EmbeddedNodeIndex>(parent).unwrap();
+            result.push((node.0, primitive.index, primitive.material, primitive.inverted,
+                entity.contains::<RayCastBackfaces>()));
+        }
+    }
+    result.sort();
+    result
+}
+
+fn skin_joints(world: &World) -> Vec<(usize, usize, Vec<usize>)> {
+    let mut result = Vec::new();
+    for entity in world.iter_entities() {
+        if let (Some(primitive), Some(skin), Some(parent)) =
+            (entity.get::<EmbeddedPrimitive>(), entity.get::<SkinnedMesh>(), entity.get::<ChildOf>())
+        {
+            let node = world.get::<EmbeddedNodeIndex>(parent.parent()).unwrap().0;
+            let joints = skin.joints.iter().map(|joint| world.get::<EmbeddedNodeIndex>(*joint).unwrap().0).collect();
+            result.push((node, primitive.index, joints));
+        }
+    }
+    result.sort();
+    result
+}
+
+#[test]
+fn real_glb_default_scene_keeps_sources_across_instances() {
+    // 正式场景入口与独立动画宿主分别驱动真实加载器，验证共用插件并非只在单元夹具中生效。
+    let (app, gltf_handle) = load_fixture(false, true);
+    let scene = {
+        let gltfs = app.world().resource::<Assets<Gltf>>();
+        let gltf = gltfs.get(&gltf_handle).unwrap();
+        assert_eq!(gltf.default_scene.as_ref(), Some(&gltf.scenes[1]));
+        gltf.default_scene.clone().unwrap()
+    };
+    let expected = vec![(1, 0, Some(0), true, true), (1, 1, Some(1), true, false),
+                        (2, 0, Some(1), true, false)];
+    let worlds = app.world().resource::<Assets<WorldAsset>>();
+    let asset = worlds.get(&scene).unwrap();
+    assert_eq!(identities(&asset.world), expected);
+    assert_eq!(skin_joints(&asset.world), vec![(1, 0, vec![2]), (1, 1, vec![2])]);
+    assert!(asset.world.iter_entities().any(|entity| entity.get::<EmbeddedSceneAnimations>()
+        .is_some_and(|names| names.0.as_ref() == ["动作"])));
+    let registry = app.world().resource::<AppTypeRegistry>();
+    for _ in 0..2 {
+        let instance = asset.clone_with(registry).unwrap();
+        assert_eq!(identities(&instance.world), expected);
+        // 蒙皮关节引用必须映射到每一份实例自身的节点，不能仍指向源 World。
+        assert_eq!(skin_joints(&instance.world), vec![(1, 0, vec![2]), (1, 1, vec![2])]);
+        assert!(!instance.world.iter_entities().any(|entity| entity.contains::<EmbeddedSceneAnimations>()));
+    }
+}
+
+#[test]
+fn glb_with_external_buffer_and_no_animation_keeps_primitive_sources() {
+    let (app, _) = load_fixture(true, false);
+    let scene: Handle<WorldAsset> = app.world().resource::<AssetServer>()
+        .load(GltfAssetLabel::Scene(1).from_asset("test.glb"));
+    let worlds = app.world().resource::<Assets<WorldAsset>>();
+    assert_eq!(identities(&worlds.get(&scene).unwrap().world),
+        vec![(1, 0, Some(0), true, true), (1, 1, Some(1), true, false), (2, 0, Some(1), true, false)]);
+}

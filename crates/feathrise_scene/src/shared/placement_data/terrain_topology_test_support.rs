@@ -68,6 +68,8 @@ pub(crate) fn closing_candidate(id: SceneId, container: Entity) -> ScenePlacemen
             scene_checks: default(),
         }),
         staging: Some(PlacementStaging {
+            direct_mesh: None,
+            direct_built: false,
             reuse: Default::default(),
             terrain_roots: Vec::new(),
             primitive_collision_roots: Vec::new(),

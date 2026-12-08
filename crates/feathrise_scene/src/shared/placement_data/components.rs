@@ -7,6 +7,7 @@ use std::sync::{
 
 use bevy::prelude::*;
 use crate::shared::authoring_version::AuthoringVersion; // 作者重施和正式批次采用是两个独立身份。
+use super::resources::ScenePlacementGateEpoch; // 正式批次变化通知同一World内所有来源域。
 use feathrise_scene_content::{
     SceneId, SceneMotionMaterialSample, ScenePlacementAssetTarget, ScenePlacementRecord, ScenePlacementWaterSurface,
 }; // 根冻结场景、文件内目标与完整作者记录的非水结构证据，水数组由当前覆盖组件共同证明。
@@ -25,7 +26,7 @@ enum PlacementInstanceState {
 /// 【功能设计】物理`PlacementPendingInstance`只负责场景内部隔离与分帧清理；
 /// F12是否能写入必须由本门整批切换，避免8192根逐项解除标记时出现半批可编辑。
 #[derive(Clone, Debug)]
-pub(crate) struct PlacementInstanceGate(Arc<AtomicU8>);
+pub(crate) struct PlacementInstanceGate(Arc<AtomicU8>, Option<ScenePlacementGateEpoch>);
 
 impl PlacementInstanceGate {
     pub(super) fn new(active: bool) -> Self {
@@ -34,17 +35,27 @@ impl PlacementInstanceGate {
         } else {
             PlacementInstanceState::Pending // 正式候选在整批采用前保持隐藏等待态。
         };
-        Self(Arc::new(AtomicU8::new(state as u8))) // 每批只分配一个共享原子标量。
+        Self(Arc::new(AtomicU8::new(state as u8)), None) // 独立作者预览的实体生命周期由来源索引观察。
+    }
+
+    pub(super) fn new_with_epoch(active: bool, epoch: &ScenePlacementGateEpoch) -> Self {
+        let mut gate = Self::new(active);
+        gate.1 = Some(epoch.clone()); // 正式批次只浅持有全World共享凭据。
+        gate
+    }
+
+    fn set_state(&self, state: PlacementInstanceState) {
+        if self.0.swap(state as u8, Ordering::AcqRel) != state as u8 {
+            if let Some(epoch) = &self.1 { epoch.advance(); } // 仅真实换态撤销跨帧捕获信用。
+        }
     }
 
     pub(super) fn activate(&self) {
-        self.0
-            .store(PlacementInstanceState::Active as u8, Ordering::Release); // 可见容器发布前后以一次Release切换整批作者身份。
+        self.set_state(PlacementInstanceState::Active); // 可见容器发布前后以一次原子操作切换整批作者身份。
     }
 
     pub(super) fn retire(&self) {
-        self.0
-            .store(PlacementInstanceState::Retired as u8, Ordering::Release); // 切换场景、取消或替换时永久撤销本批保存与作者资格。
+        self.set_state(PlacementInstanceState::Retired); // 切换场景、取消或替换时撤销本批保存与作者资格。
     }
 
     pub(super) fn is_active(&self) -> bool {
@@ -288,6 +299,33 @@ mod builtin_record_update_tests {
         let mut record: ScenePlacementRecord = serde_json::from_str(r#"{"id":"cube","asset_path":"","translation":[0,1,0],"yaw_degrees":0,"scale":[1,1,1]}"#).unwrap();
         record.asset_target = ScenePlacementAssetTarget::DEFAULT_CUBOID;
         record
+    }
+
+    #[test]
+    fn formal_batch_tickets_cover_other_domains_and_ignore_repeated_states() {
+        let epoch = ScenePlacementGateEpoch::default();
+        let first_domain = PlacementInstanceGate::new_with_epoch(false, &epoch);
+        let second_domain = PlacementInstanceGate::new_with_epoch(false, &epoch);
+        let shared_root_gate = first_domain.clone();
+        let initial = epoch.ticket();
+        assert_ne!(initial, ScenePlacementGateEpoch::default().ticket()); // 不同World的初始数值不能相互借用。
+
+        second_domain.activate();
+        let adopted = epoch.ticket();
+        assert_ne!(initial, adopted); // 另一子场景采用也必须撤销正在捕获的全局同源组。
+        assert!(second_domain.is_active());
+        assert!(!first_domain.is_active() && !shared_root_gate.is_active());
+        second_domain.activate();
+        assert_eq!(adopted, epoch.ticket()); // 相同状态不产生虚假的变化。
+
+        first_domain.retire();
+        let cancelled = epoch.ticket();
+        assert_ne!(adopted, cancelled); // 等待态取消不依赖公开运行状态发生变化。
+        assert!(!shared_root_gate.is_pending()); // 同批根共享真实门。
+        first_domain.retire();
+        assert_eq!(cancelled, epoch.ticket());
+        second_domain.retire();
+        assert_ne!(cancelled, epoch.ticket()); // 已采用批次的退役同样可被观察。
     }
 
     #[test]

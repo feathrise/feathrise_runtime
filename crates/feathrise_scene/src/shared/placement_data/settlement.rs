@@ -343,12 +343,12 @@ pub(super) fn queue_inserted_placement_collision_ready(
             settlements,
             state,
         ),
-        ScenePlacementAssetTarget::Primitive { .. }
+        ScenePlacementAssetTarget::Primitive { .. } | ScenePlacementAssetTarget::Mesh { .. }
             if collision_ready.0 == collision_generation.collision_ready =>
         {
             grant_candidate_ready(insert.entity, pending, state, status)
         }
-        ScenePlacementAssetTarget::Primitive { .. } => {} // 陈旧或异常重复边沿不能授信。
+        ScenePlacementAssetTarget::Primitive { .. } | ScenePlacementAssetTarget::Mesh { .. } => {} // 陈旧或异常重复边沿不能授信。
         _ => {} // 内置网格或灯光不使用 World 或异步 Trimesh 完成事件。
     }
 }

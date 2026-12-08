@@ -13,7 +13,7 @@ use bevy::asset::{Asset, DependencyLoadState, LoadState, RecursiveDependencyLoad
 use bevy::prelude::*; // ECS、GLTF场景根与变换。
 use feathrise_scene_content::{
     ActiveDynamicScene, BuildingPresetRegistry, SceneId, SceneManifestAsset, SceneMotionAsset, SceneMotionPreviewSource,
-    ScenePlacementAssetTarget, ScenePlacementRecord, ScenePlacementsAsset,
+    ScenePlacementRecord, ScenePlacementsAsset,
 }; // 运行时与编辑器共享作者格式。
 use feathrise_scene_core::state::ScenePhase; // 当前玩法场景与实体生命周期。
 
@@ -21,8 +21,8 @@ use crate::BuildingVegetationClearanceState; // 正式placement原子采用时�
 
 use super::components::PlacementStagingRoot; // 重建系统把候选容器Query交给原子采用子模块。
 use super::resources::{
-    ScenePlacementRuntimePhase, ScenePlacementRuntimeState, ScenePlacementRuntimeStatus,
-    PendingPlacementPrimitive, TerrainPlacementFilter,
+    ScenePlacementGateEpoch, ScenePlacementRuntimePhase, ScenePlacementRuntimeState, ScenePlacementRuntimeStatus,
+    TerrainPlacementFilter,
 };
 
 pub(crate) use candidate::cleanup_active_placement_markers; // 插件层保持原有系统路径不变。
@@ -145,7 +145,7 @@ pub(crate) fn rebuild_data_driven_placements(
         Res<Assets<SceneManifestAsset>>, Option<Res<Assets<SceneMotionAsset>>>, Option<Res<SceneMotionPreviewSource>>,
     ),
     placements: Res<Assets<ScenePlacementsAsset>>,
-    primitive_meshes: Res<Assets<Mesh>>, // 候选生成前只读直接primitive的顶点布局并拒绝缺Skin的蒙皮实例。
+    (primitive_meshes, gate_epoch): (Res<Assets<Mesh>>, Res<ScenePlacementGateEpoch>), // 顶点布局和跨域门凭据均只读。
     mut state: InstanceResMut<ScenePlacementRuntimeState>,
     mut status: InstanceResMut<ScenePlacementRuntimeStatus>,
     mut building_clearances: InstanceResMut<BuildingVegetationClearanceState>,
@@ -384,31 +384,9 @@ pub(crate) fn rebuild_data_driven_placements(
         };
         let mut load_assets = |record: &ScenePlacementRecord| {
             if record.asset_target.is_builtin() {
-                return (Handle::default(), None); // 内置来源没有磁盘Scene0，不登记空路径或虚假加载依赖。
+                return Handle::default(); // 内置来源没有磁盘Scene0，不登记空路径或虚假加载依赖。
             }
-            let scene =
-                asset_server.load(GltfAssetLabel::Scene(0).from_asset(record.asset_path.clone())); // Scene0仍作为同源GLTF解析和完整场景记录的依赖锚点。
-            let primitive = match record.asset_target {
-                ScenePlacementAssetTarget::Scene { .. } => None,
-                ScenePlacementAssetTarget::Cuboid { .. } | ScenePlacementAssetTarget::EditableCuboid { .. }
-                | ScenePlacementAssetTarget::EditableMesh { .. } | ScenePlacementAssetTarget::Light { .. }
-                | ScenePlacementAssetTarget::WindZone { .. } => unreachable!("内置来源已提前返回"),
-                ScenePlacementAssetTarget::Primitive { .. } => Some(PendingPlacementPrimitive {
-                    mesh: asset_server.load::<Mesh>(
-                        record
-                            .asset_target
-                            .mesh_reference(&record.asset_path)
-                            .expect("primitive目标必须生成网格引用"),
-                    ),
-                    material: asset_server.load::<StandardMaterial>(
-                        record
-                            .asset_target
-                            .material_reference(&record.asset_path)
-                            .expect("primitive目标必须生成材质引用"),
-                    ),
-                }), // 直接网格沿用F12冻结的原关联/std材质，不从Scene0猜第一个材质。
-            };
-            (scene, primitive) // 每条记录只在规划预算内登记一次所需句柄。
+            asset_server.load(GltfAssetLabel::Scene(0).from_asset(record.asset_path.clone())) // 同源 GLTF 解析与完整场景记录的依赖锚点。
         };
         let planning_result = {
             let work = state.planning.as_mut().expect("上方已确认增量规划存在");
@@ -528,6 +506,7 @@ pub(crate) fn rebuild_data_driven_placements(
         &mut commands,
         &asset_server,
         &primitive_meshes, // Loaded到主世界Assets后执行常数成本蒙皮属性安全门。
+        &gate_epoch,
         &scene_id,
         &mut state,
         &mut status,

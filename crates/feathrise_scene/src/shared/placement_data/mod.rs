@@ -6,6 +6,8 @@ use feathrise_scene_core::residency::SceneInstanceContextAppExt; // 父资源与
 use feathrise_scene_core::residency::SceneResidencyAppExt;
 
 mod components; // 隐藏候选根与World实例完成身份。
+mod direct_mesh; // 正式候选和作者预览共用有界直接网格构建器。
+pub use direct_mesh::{SceneDirectMeshAdvance, SceneDirectMeshBuilder};
 pub(crate) mod animation_controller;
 mod builtin; // 内置参数化立方体与编辑器预览共用固定拓扑及弱资产缓存。
 mod motion; // 正式场景位移轨道与角色承托共享同一个运动刚体。
@@ -62,7 +64,8 @@ pub use components::{
 }; // F12与保存门读取不可变根证据，直接primitive公开窄可视标记，非空水标记限制等待帧查询。
 pub(crate) use resources::ScenePlacementRuntimeState; // 共享资产生命周期域只更新当前隐藏候选的Scene epoch门。
 pub use resources::{
-    ScenePlacementRebuildRequest, ScenePlacementRuntimePhase, ScenePlacementRuntimeStatus,
+    ScenePlacementGateEpoch, ScenePlacementGateTicket, ScenePlacementRebuildRequest,
+    ScenePlacementRuntimePhase, ScenePlacementRuntimeStatus,
 }; // 编辑器保存重试与F3/F12共用公开运行时证据。
 use feathrise_scene_content::ScenePlacementRecord; // 可选建筑语义决定是否附加物理层级。
 
@@ -124,7 +127,8 @@ impl Plugin for ScenePlacementDataPlugin {
         crate::register_resident_scene_root::<components::PlacementStagingRoot>(app);
         terrain_mesh_upload::install(app);
         builtin::install_preparation(app);
-        app.init_instance_resource::<resources::ScenePlacementRuntimeState>()
+        app.init_resource::<ScenePlacementGateEpoch>() // 跨父图与全部子场景域共享，不能登记为驻留资源。
+            .init_instance_resource::<resources::ScenePlacementRuntimeState>()
             .add_message::<bevy::asset::AssetEvent<feathrise_scene_content::SceneMotionAsset>>()
             .add_message::<SceneMotionCommand>()
             .add_message::<SceneMotionFinished>()

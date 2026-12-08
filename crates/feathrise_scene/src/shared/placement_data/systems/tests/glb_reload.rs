@@ -145,6 +145,7 @@ fn main_glb_reload_waits_for_matching_placement_and_motion_before_staging() {
         .init_asset::<AnimationClip>().init_asset::<Mesh>()
         .init_asset::<StandardMaterial>().init_asset::<WorldAsset>()
         .init_resource::<WorldAssetLifecycleIndex>()
+        .init_resource::<ScenePlacementGateEpoch>()
         .init_resident_resource::<ScenePlacementRuntimeState>()
         .init_resident_resource::<ScenePlacementRuntimeStatus>()
         .init_resident_resource::<BuildingVegetationClearanceState>()

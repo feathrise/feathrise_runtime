@@ -1,7 +1,7 @@
 //! 显式场景实例热更新状态。
 
 use std::collections::{HashMap, HashSet, VecDeque, hash_set, vec_deque}; // Ready信用、定向结算索引、规划唯一性及拥有型退役游标。
-use std::sync::Arc; // 完整建筑净空数组在候选、活动资源和植被后台任务之间只浅克隆。
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}}; // 批次凭据与完整建筑净空数组跨域浅共享。
 
 use bevy::asset::AssetId; // 规划身份冻结清单、摆放JSON与去重Scene资产ID。
 use bevy::prelude::*; // Entity、Transform、Rect与Resource。
@@ -13,6 +13,36 @@ use feathrise_scene_content::{
 use feathrise_scene_core::state::ScenePhase; // 识别切换场景并清理旧实例。
 
 use super::components::PlacementInstanceGate; // 同批placement共享O(1)作者活动门。
+
+/// 同一World内所有正式摆放批次共享的变化序号，不随父图或子场景资源切换。
+#[derive(Resource, Clone, Debug, Default)]
+pub struct ScenePlacementGateEpoch(Arc<AtomicU64>);
+
+/// 捕获时的只读批次凭据；不同World或重建后的资源不能互相借用信用。
+#[derive(Clone, Debug)]
+pub struct ScenePlacementGateTicket {
+    source: Arc<AtomicU64>,
+    revision: u64,
+}
+
+impl ScenePlacementGateEpoch {
+    /// 供编辑器在增量捕获前后比对；凭据只观察门变化，不替代World访问顺序。
+    pub fn ticket(&self) -> ScenePlacementGateTicket {
+        ScenePlacementGateTicket { source: self.0.clone(), revision: self.0.load(Ordering::Acquire) }
+    }
+
+    pub(super) fn advance(&self) {
+        self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| value.checked_add(1))
+            .expect("场景摆放批次凭据已耗尽"); // 不回绕成仍可能持有的旧凭据。
+    }
+}
+
+impl PartialEq for ScenePlacementGateTicket {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source, &other.source) && self.revision == other.revision
+    }
+}
+impl Eq for ScenePlacementGateTicket {}
 
 /// 当前场景显式实例数据阶段。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -168,20 +198,12 @@ pub struct ScenePlacementRebuildRequest {
     pub scene_id: SceneId,
 }
 
-/// 完整校验后持有的一项场景实例计划。
-#[derive(Debug)]
-pub(crate) struct PendingPlacementPrimitive {
-    pub(crate) mesh: Handle<Mesh>, // 精确`MeshN/PrimitiveN`强句柄随计划等待完整依赖。
-    pub(crate) material: Handle<StandardMaterial>, // 原关联`MaterialN/std`或默认材质强句柄。
-}
-
 /// 完整校验后持有的一项场景或单primitive实例计划。
 #[derive(Debug)]
 pub(crate) struct PendingPlacementPlan {
     pub(crate) motion: Option<super::motion::PlacementMotion>,
     pub(crate) record: ScenePlacementRecord, // 强句柄等待期保留文件内目标、原始变换与赋水数组的同一完整JSON快照。
     pub(crate) scene: Handle<WorldAsset>,  // Scene0继续作为同源GLTF解析与完整场景依赖的强句柄。
-    pub(crate) primitive: Option<PendingPlacementPrimitive>, // Some时候选直接生成唯一网格而不实例化整棵Scene0。
     pub(crate) transform: Transform, // 已校验记录一次转换为Bevy运行时变换，不在生成帧重复计算。
 }
 
@@ -340,8 +362,16 @@ pub(crate) struct PlacementReuseState {
 }
 
 #[derive(Debug)]
+pub(crate) struct PlacementDirectMeshSpawn {
+    pub(crate) root: Entity,
+    pub(crate) builder: super::SceneDirectMeshBuilder, // 等待句柄和图元游标跨帧归同一公共构建器持有。
+}
+
+#[derive(Debug)]
 pub(crate) struct PlacementStaging {
     pub(crate) reuse: PlacementReuseState,
+    pub(crate) direct_mesh: Option<PlacementDirectMeshSpawn>, // 单节点的图元按预算逐帧生成，完成前不授信。
+    pub(crate) direct_built: bool, // 直接图元已启动后，任何同批来源换代都必须重建完整候选。
     pub(crate) terrain_roots: Vec<Entity>, // 至多32个三维地形根，采用帧不扫描全图实例。
     pub(crate) primitive_collision_roots: Vec<Entity>, // 普通 GLB 网格共用后台碰撞，但无需参与地形洞口派生。
     pub(crate) root: Entity,

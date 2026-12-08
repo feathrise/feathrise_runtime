@@ -971,7 +971,7 @@ pub(super) fn drive_terrain_collision(
                 let update_active = !pending && roots.get(result.root).is_ok_and(|(_, _, instance, _, _, _, _, _, formal, source, ..)| {
                     instance.is_active()
                         && (formal.is_none() || source.is_some()
-                            || (!instance.is_terrain_patch() && instance.asset_target().has_scene_collision()))
+                            || (!instance.is_terrain_patch() && instance.asset_target().has_gltf_collision()))
                 });
                 // 完整模型热更无需地形拓扑接管，可在新形状准备完成后更新活动代理。
                 if update_active && !deferred.contains(result.root) {
@@ -1054,7 +1054,7 @@ pub(super) fn drive_terrain_collision(
             {
                 continue;
             }
-            let root_collision = instance.asset_target().has_scene_collision();
+            let root_collision = instance.asset_target().has_gltf_collision();
             let partitioned = source.is_some_and(|source| source.partitioned);
             let scene_collision = !instance.is_terrain_patch() && (root_collision || partitioned);
             runtime.capture = Some(Capture {

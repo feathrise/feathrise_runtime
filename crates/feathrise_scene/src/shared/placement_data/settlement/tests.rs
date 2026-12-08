@@ -73,6 +73,8 @@ fn state_with_candidate(
         Default::default() // 首次加载没有任何根信用。
     };
     state.staging = Some(PlacementStaging {
+        direct_mesh: None,
+        direct_built: false,
         reuse: Default::default(),
         terrain_roots: Vec::new(),
         primitive_collision_roots: Vec::new(),

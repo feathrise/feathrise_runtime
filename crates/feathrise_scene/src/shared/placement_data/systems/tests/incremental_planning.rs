@@ -15,7 +15,7 @@ use feathrise_scene_content::{
 use super::super::{loading, planning, retirement}; // 直接验证三个私有阶段的预算和取消边界。
 use crate::BuildingVegetationClearanceState;
 use crate::shared::placement_data::resources::{
-    ScenePlacementRuntimeState, PendingPlacementPlan, PendingPlacementPrimitive,
+    ScenePlacementRuntimeState, PendingPlacementPlan,
     PendingPlacementRevision, PlacementSceneLoadTracker,
 }; // 新修订取消测试通过唯一写侧资源进行。 // 候选夹具携带“已完成但无建筑”的正式净空快照。
 
@@ -69,7 +69,7 @@ fn builtin_cuboid_planning_never_tracks_a_fake_scene_dependency() {
     let mut work = planning::begin_planning(1, 1, id, 1, TEST_BUILDING_PRESET_REVISION,
         asset_id::<SceneManifestAsset>(1), asset_id::<ScenePlacementsAsset>(2),
         Rect::from_corners(Vec2::splat(-10.0), Vec2::splat(10.0)), 1);
-    let advance = planning::advance_planning(&mut work, &document, &empty_building_registry(), &mut |_| (Handle::default(), None)).unwrap();
+    let advance = planning::advance_planning(&mut work, &document, &empty_building_registry(), &mut |_| Handle::default()).unwrap();
     assert!(advance.complete);
     let (pending, tracker) = planning::finish_planning(work);
     assert_eq!(pending.plans.len(), 1);
@@ -167,7 +167,6 @@ fn pending_plan(index: usize) -> PendingPlacementPlan {
         motion: None,
         record: record(index),                  // 每项拥有独立稳定ID和有界作者快照。
         scene: Handle::<WorldAsset>::default(), // 弱默认句柄足以验证析构预算。
-        primitive: None,                        // 历史Scene0基线不请求直接子网格。
         transform: Transform::IDENTITY,         // 测试不进入真实实体生成。
     }
 }
@@ -197,7 +196,7 @@ fn eight_thousand_records_are_planned_across_frames_with_fixed_budgets() {
     loop {
         let mut load = |_record: &ScenePlacementRecord| {
             handle_requests += 1; // 关注请求次数，不需要真实AssetServer。
-            (Handle::<WorldAsset>::default(), None) // 同一默认ID模拟八千个placement复用一份GLB。
+            Handle::<WorldAsset>::default() // 同一默认ID模拟八千个placement复用一份GLB。
         };
         let advance =
             planning::advance_planning(&mut work, &document, &building_registry, &mut load)
@@ -250,7 +249,7 @@ fn water_bindings_use_a_budget_independent_from_record_count() {
         document.placements.len(),                                 // 冻结四条记录。
     );
     let building_registry = empty_building_registry(); // 水体预算测试不声明建筑条目。
-    let mut load = |_record: &ScenePlacementRecord| (Handle::<WorldAsset>::default(), None); // 本测试只验证水体游标。
+    let mut load = |_record: &ScenePlacementRecord| Handle::<WorldAsset>::default(); // 本测试只验证水体游标。
 
     for expected_completed in 1..=4 {
         let advance =
@@ -290,7 +289,7 @@ fn mesh_lod_policy_enters_complete_plan_and_mid_record_policy_change_rejects_par
         let mut load = |value: &ScenePlacementRecord| {
             assert_eq!(value.mesh_lod, Some(policy));
             assert_eq!(value.collision_layer, layer);
-            (Handle::<WorldAsset>::default(), None)
+            Handle::<WorldAsset>::default()
         };
         let first_frame = planning::advance_planning(&mut work, &document, &registry, &mut load).unwrap();
         assert!(!first_frame.complete);
@@ -310,7 +309,7 @@ fn mesh_lod_policy_enters_complete_plan_and_mid_record_policy_change_rejects_par
 }
 
 #[test]
-fn primitive_target_enters_plan_with_direct_mesh_and_material_handles() {
+fn primitive_target_enters_plan_without_losing_source_identity() {
     let scene_id = SceneId::parse("MAP-placement-primitive-plan").expect("测试场景ID合法");
     let mut primitive_record = record(0);
     primitive_record.asset_target = ScenePlacementAssetTarget::Primitive {
@@ -346,19 +345,12 @@ fn primitive_target_enters_plan_with_direct_mesh_and_material_handles() {
                 collision: false,
             }
         ));
-        (
-            Handle::<WorldAsset>::default(),
-            Some(PendingPlacementPrimitive {
-                mesh: Handle::<Mesh>::default(),
-                material: Handle::<StandardMaterial>::default(),
-            }),
-        )
+        Handle::<WorldAsset>::default()
     };
 
     let advance = planning::advance_planning(&mut work, &document, &building_registry, &mut load)
         .expect("合法primitive记录应完成规划");
     assert!(advance.complete);
-    assert!(work.plans[0].primitive.is_some());
     assert_eq!(
         work.plans[0].record.asset_target,
         document.placements[0].asset_target

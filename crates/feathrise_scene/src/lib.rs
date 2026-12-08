@@ -138,12 +138,12 @@ pub use shared::large_scene::{
     retire_water_cpu, stage_water_surface_assets, stage_water_surface_chunk, chunk_water_surfaces, validate_spline_water_build_budget,
 }; // 编辑器与动态场景共用湖、河、急流和瀑布的正式GPU水面实现，不复制预览Shader。
 pub use shared::placement_data::{
-    ATTRIBUTE_AUTHORING_WIRE, DeferredTerrainPreviewCollider, ScenePlacementInstance, ScenePlacementPrimitiveVisual,
+    ATTRIBUTE_AUTHORING_WIRE, DeferredTerrainPreviewCollider, SceneDirectMeshAdvance, SceneDirectMeshBuilder, ScenePlacementInstance, ScenePlacementPrimitiveVisual,
     BuiltinVisualPrepared, builtin_placement_visual_ready, editable_cuboid_mesh, editable_mesh_mesh, spawn_builtin_placement_visual, set_builtin_collision_layer, set_builtin_placement_collision_enabled, set_builtin_placement_collision_enabled_world, set_builtin_placement_batch_enabled, set_builtin_placement_batch_enabled_world,
     SceneMotionAction, SceneMotionCommand, SceneMotionDirection, SceneMotionFinished, SceneMotionMaterialOverrides, SceneMotionTriggerHit, SceneMotionTriggerTrace,
     CinematicMotionMaterialOwner, ScenePlacementMotionSample, active_scene_motion_clips,
     sample_placement_clip, sample_scene_placement_clip,
-    ScenePlacementRebuildRequest, ScenePlacementRuntimePhase, ScenePlacementRuntimeStatus,
+    ScenePlacementGateEpoch, ScenePlacementGateTicket, ScenePlacementRebuildRequest, ScenePlacementRuntimePhase, ScenePlacementRuntimeStatus,
     ScenePlacementWaterEvidence, PlacementPendingInstance, TerrainMeshUpload,
     TerrainPatchColliderFailure, TerrainPatchCollisionRequest, building_placement_collision,
     direct_primitive_requires_skinning, terrain_placement_collision,

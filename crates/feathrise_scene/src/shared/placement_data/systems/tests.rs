@@ -97,6 +97,7 @@ fn assert_warm_change_applies_once(path: &str, change: WarmAssetChange) {
         .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / 60.0)))
         .init_state::<ScenePhase>().init_asset::<Mesh>()
         .init_resource::<WorldAssetLifecycleIndex>()
+        .init_resource::<ScenePlacementGateEpoch>()
         .init_resident_resource::<ScenePlacementRuntimeState>()
         .init_resident_resource::<ScenePlacementRuntimeStatus>()
         .init_resident_resource::<BuildingVegetationClearanceState>()
@@ -285,6 +286,8 @@ fn world_asset_root_retirement_completes_pending_placement_invalidation() {
             gate: PlacementInstanceGate::new(false),
             generation: 1,
             revision: 1,
+            direct_mesh: None,
+            direct_built: false,
             reuse: Default::default(),
             terrain_roots: Vec::new(),
             primitive_collision_roots: Vec::new(),
@@ -377,6 +380,8 @@ fn world_asset_lifecycle_revokes_ready_credit_before_candidate_finish() {
         plans: Vec::new(),
     });
     state.staging = Some(PlacementStaging {
+        direct_mesh: None,
+        direct_built: false,
         reuse: Default::default(),
         terrain_roots: Vec::new(),
         primitive_collision_roots: Vec::new(),
@@ -507,6 +512,8 @@ fn candidate_app(total: usize, ready: bool) -> (App, Vec<Entity>) {
         .collect::<Vec<_>>();
     let mut state = ScenePlacementRuntimeState::default();
     state.staging = Some(PlacementStaging {
+        direct_mesh: None,
+        direct_built: false,
         reuse: Default::default(),
         terrain_roots: Vec::new(),
         primitive_collision_roots: Vec::new(),
@@ -574,6 +581,8 @@ fn spawn_and_finish_zero_candidate(
             plans: Vec::new(),
         });
         state.staging = Some(PlacementStaging {
+            direct_mesh: None,
+            direct_built: false,
             reuse: Default::default(),
             terrain_roots: Vec::new(),
             primitive_collision_roots: Vec::new(),
