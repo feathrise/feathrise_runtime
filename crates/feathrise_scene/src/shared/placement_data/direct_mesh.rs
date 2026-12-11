@@ -53,6 +53,14 @@ impl SceneDirectMeshBuilder {
             source, next: 0, waiting: None })
     }
 
+    /// 原作者路径只用于身份和保存；直接图元也必须从同一已选 Scene 来源读取网格与材质。
+    pub(super) fn for_scene_asset(record: &ScenePlacementRecord,
+        scene: &Handle<bevy::world_serialization::WorldAsset>) -> Option<Self> {
+        let mut builder = Self::for_record(record)?;
+        if let Some(path) = scene.path() { builder.path = path.without_label().to_string(); }
+        Some(builder)
+    }
+
     /// 只推进一个图元。错误代表整组失败，调用方不得发布已生成的部分。
     pub fn advance(
         &mut self, commands: &mut Commands, asset_server: &AssetServer,

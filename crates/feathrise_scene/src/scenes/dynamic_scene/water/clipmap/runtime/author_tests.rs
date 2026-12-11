@@ -27,8 +27,7 @@ fn object(id: TerrainId) -> TerrainObjectInstance {
     }) }
 }
 
-#[test]
-fn water_runtime_param_reads_current_root_and_preserves_parked_siblings_after_real_owner_swap() {
+fn water_runtime_fixture() -> App {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
         .init_resource::<Assets<SceneManifestAsset>>().init_resource::<Assets<SceneWaterAsset>>()
@@ -40,13 +39,19 @@ fn water_runtime_param_reads_current_root_and_preserves_parked_siblings_after_re
         .init_resource::<DynamicClipmapGroundSurface>().init_resource::<DynamicWaterState>()
         .init_resource::<DynamicWaterStatus>().init_resource::<ClipmapWaterRuntime>()
         .init_resource::<DynamicClipmapWaterDraft>().init_resource::<TerrainObjectAuthoringTarget>()
-        .init_resource::<SceneRuntimeScope>().init_resource::<Observed>()
+        .init_resource::<SceneRuntimeScope>()
         .insert_resource(feathrise_environment::terrain_surface::TerrainSurfaceFallbackImages {
             zero_weight: default(), white_base_color_array: default(), neutral_arm_array: default(),
             neutral_normal_array: default(), zero_index: default(), neutral_layer_table: default(),
-        })
-        .add_systems(Update, observe);
+        });
     crate::scenes::dynamic_scene::author_sources::install(&mut app);
+    app
+}
+
+#[test]
+fn water_runtime_param_reads_current_root_and_preserves_parked_siblings_after_real_owner_swap() {
+    let mut app = water_runtime_fixture();
+    app.init_resource::<Observed>().add_systems(Update, observe);
     let map = SceneId::parse("MAP-water-author-param").unwrap();
     app.insert_resource(ActiveDynamicScene { scene_id: Some(map.clone()) });
     let ids = ["water-a", "water-b"].map(|id| TerrainId::parse(id).unwrap());
@@ -87,6 +92,43 @@ fn water_runtime_param_reads_current_root_and_preserves_parked_siblings_after_re
     app.world_mut().resource_mut::<SceneRuntimeScope>().instance = None;
     app.update();
     assert_eq!(app.world().resource::<Observed>().0, None, "空场景容器不能借用当前水网作者根");
+}
+
+#[test]
+fn clipmap_water_empty_scene_polls_pending_without_marking_mesh_assets_changed() {
+    use bevy::ecs::change_detection::DetectChanges;
+
+    let mut app = water_runtime_fixture();
+    let map = SceneId::parse("MAP-water-empty-container").unwrap();
+    let manifest: SceneManifestAsset = serde_json::from_value(serde_json::json!({
+        "schema_version": 2, "id": map, "display_name": "空场景容器",
+        "runtime_scene": "data_driven", "world_min": [-0.5, -0.5],
+        "world_max": [0.5, 0.5], "default_spawn": [0., 2., 0.], "terrains": []
+    })).unwrap();
+    let handle = app.world_mut().resource_mut::<Assets<SceneManifestAsset>>().add(manifest);
+    app.insert_resource(SceneContentRegistry { revision: 1,
+        scenes: BTreeMap::from([(map.clone(), feathrise_scene_content::SceneContentHandles {
+            manifest: handle, portals: default(), placements: default(), characters_path: None,
+            surface: None, vegetation: None, water: None, boundaries: None,
+        })]), ..default() });
+    app.insert_resource(ActiveDynamicScene { scene_id: Some(map.clone()) });
+    let warmup = app.world_mut().spawn_empty().id();
+    let ticket = app.world_mut().resource_mut::<WaterGpuUploadQueue>()
+        .submit_assets(Vec::new(), Vec::new(), vec![warmup]);
+    app.world_mut().resource_mut::<ClipmapWaterRuntime>().pending = Some(PendingBatch {
+        identity: (map, 7, None), layers: VecDeque::new(), registered: Vec::new(),
+        static_batch: None, image_cursor: 0, spline_remaining: VecDeque::new(),
+        spline_staged: Vec::new(), spline_warmup_entities: vec![warmup], spline_ticket: Some(ticket),
+        spline_triangle_count: 0, river_count: 0, rapid_segment_count: 0, waterfall_count: 0,
+    });
+    app.add_systems(Update, drive_clipmap_water);
+    let before = app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed();
+    for _ in 0..3 {
+        app.update();
+        assert_eq!(app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed(), before);
+        assert!(app.world().resource::<ClipmapWaterRuntime>().pending.is_none());
+        assert!(app.world().get_entity(warmup).is_err(), "在途预热实体必须实际回收");
+    }
 }
 
 #[derive(Resource)]

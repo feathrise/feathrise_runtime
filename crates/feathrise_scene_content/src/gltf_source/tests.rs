@@ -5,7 +5,7 @@ use bevy::{
     asset::{AssetPlugin, io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}}},
     ecs::reflect::AppTypeRegistry,
     gltf::{Gltf, GltfAssetLabel, GltfPlugin},
-    mesh::{MeshPlugin, skinning::{SkinnedMesh, SkinnedMeshInverseBindposes}},
+    mesh::{MeshPlugin, morph::MeshMorphWeights, skinning::{SkinnedMesh, SkinnedMeshInverseBindposes}},
     transform::TransformPlugin,
     world_serialization::WorldAsset,
 };
@@ -62,14 +62,17 @@ fn fixture(external: bool) -> (Vec<u8>, Vec<u8>) {
     binary.extend([0.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0].into_iter().flat_map(f32::to_le_bytes));
     binary.extend([0_u16; 12].into_iter().flat_map(u16::to_le_bytes));
     binary.extend([1.0_f32, 0.0, 0.0, 0.0].into_iter().cycle().take(12).flat_map(f32::to_le_bytes));
+    binary.extend([0.0_f32, 0.125, 0.0].into_iter().cycle().take(9).flat_map(f32::to_le_bytes));
     let mut doc = json!({
         "asset":{"version":"2.0"}, "scene":1,
         "scenes":[{"nodes":[0]},{"nodes":[1]}],
-        "nodes":[{"name":"同名","mesh":0},{"name":"同名","mesh":0,"skin":0,"scale":[-1,1,1],"children":[2]},
+        "nodes":[{"name":"同名","mesh":0,"translation":[2,1,0]},
+                 {"name":"同名","mesh":0,"skin":0,"translation":[-3,5,1],"scale":[-1,1,1],"weights":[0.25],"children":[2]},
                  {"name":"子网格","mesh":1}],
         "skins":[{"joints":[2]}],
-        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":3,"WEIGHTS_0":4},"material":0},
-                                     {"attributes":{"POSITION":0,"JOINTS_0":3,"WEIGHTS_0":4},"material":1}]},
+        "meshes":[{"weights":[0.625],"primitives":[
+                    {"attributes":{"POSITION":0,"JOINTS_0":3,"WEIGHTS_0":4},"material":0,"targets":[{"POSITION":5}]},
+                    {"attributes":{"POSITION":0,"JOINTS_0":3,"WEIGHTS_0":4},"material":1,"targets":[{"POSITION":5}]}]},
                   {"primitives":[{"attributes":{"POSITION":0},"material":1}]}],
         "materials":[{"doubleSided":true},{}],
         "buffers":[{"byteLength":binary.len()}],
@@ -77,12 +80,14 @@ fn fixture(external: bool) -> (Vec<u8>, Vec<u8>) {
                        {"buffer":0,"byteOffset":36,"byteLength":8},
                        {"buffer":0,"byteOffset":44,"byteLength":24},
                        {"buffer":0,"byteOffset":68,"byteLength":24},
-                       {"buffer":0,"byteOffset":92,"byteLength":48}],
+                       {"buffer":0,"byteOffset":92,"byteLength":48},
+                       {"buffer":0,"byteOffset":140,"byteLength":36}],
         "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
                     {"bufferView":1,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
                     {"bufferView":2,"componentType":5126,"count":2,"type":"VEC3"},
                     {"bufferView":3,"componentType":5123,"count":3,"type":"VEC4"},
-                    {"bufferView":4,"componentType":5126,"count":3,"type":"VEC4"}],
+                    {"bufferView":4,"componentType":5126,"count":3,"type":"VEC4"},
+                    {"bufferView":5,"componentType":5126,"count":3,"type":"VEC3","min":[0,0.125,0],"max":[0,0.125,0]}],
         "animations":[{"name":"动作","samplers":[{"input":1,"output":2}],
                        "channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]}]
     });
@@ -91,9 +96,9 @@ fn fixture(external: bool) -> (Vec<u8>, Vec<u8>) {
         doc.as_object_mut().unwrap().remove("animations");
         doc["buffers"].as_array_mut().unwrap().push(json!({"uri":"more.bin","byteLength":positions.len()}));
         doc["bufferViews"].as_array_mut().unwrap().push(json!({"buffer":1,"byteLength":positions.len()}));
-        doc["accessors"].as_array_mut().unwrap().push(json!({"bufferView":5,"componentType":5126,"count":3,
+        doc["accessors"].as_array_mut().unwrap().push(json!({"bufferView":6,"componentType":5126,"count":3,
             "type":"VEC3","min":[0,0,0],"max":[1,1,0]}));
-        doc["meshes"][1]["primitives"][0]["attributes"]["POSITION"] = json!(5);
+        doc["meshes"][1]["primitives"][0]["attributes"]["POSITION"] = json!(6);
     }
     let mut json = serde_json::to_vec(&doc).unwrap();
     json.resize(json.len().next_multiple_of(4), b' ');
@@ -125,7 +130,8 @@ fn load_fixture(external: bool, scene_host: bool) -> (App, Handle<Gltf>) {
         install_gltf_source_identity(&mut app);
     }
     app.init_asset::<WorldAsset>().init_asset::<Image>().init_asset::<StandardMaterial>()
-        .init_asset::<AnimationClip>().init_asset::<SkinnedMeshInverseBindposes>();
+        .init_asset::<AnimationClip>().init_asset::<SkinnedMeshInverseBindposes>()
+        .register_type::<MorphWeights>().register_type::<MeshMorphWeights>();
     app.finish();
     app.cleanup();
     let handle = app.world().resource::<AssetServer>().load::<Gltf>("test.glb");
@@ -193,6 +199,46 @@ fn real_glb_default_scene_keeps_sources_across_instances() {
         assert_eq!(skin_joints(&instance.world), vec![(1, 0, vec![2]), (1, 1, vec![2])]);
         assert!(!instance.world.iter_entities().any(|entity| entity.contains::<EmbeddedSceneAnimations>()));
     }
+}
+
+#[test]
+fn real_glb_rest_pose_keeps_node_and_mesh_morph_defaults() {
+    let (app, handle) = load_fixture(false, true);
+    let gltfs = app.world().resource::<Assets<Gltf>>();
+    let scene_assets = app.world().resource::<Assets<WorldAsset>>();
+    let scenes = &gltfs.get(&handle).unwrap().scenes;
+    let first_asset = scene_assets.get(&scenes[0]).unwrap();
+    let second_asset = scene_assets.get(&scenes[1]).unwrap();
+    let first = EmbeddedSceneRestPose::from_asset(first_asset).unwrap();
+    let second = EmbeddedSceneRestPose::from_asset(second_asset).unwrap();
+
+    let mesh_default = first.node(0).unwrap();
+    assert_eq!(mesh_default.transform.translation, Vec3::new(2.0, 1.0, 0.0));
+    assert_eq!(mesh_default.morph_weights, Some(&[0.625][..]));
+    assert!(first.node(1).is_none());
+
+    let node_override = second.node(1).unwrap();
+    assert_eq!(node_override.transform.translation, Vec3::new(-3.0, 5.0, 1.0));
+    assert_eq!(node_override.transform.scale, Vec3::new(-1.0, 1.0, 1.0));
+    assert_eq!(node_override.morph_weights, Some(&[0.25][..]));
+    assert!(second.node(0).is_none());
+    assert!(second.node(2).unwrap().morph_weights.is_none());
+
+    let registry = app.world().resource::<AppTypeRegistry>();
+    let mut instance = second_asset.clone_with(registry).unwrap();
+    assert!(EmbeddedSceneRestPose::from_asset(&instance).is_none());
+    let entity = instance.world.iter_entities().find(|entity| {
+        entity.get::<EmbeddedNodeIndex>().is_some_and(|node| node.0 == 1)
+    }).unwrap().id();
+    assert!(instance.world.iter_entities().any(|child| {
+        matches!(child.get::<MeshMorphWeights>(), Some(MeshMorphWeights::Reference(parent)) if *parent == entity)
+    }));
+    instance.world.get_mut::<Transform>(entity).unwrap().translation = Vec3::Z;
+    instance.world.get_mut::<MorphWeights>(entity).unwrap().weights_mut()[0] = 0.875;
+    // 实例的动画/作者写入不能反向改变用于建模归还的作者默认值。
+    let saved = second.node(1).unwrap();
+    assert_eq!(saved.transform.translation, Vec3::new(-3.0, 5.0, 1.0));
+    assert_eq!(saved.morph_weights, Some(&[0.25][..]));
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 use super::super::super::components::{
     BuiltinPlacementVisual, BuiltinPlacementVisualRoot, PlacementBuildingCollisionReady,
-    PlacementWorldInstanceReady,
+    PlacementDirectSource, PlacementWorldInstanceReady,
 };
 use super::*;
 use crate::shared::world_asset_lifecycle::WorldAssetLifecycleIndex;
@@ -19,6 +19,7 @@ pub(crate) struct PlacementReuseInputs<'w, 's> {
             &'static ScenePlacementInstance,
             Option<&'static DynamicWaterMeshOverrides>,
             Option<&'static WorldAssetRoot>,
+            Option<&'static PlacementDirectSource>,
             Option<&'static PlacementBuildingCollisionGeneration>,
             Option<&'static PlacementBuildingCollisionReady>,
             Option<&'static BuiltinPlacementVisualRoot>,
@@ -106,8 +107,16 @@ pub(super) fn reuse_placement(
         .get(&id_hash(&plan.record.id))
         .copied()
         .flatten()?;
-    let (instance, water, asset, collision_generation, collision_ready, builtin_visual, motion, source_collision, source_grounding) =
+    let (instance, water, asset, direct_source, collision_generation, collision_ready, builtin_visual, motion, source_collision, source_grounding) =
         roots.roots.get(entity).ok()?;
+    // 作者记录没变也可能换成冻结来源；旧 WorldAsset 不能借新候选的身份继续复用。
+    if plan.record.asset_target.is_scene0() && asset.is_none_or(|asset| asset.0.id() != plan.scene.id()) {
+        return None;
+    }
+    if matches!(&plan.record.asset_target,
+        feathrise_scene_content::ScenePlacementAssetTarget::Mesh { .. }
+            | feathrise_scene_content::ScenePlacementAssetTarget::Primitive { .. })
+        && direct_source.is_none_or(|source| source.0.id() != plan.scene.id()) { return None; }
     if source_grounding || source_collision.is_some_and(|source| source.is_tracked()) {
         return None; // 这两类根的节点结果绑定当前地形或完整源碰撞代次，不能借用旧物理门。
     }

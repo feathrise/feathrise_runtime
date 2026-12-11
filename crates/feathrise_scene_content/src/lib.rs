@@ -85,7 +85,7 @@ mod water_presets; // 全局水色、四组风浪、两组微法线与稳定引�
 pub use assets::*; // 运行时和编辑器共享所有作者数据结构。
 pub use author_layer_settings::{SceneAuthorLayerSettings, SceneStillWaterPreviewState, SceneStillWaterSettings, SceneSurfaceLayerPreviewState};
 pub use scene_instances::*; // 父图保存引用，运行时与编辑器共享独立实例身份。
-pub use author_preview::{SceneAuthorPreview, SceneAuthorPreviewHandles};
+pub use author_preview::{SceneAuthorPreview, SceneAuthorPreviewHandles, SceneSourcePreviews};
 pub use authoring_io::{ContentAuthorLock, content_hash}; // 共享作者入口。
 pub use boundary_assets::*; // F12与动态场景运行时共享边界文件和固定预算。
 pub use building_presets::*; // F12 与正式运行时共享同一建筑预设目录快照。

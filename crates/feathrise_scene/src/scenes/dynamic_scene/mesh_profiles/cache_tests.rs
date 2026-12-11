@@ -186,6 +186,37 @@ fn drive_scope(world: &mut World, scope: Entity) {
 }
 
 #[test]
+fn shared_mesh_profile_idle_and_pending_poll_do_not_mark_mesh_assets_changed() {
+    use bevy::ecs::change_detection::DetectChanges;
+
+    let mut app = drive_fixture();
+    let idle = app.world_mut().spawn_empty().id();
+    initialize_instance_context(app.world_mut(), idle);
+    let before = app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed();
+    for frame in 1..=3 {
+        app.world_mut().resource_mut::<FrameCount>().0 = frame;
+        drive_scope(app.world_mut(), idle);
+        assert_eq!(app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed(), before);
+        assert_eq!(app.world().resource::<DynamicMeshProfileCache>().last_drive_frame, Some(frame));
+    }
+
+    let loading = request_scope(app.world_mut());
+    app.world_mut().resource_mut::<FrameCount>().0 = 4;
+    drive_scope(app.world_mut(), loading); // 登记真实请求和共享租约。
+    app.world_mut().resource_mut::<FrameCount>().0 = 5;
+    drive_scope(app.world_mut(), loading); // AssetServer 接管唯一加载槽。
+    assert!(app.world().resource::<DynamicMeshProfileCache>().loading_profile().is_some());
+    let waiting = app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed();
+    for frame in 6..=8 {
+        app.world_mut().resource_mut::<FrameCount>().0 = frame;
+        drive_scope(app.world_mut(), loading);
+        assert!(app.world().resource::<DynamicMeshProfileCache>().loading_profile().is_some());
+        assert_eq!(app.world().resource::<DynamicMeshProfileCache>().last_drive_frame, Some(frame));
+        assert_eq!(app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed(), waiting);
+    }
+}
+
+#[test]
 fn shared_mesh_profile_sibling_retry_recovers_failed_scope_without_reopening_stable_failed_io() {
     let mut app = drive_fixture();
     let first = request_scope(app.world_mut());

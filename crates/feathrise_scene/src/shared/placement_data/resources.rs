@@ -32,7 +32,7 @@ impl ScenePlacementGateEpoch {
     }
 
     pub(super) fn advance(&self) {
-        self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| value.checked_add(1))
+        self.0.try_update(Ordering::AcqRel, Ordering::Acquire, |value| value.checked_add(1))
             .expect("场景摆放批次凭据已耗尽"); // 不回绕成仍可能持有的旧凭据。
     }
 }
@@ -440,6 +440,7 @@ pub(crate) struct ScenePlacementRuntimeState {
     pub(crate) glb_motion_asset: Option<Handle<SceneMotionAsset>>,
     pub(crate) paired_glb_revision: Option<u64>, // 实际入库的摆放与动画共享修订，比延迟的资产消息先可见。
     pub(crate) observed_document: Option<AssetId<ScenePlacementsAsset>>, // 暂停恢复不把相同预览句柄误当成新内容。
+    pub(crate) source_previews_revision: u64, // 冻结来源映射变化时撤销整个旧规划和候选。
     pub(crate) terrain_mesh_generation: Option<[u32; 2]>,
     pub(crate) terrain_patch_active: bool,
     pub(crate) terrain_holes_applied: Arc<[feathrise_scene_content::SceneTerrainCutout]>, // 地形物理发布后才放行同一摆放候选。
@@ -478,6 +479,7 @@ impl Default for ScenePlacementRuntimeState {
             glb_motion_asset: None,
             paired_glb_revision: None,
             observed_document: None,
+            source_previews_revision: 0,
             terrain_mesh_generation: None,
             terrain_patch_active: false,
             terrain_holes_applied: Arc::default(),

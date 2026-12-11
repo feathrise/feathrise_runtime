@@ -11,6 +11,11 @@ use avian3d::prelude::{
 use bevy::asset::AssetPlugin;
 use bevy::{camera::visibility::VisibilityPlugin, ecs::system::RunSystemOnce, mesh::MeshPlugin};
 
+#[path = "frozen_source_reuse_tests.rs"]
+mod frozen_source_reuse_tests;
+#[path = "frozen_source_attachment_tests.rs"]
+mod frozen_source_attachment_tests;
+
 #[derive(Component, Debug, PartialEq)]
 struct GameplayMemory(u64);
 

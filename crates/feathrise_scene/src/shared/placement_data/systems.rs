@@ -13,7 +13,7 @@ use bevy::asset::{Asset, DependencyLoadState, LoadState, RecursiveDependencyLoad
 use bevy::prelude::*; // ECS、GLTF场景根与变换。
 use feathrise_scene_content::{
     ActiveDynamicScene, BuildingPresetRegistry, SceneId, SceneManifestAsset, SceneMotionAsset, SceneMotionPreviewSource,
-    ScenePlacementRecord, ScenePlacementsAsset,
+    ScenePlacementRecord, ScenePlacementsAsset, SceneSourcePreviews,
 }; // 运行时与编辑器共享作者格式。
 use feathrise_scene_core::state::ScenePhase; // 当前玩法场景与实体生命周期。
 
@@ -62,6 +62,14 @@ fn handle_failed<A: Asset>(asset_server: &AssetServer, handle: &Handle<A>) -> bo
                 || matches!(dependencies, DependencyLoadState::Failed(_))
                 || matches!(recursive, RecursiveDependencyLoadState::Failed(_))
         })
+}
+
+/// 作者快照只改变读取来源，不改变记录的正式路径和摆放身份。
+fn placement_scene_source(server: &AssetServer, previews: Option<&SceneSourcePreviews>, scene: &SceneId,
+    record: &ScenePlacementRecord) -> Handle<bevy::world_serialization::WorldAsset> {
+    if record.asset_target.is_builtin() { return Handle::default(); }
+    previews.and_then(|previews| previews.source(scene, &record.asset_path)).cloned().unwrap_or_else(||
+        server.load(GltfAssetLabel::Scene(0).from_asset(record.asset_path.clone())))
 }
 
 /// 为一次已经取得完整输入或确定失败的候选分配公开尝试修订。
@@ -141,8 +149,9 @@ pub(crate) fn rebuild_data_driven_placements(
     active_dynamic: InstanceRes<ActiveDynamicScene>,
     registry: Option<crate::scenes::dynamic_scene::sources::SceneRuntimeCatalog>,
     building_registry: Option<Res<BuildingPresetRegistry>>,
-    (manifests, motion_assets, preview_motion): (
+    (manifests, motion_assets, preview_motion, source_previews): (
         Res<Assets<SceneManifestAsset>>, Option<Res<Assets<SceneMotionAsset>>>, Option<Res<SceneMotionPreviewSource>>,
+        Option<Res<SceneSourcePreviews>>,
     ),
     placements: Res<Assets<ScenePlacementsAsset>>,
     (primitive_meshes, gate_epoch): (Res<Assets<Mesh>>, Res<ScenePlacementGateEpoch>), // 顶点布局和跨域门凭据均只读。
@@ -183,6 +192,11 @@ pub(crate) fn rebuild_data_driven_placements(
         state.dirty = true;
     }
     status.scene_id = Some(scene_id.clone());
+    let source_revision = source_previews.as_deref().map_or(0, |previews| previews.revision(&scene_id));
+    if state.source_previews_revision != source_revision {
+        state.source_previews_revision = source_revision;
+        state.dirty = true; // 下方正式链先撤销旧候选，新的规划和采用均绑定新 revision。
+    }
     if keep_adopted_instance_placements(terrain_inputs.is_instance_domain(), &state) {
         return; // 原地换代会绕过已归并SubsceneBatch的物理门；epoch重建成功前保留旧根、状态和碰撞。
     }
@@ -382,12 +396,8 @@ pub(crate) fn rebuild_data_driven_placements(
             status.detail = format!("场景{scene_id}摆放文件热更中，增量规划已停在安全游标");
             return; // 资产暂时不可用时不丢失旧活动批次，也不忙等。
         };
-        let mut load_assets = |record: &ScenePlacementRecord| {
-            if record.asset_target.is_builtin() {
-                return Handle::default(); // 内置来源没有磁盘Scene0，不登记空路径或虚假加载依赖。
-            }
-            asset_server.load(GltfAssetLabel::Scene(0).from_asset(record.asset_path.clone())) // 同源 GLTF 解析与完整场景记录的依赖锚点。
-        };
+        let mut load_assets = |record: &ScenePlacementRecord|
+            placement_scene_source(&asset_server, source_previews.as_deref(), &scene_id, record);
         let planning_result = {
             let work = state.planning.as_mut().expect("上方已确认增量规划存在");
             planning::advance_planning_bound(work, document, building_registry, &mut load_assets,

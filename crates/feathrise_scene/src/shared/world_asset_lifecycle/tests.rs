@@ -2,7 +2,6 @@
 
 use bevy::asset::{AssetEvent, AssetId, uuid::Uuid};
 use bevy::ecs::message::{MessageCursor, Messages};
-use bevy::prelude::*;
 use bevy::world_serialization::WorldAsset;
 
 use super::*;

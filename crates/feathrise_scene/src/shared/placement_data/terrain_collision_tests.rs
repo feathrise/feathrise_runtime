@@ -30,7 +30,13 @@ fn wait_ready_within(app: &mut App, root: Entity, seconds: u64) {
     }
 }
 
-fn floor(y: f32) -> Mesh {
+/// 只给同一摆放模块的真实物理回归构造已知来源代次，不扩大生产字段权限。
+pub(in crate::shared::placement_data) fn source_collision_fixture() -> (TerrainPatchCollisionRequest, SourceSceneCollision) {
+    (TerrainPatchCollisionRequest { generation: 1 },
+        SourceSceneCollision { partitioned: false, generation: 1, ..default() })
+}
+
+pub(in crate::shared::placement_data) fn floor(y: f32) -> Mesh {
     let mut mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
         bevy::asset::RenderAssetUsages::MAIN_WORLD,
@@ -48,7 +54,7 @@ fn floor(y: f32) -> Mesh {
     mesh
 }
 
-fn source_collision_app() -> App {
+pub(in crate::shared::placement_data) fn source_collision_app() -> App {
     use avian3d::prelude::PhysicsPlugins;
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, TransformPlugin, PhysicsPlugins::default()))

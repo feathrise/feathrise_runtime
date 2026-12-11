@@ -519,6 +519,30 @@ fn large_tree_is_enrolled_and_switched_in_bounded_frames_and_closed_independentl
 }
 
 #[test]
+fn closing_last_scene_finishes_residency_switch_and_releases_its_tree() {
+    let mut app = fixture();
+    let scene = id("MAP-close-last-resident");
+    let root = enter_first(&mut app, &scene);
+    for _ in 0..1_025 {
+        app.world_mut().spawn((ChildOf(root), Visibility::Inherited));
+    }
+    close_resident_scene(app.world_mut(), scene.clone());
+    assert!(app.world().resource::<SceneResidencyActivity>().switching);
+    app.world_mut().resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Idle);
+    let mut switching_frames = 0;
+    for _ in 0..200 {
+        app.update(); // 使用正式 StateTransition 和分帧驻留回收系统，不手动清除 switching。
+        switching_frames += usize::from(app.world().resource::<SceneResidencyActivity>().switching);
+        if !app.world().resource::<SceneResidencyActivity>().switching
+            && !app.world().resource::<ResidentScenes>().contains(&scene) { break; }
+    }
+    assert!(!app.world().resource::<SceneResidencyActivity>().switching,
+        "关闭末张场景后仍在切换，冻结源与作者后台退休无法继续；等待 {switching_frames} 帧");
+    assert!(!app.world().resource::<ResidentScenes>().contains(&scene));
+    assert!(app.world().get_entity(root).is_err());
+}
+
+#[test]
 fn newly_spawned_dormant_children_inherit_pause_and_external_physics_disable_is_preserved() {
     let mut app = fixture();
     let (a, b) = (id("MAP-late-a"), id("MAP-late-b"));

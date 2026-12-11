@@ -7,5 +7,11 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/feathrise/feathrise_runtime"
 description = "Shared scene lifecycle, view, input and residency contracts"
 
+[features]
+validation = [] # 仅验收构建记录 Mesh 资产事件屏障诊断。
+
 [dependencies]
 bevy = { workspace = true }
+
+[dev-dependencies]
+async-channel = "=2.5.0" # 与 SDK 已有依赖同版，仅供真实加载握手实验。

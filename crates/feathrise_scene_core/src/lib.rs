@@ -8,3 +8,4 @@ pub mod view;
 pub mod state;
 pub mod input;
 pub mod residency;
+pub mod mesh_asset_versions; // 场景采用和编辑器共享同一组资产代次与事件收口。

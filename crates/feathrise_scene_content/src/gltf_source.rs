@@ -1,7 +1,11 @@
 //! 场景与编辑器共享的 glTF 加载身份，随原 WorldAsset 保留节点和图元来源。
 
 mod components;
-pub use components::{EmbeddedNodeIndex, EmbeddedPrimitive, EmbeddedSceneAnimations};
+pub use components::{
+    EmbeddedNodeIndex, EmbeddedNodeRestPose, EmbeddedPrimitive, EmbeddedSceneAnimations,
+    EmbeddedSceneRestPose,
+};
+use components::RestNodeIndex;
 
 use bevy::{
     asset::LoadContext,
@@ -40,6 +44,7 @@ impl Plugin for GltfSourceIdentityPlugin {
 #[derive(Default)]
 struct RecordSourceNodes {
     animation_names: Option<Arc<[String]>>,
+    rest_nodes: RestNodeIndex,
 }
 
 impl GltfExtensionHandler for RecordSourceNodes {
@@ -61,13 +66,17 @@ impl GltfExtensionHandler for RecordSourceNodes {
         // 文件层级中的真实索引不依赖节点名称；World 实例复制后仍可用于来源核验。
         entity.insert(EmbeddedNodeIndex(node.index()));
         apply_node_morph_weights(entity, node.weights());
+        self.rest_nodes.record(node.index(), entity.id());
     }
 
     fn on_scene_completed(&mut self, _: &mut LoadContext<'_>, _: &gltf::Scene, root: Entity, world: &mut World) {
         // 各场景共享同一份片段目录，默认场景不一定是 Scene0。
+        let mut root = world.entity_mut(root);
         if let Some(names) = self.animation_names.as_ref().filter(|names| !names.is_empty()) {
-            world.entity_mut(root).insert(EmbeddedSceneAnimations(names.clone()));
+            root.insert(EmbeddedSceneAnimations(names.clone()));
         }
+        // 同文件各场景有自己的源实体表。直接读源组件使变换与形态和实际加载结果一致。
+        root.insert(std::mem::take(&mut self.rest_nodes));
     }
 
     fn on_spawn_mesh_and_material(&mut self, _: &mut LoadContext<'_>, primitive: &gltf::Primitive,

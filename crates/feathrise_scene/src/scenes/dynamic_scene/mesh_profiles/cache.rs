@@ -44,7 +44,8 @@ impl DynamicMeshProfileCache {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(&mut self, frame: u32, server: &AssetServer,
         presets: &VegetationPresetRegistry, registry: &mut VegetationMeshPrototypeRegistry,
-        meshes: &mut Assets<Mesh>, standards: &mut Assets<StandardMaterial>,
+        // 空闲或等待加载时只传递资源借用；进入实际装配才标记网格资产发生变化。
+        meshes: &mut ResMut<Assets<Mesh>>, standards: &mut Assets<StandardMaterial>,
         winds: &mut Assets<TreeWindMaterial>, billboards: &mut Assets<VegetationMeshBillboardMaterial>,
         noise: &TreeWindNoiseTexture) {
         if self.last_drive_frame == Some(frame) { return; }

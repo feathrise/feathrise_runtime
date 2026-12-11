@@ -291,9 +291,6 @@ pub(crate) fn begin_clipmap_water(mut runtime: InstanceResMut<ClipmapWaterRuntim
 
 fn remove_installed(
     commands: &mut Commands,
-    _meshes: &mut Assets<Mesh>,
-    _clip_materials: &mut Assets<ClipmapWaterMaterial>,
-    _dynamic_materials: &mut Assets<DynamicWaterMaterial>,
     runtime: &mut ClipmapWaterRuntime,
     uploads: &mut WaterGpuUploadQueue,
 ) {
@@ -310,11 +307,12 @@ fn remove_installed(
 /// 切换场景、热更或失败时回收尚未发布的样条候选；迟到RenderApp回执按ticket自然失效。
 fn discard_pending(
     commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<DynamicWaterMaterial>,
+    meshes: &mut ResMut<Assets<Mesh>>,
+    materials: &mut ResMut<Assets<DynamicWaterMaterial>>,
     uploads: &mut WaterGpuUploadQueue,
     runtime: &mut ClipmapWaterRuntime,
 ) {
+    // 空容器也会每帧经过清理入口；只在确有候选资产要退役时借用网格。
     let Some(mut pending) = runtime.pending.take() else {
         return;
     };
@@ -336,7 +334,6 @@ fn discard_pending(
 pub(crate) fn clear_clipmap_water(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut clip_materials: ResMut<Assets<ClipmapWaterMaterial>>,
     mut dynamic_materials: ResMut<Assets<DynamicWaterMaterial>>,
     mut uploads: ResMut<WaterGpuUploadQueue>,
     mut runtime: InstanceResMut<ClipmapWaterRuntime>,
@@ -350,9 +347,6 @@ pub(crate) fn clear_clipmap_water(
     );
     remove_installed(
         &mut commands,
-        &mut meshes,
-        &mut clip_materials,
-        &mut dynamic_materials,
         &mut runtime,
         &mut uploads,
     );
@@ -522,8 +516,7 @@ pub(crate) fn drive_clipmap_water(
     if state.category_disabled {
         discard_pending(&mut commands, &mut meshes, &mut dynamic_materials, &mut uploads, &mut runtime);
         if runtime.installed_scene_id.is_some() {
-            remove_installed(&mut commands, &mut meshes, &mut clip_materials, &mut dynamic_materials,
-                &mut runtime, &mut uploads);
+            remove_installed(&mut commands, &mut runtime, &mut uploads);
         }
         if let Some((_, result)) = runtime.task.as_mut().and_then(check_ready) {
             runtime.task = None; // 关闭分类也保留后台席位到完成，避免快速切换并行建整图。
@@ -564,9 +557,6 @@ pub(crate) fn drive_clipmap_water(
         if runtime.installed_scene_id.is_some() {
             remove_installed(
                 &mut commands,
-                &mut meshes,
-                &mut clip_materials,
-                &mut dynamic_materials,
                 &mut runtime,
                 &mut uploads,
             );
@@ -594,9 +584,6 @@ pub(crate) fn drive_clipmap_water(
         );
         remove_installed(
             &mut commands,
-            &mut meshes,
-            &mut clip_materials,
-            &mut dynamic_materials,
             &mut runtime,
             &mut uploads,
         );
@@ -1016,9 +1003,6 @@ pub(crate) fn drive_clipmap_water(
         );
         remove_installed(
             &mut commands,
-            &mut meshes,
-            &mut clip_materials,
-            &mut dynamic_materials,
             &mut runtime,
             &mut uploads,
         );
@@ -1091,9 +1075,6 @@ pub(crate) fn drive_clipmap_water(
         let Some(water_handle) = handles.water.as_ref() else {
             remove_installed(
                 &mut commands,
-                &mut meshes,
-                &mut clip_materials,
-                &mut dynamic_materials,
                 &mut runtime,
                 &mut uploads,
             );

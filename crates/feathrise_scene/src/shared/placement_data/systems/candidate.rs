@@ -13,7 +13,7 @@ use super::super::building_placement_collision; // 建筑正式根与F12预览�
 use super::super::components::{
     ScenePlacementInstance, ScenePlacementWaterEvidence,
     PlacementBuildingCollisionGeneration, PlacementInstanceGate, PlacementPendingInstance,
-    PlacementPendingRevision, PlacementStagingRoot,
+    PlacementDirectSource, PlacementPendingRevision, PlacementStagingRoot,
 }; // 候选批次通过共享门保持作者身份原子切换。
 use super::super::{SceneDirectMeshAdvance, SceneDirectMeshBuilder};
 use super::super::resources::{
@@ -116,6 +116,7 @@ fn spawn_direct_root(
         Name::new(format!("场景子资产实例_{}", plan.record.id)),
         plan.transform, Visibility::Inherited,
         ScenePlacementInstance::new_pending(scene_id, &plan.record, gate.clone()),
+        PlacementDirectSource(plan.scene.clone()), // 直接图元同样由真实活动根保活完整来源。
         PlacementPendingInstance, PlacementPendingRevision { generation, revision }, ChildOf(staging_root),
     ));
     if let Some(track) = &plan.motion {
@@ -252,7 +253,7 @@ fn spawn_placement_batch(
             if staging.direct_mesh.is_none() {
                 let root = spawn_direct_root(commands, &pending.scene_id, plan, staging.root, &staging.gate,
                     staging.generation, staging.revision);
-                let builder = SceneDirectMeshBuilder::for_record(&plan.record).ok_or("GLB 图元来源无效")?;
+                let builder = SceneDirectMeshBuilder::for_scene_asset(&plan.record, &plan.scene).ok_or("GLB 图元来源无效")?;
                 staging.direct_mesh = Some(PlacementDirectMeshSpawn { root, builder });
                 staging.direct_built = true;
                 status.advance_progress();

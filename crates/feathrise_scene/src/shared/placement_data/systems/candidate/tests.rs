@@ -3,7 +3,6 @@ use std::marker::PhantomData;
 use bevy::asset::RenderAssetUsages; // 测试Mesh保留主世界属性供最终安全门读取。
 use bevy::asset::uuid::Uuid;
 use bevy::mesh::{PrimitiveTopology, VertexAttributeValues}; // 构造并显式编码最小静态与蒙皮顶点布局。
-use bevy::prelude::*;
 use bevy::world_serialization::{WorldAsset, WorldAssetRoot};
 use feathrise_scene_content::{SceneId, ScenePlacementAssetTarget, ScenePlacementHeightMode, ScenePlacementRecord};
 
@@ -17,6 +16,34 @@ struct SpawnedPrimitiveRoot(Option<Entity>);
 
 #[derive(Resource, Default)] // 捕获生产生成函数返回的蒙皮拒绝原因。
 struct RejectedSkinnedPrimitiveError(Option<String>); // 测试不依赖日志文本或GPU崩溃判断结果。
+
+#[test]
+fn direct_root_keeps_scene_source_after_its_plan_is_released() {
+    use bevy::ecs::system::RunSystemOnce;
+    use std::sync::Arc;
+
+    let mut world = World::new();
+    world.init_resource::<Assets<WorldAsset>>();
+    let scene = world.resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(World::new()));
+    let scene_id = scene.id();
+    let weak = match &scene { Handle::Strong(strong) => Arc::downgrade(strong), _ => unreachable!() };
+    let record: ScenePlacementRecord = serde_json::from_value(serde_json::json!({
+        "id":"direct", "asset_path":"models/shared.glb",
+        "asset_target":{"kind":"primitive", "mesh":0, "primitive":0, "collision":false},
+        "translation":[0,0,0], "yaw_degrees":0, "scale":[1,1,1]
+    })).unwrap();
+    let plan = PendingPlacementPlan { motion: None, record, scene, transform: Transform::IDENTITY };
+    let container = world.spawn_empty().id();
+    let root = world.run_system_once(move |mut commands: Commands| {
+        spawn_direct_root(&mut commands, &SceneId::parse("MAP-direct-source").unwrap(), &plan,
+            container, &PlacementInstanceGate::new(false), 1, 1)
+    }).unwrap(); // 真实候选根已生成，闭包及其计划在返回时释放。
+
+    assert_eq!(world.get::<PlacementDirectSource>(root).unwrap().0.id(), scene_id);
+    assert!(weak.upgrade().is_some(), "计划退出后，活动直接图元仍须持有冻结来源");
+    assert!(world.despawn(root)); // 与既有分帧树回收一样，只销毁当前叶根。
+    assert!(weak.upgrade().is_none(), "最后一个直接根退役后不得泄漏来源句柄");
+}
 
 #[test]
 fn primitive_plan_spawns_exact_mesh_and_material_without_world_scene_root() {

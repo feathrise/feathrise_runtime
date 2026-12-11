@@ -8,7 +8,7 @@ use std::sync::Arc; // 纯构建回归创建最小共享量化高度测试输入
 
 #[cfg(test)]
 use crate::shared::large_scene::build_painted_water_mesh;
-use crate::shared::large_scene::{DynamicWaterMaterial, PaintedWaterTerrainInput};
+use crate::shared::large_scene::PaintedWaterTerrainInput;
 use bevy::asset::LoadState; // JSON与R8作者源异步加载状态。
 use bevy::prelude::*; // ECS、Assets和日志。
 use bevy::tasks::AsyncComputeTaskPool; // 遮罩降采样、岸距和索引生成离开帧关键路径。
@@ -79,8 +79,6 @@ pub(crate) fn prepare_dynamic_water(
     root_draft: Res<DynamicClipmapWaterDraft>, // 独立根静水使用自己的发布槽，不能继承当前地形作者源。
     still_water_sources: StillWaterSources,
     terrain_cache: InstanceRes<DynamicTerrainHeightCache>, // 读取完整原子采用的共享Arc<u16>，不再加载磁盘R16。
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<DynamicWaterMaterial>>,
     mut state: InstanceResMut<DynamicWaterState>,
     mut status: InstanceResMut<DynamicWaterStatus>,
 ) {
@@ -97,7 +95,7 @@ pub(crate) fn prepare_dynamic_water(
     if state.installed_scene_id.is_some()
         && state.installed_scene_id.as_ref() != active_scene.scene_id.as_ref()
     {
-        remove_installed_water(&mut commands, &mut meshes, &mut materials, &mut state);
+        remove_installed_water(&mut commands, &mut state);
         status.applied_generation = 0; // 同场景切换场景也立即撤销上一场景的原子采用证据。
         status.layer_count = 0;
         status.triangle_count = 0;
@@ -122,7 +120,7 @@ pub(crate) fn prepare_dynamic_water(
     }
     if category_disabled {
         if state.installed_scene_id.is_some() {
-            remove_installed_water(&mut commands, &mut meshes, &mut materials, &mut state);
+            remove_installed_water(&mut commands, &mut state);
         }
         state.dirty = false;
         const DETAIL: &str = "场景水域分类已关闭";
@@ -207,14 +205,14 @@ pub(crate) fn prepare_dynamic_water(
     }) {
         // Clipmap专用系统消费同一dirty/generation事务，但不等待GLB整图高度缓存。
         // 此处仅保证旧GLB批次已撤销，随后同一Update由专用后端准备共享环带水面。
-        remove_installed_water(&mut commands, &mut meshes, &mut materials, &mut state);
+        remove_installed_water(&mut commands, &mut state);
         state.terrain_generation = None;
         return;
     }
     if manifests.get(&handles.manifest).is_some_and(|manifest| {
         manifest.id == scene_id && manifest.terrain.kind != SceneTerrainKind::Empty && !manifest.terrain.kind.supports_spline_water()
     }) {
-        remove_installed_water(&mut commands, &mut meshes, &mut materials, &mut state);
+        remove_installed_water(&mut commands, &mut state);
         state.mask_handles.clear();
     state.mask_asset_ids.clear();
         state.mask_paths.clear();
@@ -230,7 +228,7 @@ pub(crate) fn prepare_dynamic_water(
     }
     let water_handle = handles.water.as_ref();
     if water_handle.is_none() && author.is_none() {
-        remove_installed_water(&mut commands, &mut meshes, &mut materials, &mut state);
+        remove_installed_water(&mut commands, &mut state);
         state.mask_handles.clear();
     state.mask_asset_ids.clear();
         state.mask_paths.clear();
@@ -502,7 +500,7 @@ pub(crate) fn prepare_dynamic_water(
 mod tests {
     use super::*;
     use super::super::resources::InstalledDynamicWaterLayer;
-    use crate::shared::large_scene::{DynamicWaterCpuInteraction, PaintedWaterSurfaceSpawn};
+    use crate::shared::large_scene::{DynamicWaterCpuInteraction, DynamicWaterMaterial, PaintedWaterSurfaceSpawn};
     use feathrise_scene_content::SceneId;
 
     fn independent_root_water_fixture() -> (App, SceneId, Handle<SceneManifestAsset>) {
@@ -539,6 +537,28 @@ mod tests {
             sources: BTreeMap::from([("independent".into(), Arc::from([255; 4]))]), masks: default(),
         });
         (app, map, handle)
+    }
+
+    #[test]
+    fn clipmap_water_handoff_retires_old_root_without_marking_mesh_assets_changed() {
+        use bevy::ecs::change_detection::DetectChanges;
+
+        let (mut app, map, manifest) = independent_root_water_fixture();
+        app.world_mut().resource_mut::<Assets<SceneManifestAsset>>()
+            .get_mut(&manifest).unwrap().terrain.kind = SceneTerrainKind::SparseClipmap;
+        let root = app.world_mut().spawn(Visibility::Inherited).id();
+        let mut state = app.world_mut().resource_mut::<DynamicWaterState>();
+        state.display_root = Some(root);
+        state.installed_scene_id = Some(map);
+        state.dirty = true;
+        drop(state);
+        let before = app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed();
+        for _ in 0..3 {
+            app.update();
+            assert_eq!(app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed(), before);
+            assert!(app.world().resource::<DynamicWaterState>().display_root.is_none());
+            assert!(app.world().get_entity(root).is_err(), "旧水域显示根仍须通过正式路径退役");
+        }
     }
 
     #[test]

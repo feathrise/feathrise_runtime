@@ -1,5 +1,6 @@
 //! 资产装配、代次校验及实际 AnimationPlayer 所有权。作者和游戏都使用这条播放链。
 
+mod authoring_stop;
 mod members;
 mod mixing;
 
@@ -24,6 +25,8 @@ use super::evaluate::{ActionStateWindow, Compiled, ControllerInputs, LayerClock,
 use super::playback::Blend;
 use super::prepare::{self, Computed, Prepared, Rig, RigNode};
 use members::MemberClocks;
+use authoring_stop::ControllerPlaybackStopped;
+pub use authoring_stop::{controller_playback_stopped, start_controller_playback, stop_controller_playback};
 
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -221,6 +224,12 @@ impl Default for ControllerAction {
 #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ControllerSet;
 
+/// 采用已准备好的控制器，并更新实际播放器的权重和时间。
+///
+/// 暂停此集合时仍处理资产事件及已失效控制器的播放器退场。
+#[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ControllerSamplingSet;
+
 pub struct AnimationControllerPlugin;
 impl Plugin for AnimationControllerPlugin {
     fn build(&self, app: &mut App) {
@@ -232,8 +241,9 @@ impl Plugin for AnimationControllerPlugin {
                 (
                     poll_preparation.before(AssetEventSystems),
                     release_players,
-                    prepare_actors,
-                    play_controllers,
+                    (prepare_actors, play_controllers)
+                        .chain()
+                        .in_set(ControllerSamplingSet),
                 )
                     .chain()
                     .in_set(ControllerSet)
@@ -464,7 +474,7 @@ fn prepare_actors(
     mut commands: Commands,
     sources: Sources,
     mut preparation: ResMut<Preparation>,
-    mut actors: Query<Actor<'_>>,
+    mut actors: Query<Actor<'_>, Without<ControllerPlaybackStopped>>,
     mut players: Query<(
         &mut AnimationPlayer,
         Option<&AnimationGraphHandle>,
@@ -748,7 +758,7 @@ fn play_controllers(
     controllers: Res<Assets<ControllerAsset>>,
     graphs: Res<Assets<AnimationGraph>>,
     clips: Res<Assets<AnimationClip>>,
-    mut actors: Query<ActorPlayback<'_>, Without<CinematicAnimationOwner>>,
+    mut actors: Query<ActorPlayback<'_>, (Without<CinematicAnimationOwner>, Without<ControllerPlaybackStopped>)>,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationGraphHandle)>,
 ) {
     for (binding, mut active, mut inputs, mut status, action) in &mut actors {
@@ -1330,6 +1340,53 @@ mod tests {
     }
 
     #[test]
+    fn paused_controller_keeps_other_instance_running_but_still_writes_the_pose() {
+        let (mut app, first, first_bones) = composition_fixture();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(100)));
+        let mut binding = app.world().get::<ControllerBinding>(first).unwrap().clone();
+        let (key, prepared) = {
+            let active = app.world().get::<Active>(first).unwrap();
+            (active.key.clone(), Arc::clone(&active.prepared))
+        };
+        let player = app.world_mut().spawn((
+            Name::new("Rig"), AnimationPlayer::default(), AnimationGraphHandle(prepared.graph.clone()),
+        )).id();
+        let second_bones = ["Spine", "Leg"].map(|name| {
+            let target = ["Rig", name].into_iter().collect::<AnimationTargetId>();
+            app.world_mut().spawn((Name::new(name), Transform::default(), AnimatedBy(player),
+                ChildOf(player), target)).id()
+        });
+        binding.player = player;
+        let mut active = Active::new(player, key, prepared, None);
+        let status = ControllerStatus { layers: active.layer_status(), ..default() };
+        let mut inputs = ControllerInputs::default();
+        inputs.set_paused(true);
+        let second = app.world_mut().spawn((binding, active, status, inputs)).id();
+
+        for actor in [first, second] {
+            app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().step(0.1);
+        }
+        app.update();
+        assert_composition_pose(&app, first_bones, [Vec3::Y * 0.1; 2]);
+        assert_composition_pose(&app, second_bones, [Vec3::Y * 0.1; 2]);
+        let previous = app.world().entity(first_bones[0]).get_ref::<Transform>().unwrap().last_changed();
+
+        // 暂停只冻结该实例的时间；Bevy 仍会写回相同姿态，不能把变更 tick 当作姿态内容版本。
+        app.world_mut().get_mut::<ControllerInputs>(second).unwrap().step(0.1);
+        app.update();
+        assert_composition_pose(&app, first_bones, [Vec3::Y * 0.1; 2]);
+        assert_composition_pose(&app, second_bones, [Vec3::Y * 0.2; 2]);
+        let current = app.world().entity(first_bones[0]).get_ref::<Transform>().unwrap().last_changed();
+        assert_ne!(previous, current);
+
+        // 单独恢复首个实例，不改变另一个实例的暂停状态和时间。
+        app.world_mut().get_mut::<ControllerInputs>(first).unwrap().set_paused(false);
+        app.update();
+        assert_composition_pose(&app, first_bones, [Vec3::Y * 0.2; 2]);
+        assert_composition_pose(&app, second_bones, [Vec3::Y * 0.2; 2]);
+    }
+
+    #[test]
     fn state_groups_use_native_masks_weighted_and_additive_blending_as_one_target() {
         let (mut app, actor, bones) = composition_fixture_with(|doc| {
             let member = |state: &str, mask, weight, blend| GroupMember { layer: LayerKind::Base, state: state.into(),
@@ -1716,6 +1773,9 @@ mod tests {
 
     #[test]
     fn active_controller_samples_bones_and_releases_legacy_graph() {
+        #[derive(Resource)]
+        struct SamplingEnabled(bool);
+
         let mut app = App::new();
         app.add_plugins((
             MinimalPlugins,
@@ -1724,6 +1784,11 @@ mod tests {
             AnimationControllerPlugin,
         ))
         .init_asset::<Gltf>()
+        .insert_resource(SamplingEnabled(true))
+        .configure_sets(
+            PostUpdate,
+            ControllerSamplingSet.run_if(|enabled: Res<SamplingEnabled>| enabled.0),
+        )
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
             16,
         )));
@@ -1784,6 +1849,11 @@ mod tests {
             .get_mut::<ControllerAction>(actor)
             .unwrap()
             .allow_adoption = true;
+        app.world_mut().resource_mut::<SamplingEnabled>().0 = false;
+        app.update();
+        assert!(app.world().get::<Pending>(actor).unwrap().key.is_none());
+        assert!(!app.world().get::<ControllerStatus>(actor).unwrap().ready());
+        app.world_mut().resource_mut::<SamplingEnabled>().0 = true;
         let started = Instant::now();
         while !app.world().get::<ControllerStatus>(actor).unwrap().ready() {
             assert!(
@@ -1820,14 +1890,35 @@ mod tests {
             .0
             .clone();
         let unrelated = app.world().resource::<Assets<Gltf>>().reserve_handle();
+        app.world_mut().resource_mut::<SamplingEnabled>().0 = false;
+        app.world_mut()
+            .get_mut::<ControllerAction>(actor)
+            .unwrap()
+            .window
+            .as_mut()
+            .unwrap()
+            .seconds = 0.5;
         app.world_mut()
             .write_message(AssetEvent::<Gltf>::Modified { id: unrelated.id() });
-        app.update();
+        for _ in 0..4 {
+            app.update();
+        }
         assert_eq!(
             app.world().get::<AnimationGraphHandle>(rig).unwrap().0,
             active_graph
         );
-        assert!(app.world().resource::<Preparation>().task.is_none());
+        let preparation = app.world().resource::<Preparation>();
+        // 资产消息在停止采样时仍然收口，外部输入在恢复后才进入播放器。
+        assert_ne!(preparation.source_revision(unrelated.id()), 0);
+        assert!(preparation.task.is_none());
+        let seek = |app: &App| {
+            app.world().get::<AnimationPlayer>(rig).unwrap()
+                .animation(action_node).unwrap().seek_time()
+        };
+        assert_eq!(seek(&app), 0.25);
+        app.world_mut().resource_mut::<SamplingEnabled>().0 = true;
+        app.update();
+        assert_eq!(seek(&app), 0.5);
 
         // 测试模式提出目标时，刚编辑的图尚未采用就应该保留当前状态。
         let mut replacement = ControllerDefinition::humanoid_template();
@@ -1869,6 +1960,8 @@ mod tests {
         assert_eq!(status.requested_state.as_deref(), Some("walk"));
         assert!(status.request_blocker.is_none());
 
+        // 暂停采样时，同样由原生控制器退场流程归还旧图。
+        app.world_mut().resource_mut::<SamplingEnabled>().0 = false;
         app.world_mut()
             .entity_mut(actor)
             .remove::<ControllerBinding>();

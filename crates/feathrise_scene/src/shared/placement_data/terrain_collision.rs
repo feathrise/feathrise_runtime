@@ -1232,4 +1232,4 @@ pub(super) fn collision_fixture(
 
 #[cfg(test)]
 #[path = "terrain_collision_tests.rs"]
-mod tests;
+pub(super) mod tests;

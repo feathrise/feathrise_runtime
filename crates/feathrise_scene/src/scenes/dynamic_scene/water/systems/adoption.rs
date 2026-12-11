@@ -20,8 +20,6 @@ use super::super::runtime_batch::{spawn_dynamic_water_batch, stage_dynamic_water
 
 pub(super) fn remove_installed_water(
     commands: &mut Commands,
-    _meshes: &mut Assets<Mesh>,
-    _materials: &mut Assets<DynamicWaterMaterial>,
     state: &mut DynamicWaterState,
 ) {
     for installed in state.installed.drain(..) {
@@ -36,8 +34,8 @@ pub(super) fn remove_installed_water(
 
 fn discard_pending_water(
     commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<DynamicWaterMaterial>,
+    meshes: &mut ResMut<Assets<Mesh>>,
+    materials: &mut ResMut<Assets<DynamicWaterMaterial>>,
     uploads: &mut WaterGpuUploadQueue,
     state: &mut DynamicWaterState,
 ) {
@@ -286,8 +284,6 @@ pub(crate) fn install_dynamic_water(
     }
     commit_pending_water_batch(
         &mut commands,
-        &mut meshes,
-        &mut materials,
         &mut uploads,
         &mut state,
         &mut status,
@@ -297,8 +293,6 @@ pub(crate) fn install_dynamic_water(
 /// 地形共同提交令牌存在时，把已就绪隐藏水域批次切为正式批次。
 pub(crate) fn commit_dynamic_water_for_terrain(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<DynamicWaterMaterial>>,
     mut uploads: ResMut<WaterGpuUploadQueue>,
     commit: InstanceRes<DynamicTerrainCommitState>,
     mut state: InstanceResMut<DynamicWaterState>,
@@ -312,8 +306,6 @@ pub(crate) fn commit_dynamic_water_for_terrain(
     }
     commit_pending_water_batch(
         &mut commands,
-        &mut meshes,
-        &mut materials,
         &mut uploads,
         &mut state,
         &mut status,
@@ -323,8 +315,6 @@ pub(crate) fn commit_dynamic_water_for_terrain(
 /// 消费一份已经完成CPU、GPU和管线预热的水域候选。
 fn commit_pending_water_batch(
     commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<DynamicWaterMaterial>,
     uploads: &mut WaterGpuUploadQueue,
     state: &mut DynamicWaterState,
     status: &mut DynamicWaterStatus,
@@ -339,7 +329,7 @@ fn commit_pending_water_batch(
     }
     let scene_id = pending.scene_id;
     let generation = pending.generation;
-    remove_installed_water(commands, meshes, materials, state);
+    remove_installed_water(commands, state);
     let next = if pending.staged.is_empty() {
         Vec::new()
     } else {
@@ -381,7 +371,7 @@ pub(crate) fn clear_dynamic_water(
         &mut uploads,
         &mut state,
     );
-    remove_installed_water(&mut commands, &mut meshes, &mut materials, &mut state);
+    remove_installed_water(&mut commands, &mut state);
     state.mask_handles.clear();
     state.mask_asset_ids.clear();
     state.mask_paths.clear();

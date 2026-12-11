@@ -545,6 +545,11 @@ pub(super) struct PlacementStagingRoot;
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct PlacementPendingInstance;
 
+/// 直接图元没有 WorldAssetRoot；活动根必须持有生成它的同版 Scene0，直到实体退役。
+/// 【功能设计】只保存 AssetId 会让临时来源在计划释放后过早卸载，后续图元请求无法重读同一来源。
+#[derive(Component, Clone, Debug)]
+pub(super) struct PlacementDirectSource(pub Handle<bevy::world_serialization::WorldAsset>);
+
 /// 标记当前根的`DynamicWaterMeshOverrides`含至少一项作者绑定。
 ///
 /// 保存预检只查询本标记与覆盖组件的交集，因此8192个普通placement不会在等待帧被反复扫描；

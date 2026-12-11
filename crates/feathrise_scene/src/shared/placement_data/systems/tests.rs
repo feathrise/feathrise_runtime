@@ -3,6 +3,8 @@
 mod glb_reload;
 mod incremental_planning; // 八千记录分帧、换代取消与Scene轮询预算使用独立大规模夹具。
 mod author_preview_ownership; // 真实正式候选采用与退役不能吞掉独立作者根或解除其逐根遮蔽。
+mod source_previews; // 冻结来源与普通 Scene0/直接图元共用规划解析。
+mod source_collision_handoff; // 内外层真实碰撞门在正式候选采用时的交接。
 
 use feathrise_scene_core::residency::{InstanceResMut}; // 每个子场景借用独立状态，父图保留原资源。
 use super::*; // 直接验证私有候选辅助函数和组件生命期。

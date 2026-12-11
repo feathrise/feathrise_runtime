@@ -79,9 +79,10 @@ fn discard_pending(commands: &mut Commands, state: &mut State, uploads: &mut Wat
 fn reap(
     commands: &mut Commands,
     state: &mut State,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<ClipmapWaterMaterial>,
+    meshes: &mut ResMut<Assets<Mesh>>,
+    materials: &mut ResMut<Assets<ClipmapWaterMaterial>>,
 ) {
+    // 退役任务即使没有待移除的分块也必须持续轮询；资产只在实际移除时标记变化。
     if state.retirement.as_mut().and_then(check_ready).is_some() {
         state.retirement = None;
     }
@@ -432,4 +433,83 @@ pub(in crate::scenes::dynamic_scene::water::clipmap) fn add_instance_systems(sch
             .after(super::super::runtime::follow_clipmap_water)
             .after(crate::scenes::dynamic_scene::clipmap::sync_clipmap_ground_surface),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::{asset::AssetPlugin, ecs::{change_detection::DetectChanges, system::RunSystemOnce}};
+    use feathrise_scene_core::residency::{
+        initialize_instance_context, InstanceResourceTable, SceneRuntimeScope,
+    };
+
+    fn fixture() -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<ClipmapWaterMaterial>()
+            .init_resource::<WaterGpuUploadQueue>()
+            .init_resource::<WaterGpuUploadReceipts>()
+            .init_instance_resource::<State>()
+            .init_instance_resource::<DynamicClipmapGroundSurface>();
+        app.finish();
+        app.cleanup();
+        let scope = app.world_mut().spawn_empty().id();
+        initialize_instance_context(app.world_mut(), scope);
+        (app, scope)
+    }
+
+    fn drive_scope(world: &mut World, scope: Entity) {
+        world.resource_mut::<SceneRuntimeScope>().instance = Some(scope);
+        world.run_system_once(drive).unwrap();
+        *world.resource_mut::<SceneRuntimeScope>() = SceneRuntimeScope::default();
+    }
+
+    #[test]
+    fn volume_water_idle_and_retirement_poll_leave_mesh_assets_unchanged() {
+        let (mut app, scope) = fixture();
+        let before = app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed();
+        for _ in 0..3 {
+            drive_scope(app.world_mut(), scope);
+            assert_eq!(app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed(), before);
+        }
+
+        // 即使队列为空，也要通过真实驱动轮询退役槽，而不能误改全局网格资源。
+        let pending = AsyncComputeTaskPool::get().spawn(std::future::pending::<()>());
+        app.world_mut().resource_mut::<InstanceResourceTable<State>>()
+            .values.get_mut(&scope).unwrap().retirement = Some(pending);
+        drive_scope(app.world_mut(), scope);
+        assert!(app.world().resource::<InstanceResourceTable<State>>().values[&scope].retirement.is_some());
+        assert_eq!(app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed(), before);
+
+        let ready = AsyncComputeTaskPool::get().spawn(async {});
+        app.world_mut().resource_mut::<InstanceResourceTable<State>>()
+            .values.get_mut(&scope).unwrap().retirement = Some(ready);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.world().resource::<InstanceResourceTable<State>>().values[&scope].retirement.is_some() {
+            drive_scope(app.world_mut(), scope);
+            assert!(std::time::Instant::now() < deadline, "真实驱动必须结清退役任务");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed(), before);
+    }
+
+    #[test]
+    fn volume_water_real_retirement_removes_mesh_and_despawns_piece() {
+        let (mut app, scope) = fixture();
+        let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(Cuboid::default());
+        let piece = app.world_mut().spawn_empty().id();
+        app.world_mut().resource_mut::<InstanceResourceTable<State>>()
+            .values.get_mut(&scope).unwrap().retired.push_back(Batch {
+                pieces: VecDeque::from([(piece, mesh.clone())]),
+                ..default()
+            });
+        let before = app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed();
+        app.world_mut().increment_change_tick();
+        drive_scope(app.world_mut(), scope);
+        assert!(app.world().resource::<Assets<Mesh>>().get(&mesh).is_none());
+        assert!(app.world().get_entity(piece).is_err());
+        assert_ne!(app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed(), before);
+        assert!(app.world().resource::<InstanceResourceTable<State>>().values[&scope].retired.is_empty());
+    }
 }

@@ -120,6 +120,7 @@ pub(crate) struct ScenePlacementDataPlugin;
 
 impl Plugin for ScenePlacementDataPlugin {
     fn build(&self, app: &mut App) {
+        feathrise_scene_core::mesh_asset_versions::install(app); // 直接图元交接和编辑器使用同一资产收口。
         source_mesh_properties::install(app);
         source_grounding::install(app);
         // 候选容器也属于完整场景；父世界空摆放批次没有ChildOf/DespawnOnExit，必须显式纳入驻留索引。
