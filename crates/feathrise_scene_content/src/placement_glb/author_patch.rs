@@ -201,11 +201,15 @@ pub fn rebind_scene_animation_geometry_hash(original: &[u8], updated: &[u8]) -> 
     let old_fields = before.as_object().ok_or("GLB JSON 根无效")?;
     let new_fields = after.as_object().ok_or("GLB JSON 根无效")?;
     let allowed = ["animations", "buffers", "bufferViews", "accessors"];
+    // 只有外部摆放引用的场景没有 BIN，首段动画可以为它建立唯一的内嵌缓冲。
+    let first_buffer = before.get("buffers").is_none() && old_bin.is_empty() && !new_bin.is_empty()
+        && after["buffers"] == json!([{"byteLength": new_bin.len()}]);
     if old_fields.keys().chain(new_fields.keys()).any(|key|
         !allowed.contains(&key.as_str()) && old_fields.get(key) != new_fields.get(key))
         || !same_prefix(&before["bufferViews"], &after["bufferViews"])
         || !same_prefix(&before["accessors"], &after["accessors"])
-        || !new_bin.starts_with(old_bin) || !same_buffers(&before["buffers"], &after["buffers"], new_bin.len())
+        || !new_bin.starts_with(old_bin)
+        || !(first_buffer || same_buffers(&before["buffers"], &after["buffers"], new_bin.len()))
         || unknown_chunks(original)? != unknown_chunks(updated)?
     { return Err("动画事务同时修改了场景几何，不能刷新作者配方校验".into()); }
     after["nodes"][marker]["extras"][GEOMETRY_HASH] = json!(geometry_hash(&after, new_bin));
@@ -521,6 +525,34 @@ mod tests {
         stale["nodes"][0]["extras"][GEOMETRY_HASH] = json!("stale");
         let stale = write_chunks(&stale, old_bin).unwrap();
         assert!(rebind_scene_animation_geometry_hash(&stale, &updated).unwrap().is_none());
+    }
+
+    #[test]
+    fn first_animation_creates_an_embedded_buffer_in_a_reference_only_scene() {
+        let scene: ScenePlacementsAsset = serde_json::from_value(json!({
+            "schema_version": SCENE_SCHEMA_VERSION, "scene_id": "SCENE-author-patch",
+            "placements": [{"id":"reference", "asset_path":"models/scene-object.glb",
+                "translation":[1,2,3], "yaw_degrees":0, "scale":[1,1,1]}]
+        })).unwrap();
+        let original = write_scene_placements_glb(&scene, PATH, None).unwrap();
+        let (mut document, old_bin) = read_chunks(&original).unwrap();
+        assert!(document.get("buffers").is_none() && old_bin.is_empty());
+        document["buffers"] = json!([{}]);
+        let mut bin = Vec::new();
+        append_animation(&mut document, &mut bin, 1);
+        let updated = write_chunks(&document, &bin).unwrap();
+        let rebound = rebind_scene_animation_geometry_hash(&original, &updated).unwrap().unwrap();
+        let (rebound_document, rebound_bin) = read_chunks(&rebound).unwrap();
+        assert_eq!(rebound_document["animations"], document["animations"]);
+        assert_eq!(rebound_bin, bin);
+        assert_eq!(read_scene_placements(&original, PATH).unwrap().placements,
+            read_scene_placements(&rebound, PATH).unwrap().placements);
+        for buffers in [json!([{"byteLength": bin.len(), "uri": "external.bin"}]),
+            json!([{"byteLength": bin.len() + 4}])] {
+            document["buffers"] = buffers;
+            let invalid = write_chunks(&document, &bin).unwrap();
+            assert!(rebind_scene_animation_geometry_hash(&original, &invalid).is_err());
+        }
     }
 
     #[test]
