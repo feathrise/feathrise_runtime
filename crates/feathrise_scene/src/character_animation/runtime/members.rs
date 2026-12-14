@@ -73,10 +73,13 @@ impl MemberClocks {
         self.entries.retain(|_, clock| clock.present);
         let mut error = None;
         if let Some(delta) = delta {
-            for clock in self.entries.values_mut().filter(|clock| clock.running && clock.existing) {
+            for (&(layer, state), clock) in &mut self.entries {
+                if !clock.running || !clock.existing { continue; }
                 let rate = clock.timeline.as_ref().map_or(1., |timeline| timeline.rate);
                 if clock.timeline.as_ref().is_none_or(|timeline| !timeline.blend.weights().is_empty()) {
-                    let next = clock.seconds + delta * rate;
+                    // 技能时间轴始终拥有原始倍速。普通循环与出边求值共用距离时钟。
+                    let cycle = prepared.states[layer][state].cycle_distance.filter(|_| clock.timeline.is_none());
+                    let next = clock.seconds + inputs.sample_step(cycle, prepared.durations[layer][state], delta) * rate;
                     if next.is_finite() { clock.seconds = next; }
                 }
             }

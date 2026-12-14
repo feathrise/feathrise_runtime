@@ -1,6 +1,7 @@
 //! 骨架身份、后台剪辑重定向和共享动画图。只有完整候选能写入正式播放器。
 
 mod groups;
+pub(super) mod stride;
 pub(super) mod mixing;
 
 use std::collections::{HashMap, HashSet};
@@ -62,6 +63,7 @@ pub(super) struct SourceClip {
     converted_handle: Handle<AnimationClip>,
     source_root: Option<String>,
     clip: AnimationClip,
+    legs: Option<stride::Legs>,
 }
 
 pub(super) fn wanted(compiled: &Compiled) -> HashSet<ClipRef> {
@@ -80,6 +82,7 @@ pub(super) fn capture_sources(
     gltfs: &Assets<Gltf>,
     clips: &Assets<AnimationClip>,
     server: &AssetServer,
+    nodes: Option<&Assets<bevy::gltf::GltfNode>>,
 ) -> Result<Option<Vec<SourceClip>>, String> {
     let mut ready = Vec::with_capacity(references.len());
     for reference in references {
@@ -114,6 +117,7 @@ pub(super) fn capture_sources(
                 converted_handle: clips.reserve_handle(),
                 source_root: detect_anim_root_name(gltf),
                 clip: clip.clone(),
+                legs: nodes.and_then(|nodes| stride::Legs::capture(gltf, nodes)),
             })
             .collect(),
     ))
@@ -159,9 +163,28 @@ pub(super) fn compute(
     let paths: Vec<_> = rig.bones.iter().map(|(path, _)| path.clone()).collect();
     let bone_ids: HashSet<_> = rig.bones.iter().map(|(_, id)| *id).collect();
     let mut clips = Vec::new();
+    let mut strides = HashMap::new();
+    let walking: HashSet<_> = compiled.source.layers.iter()
+        .filter(|layer| layer.kind == super::definition::LayerKind::Movement)
+        .flat_map(|layer| &layer.states)
+        .filter(|state| state.looping)
+        .filter_map(|state| state.clip.as_ref())
+        .filter(|clip| Some(&clip.path) == compiled.source.preview_model.as_ref())
+        .collect();
+    let legs = stride::targets(&rig);
+    if let Some(ids) = &legs {
+        for source in &sources {
+            // 重定向或外部动作的原始腿长不代表目标角色，不能用它推算当前步幅。
+            if walking.contains(&source.reference) && source.clip.curves().keys().all(|id|bone_ids.contains(id))
+                && let Some(distance) = source.legs.as_ref().and_then(|rest| rest.measure(&source.clip, ids))
+            {
+                strides.insert(source.reference.clone(), distance);
+            }
+        }
+    }
     let handles = sources
         .into_iter()
-        .map(|source| {
+        .map(|mut source| {
             let duration = source.clip.duration();
             let count = source
                 .clip
@@ -169,6 +192,7 @@ pub(super) fn compute(
                 .keys()
                 .filter(|id| bone_ids.contains(id))
                 .count();
+
             let converted = if count < source.clip.curves().len()
                 && let Some(source_root) = source.source_root
             {
@@ -179,6 +203,11 @@ pub(super) fn compute(
                     .filter(|id| bone_ids.contains(id))
                     .count();
                 (remapped > count).then_some(candidate)
+            } else if count>0 && !strides.is_empty() && walking.contains(&source.reference)
+                && let (Some(rest), Some(ids)) = (&source.legs, &legs)
+                && rest.fill_rest(&mut source.clip, ids)
+            {
+                Some(source.clip)
             } else {
                 None
             };
@@ -198,6 +227,13 @@ pub(super) fn compute(
         })
         .collect::<Result<HashMap<_, _>, String>>()?;
     let (mut states, mut durations) = assemble(&mut graph, &compiled, masks, &handles, preview_overlays, has_lower_action);
+    for (layer, nodes) in compiled.source.layers.iter().zip(&mut states) {
+        if layer.kind == super::definition::LayerKind::Movement {
+            for (state, node) in layer.states.iter().zip(nodes).filter(|(s, _)| s.looping) {
+                node.cycle_distance = state.clip.as_ref().and_then(|clip| strides.get(clip)).copied();
+            }
+        }
+    }
     groups::assemble(&mut graph, &compiled, &rig, masks, &handles, &mut states, &mut durations)?;
     let mixing = mixing::assemble(&mut graph, &compiled, &rig, masks, &handles)?;
     Ok(Computed {
@@ -265,6 +301,7 @@ pub(super) struct Prepared {
 
 #[derive(Default)]
 pub(super) struct Nodes {
+    pub cycle_distance: Option<f32>,
     pub group: Vec<groups::Sample>,
     pub normal: Option<AnimationNodeIndex>,
     pub lower: Option<AnimationNodeIndex>,
@@ -321,6 +358,7 @@ fn assemble(
                     _ => 0,
                 };
                 layer_states.push(Nodes {
+                    cycle_distance: None,
                     group: Vec::new(),
                     // 主体单独播放时始终显示完整动作；遮罩仅用于它作为叠加时。
                     normal: Some(graph.add_clip_with_mask(clip.clone(), if layer.kind.is_primary() { 0 } else { mask }, 1.0, root)),
@@ -400,6 +438,7 @@ mod tests {
             handle: clips.add(clip.clone()),
             converted_handle: clips.reserve_handle(),
             source_root: Some("Library".into()),
+            legs: None,
             clip,
         };
         let mut graphs = Assets::<AnimationGraph>::default();

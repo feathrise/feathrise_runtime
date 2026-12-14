@@ -12,6 +12,7 @@ pub use definition::{
     State, StateGroup, GroupMember, GroupMask, GroupBlend, Transition, Value,
 };
 pub use evaluate::{ActionStateWindow, ControllerInputs, LayerStatus};
+pub use prepare::stride::resolve_humanoid_legs;
 pub use rig_player::resolve_controller_player;
 pub use runtime::{
     ActionStatus, ActionWindow, AnimationControllerPlugin, ControllerAction, ControllerAsset,

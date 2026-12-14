@@ -116,6 +116,8 @@ impl ControllerBinding {
 
 #[derive(Component, Default, Debug)]
 pub struct ControllerStatus {
+    /// 当前移动循环实测的双步距离（模型单位），没有可靠支撑段时为空。
+    pub cycle_distance: Option<f32>,
     pub layers: Vec<LayerStatus>,
     /// 实际成员的独立时间；组合名称不冒充一段动画的播放进度。
     pub members: Vec<MemberStatus>,
@@ -456,6 +458,7 @@ struct Sources<'w> {
     server: Res<'w, AssetServer>,
     controllers: Res<'w, Assets<ControllerAsset>>,
     gltfs: Res<'w, Assets<Gltf>>,
+    nodes: Option<Res<'w, Assets<bevy::gltf::GltfNode>>>,
     clips: Res<'w, Assets<AnimationClip>>,
     graphs: Res<'w, Assets<AnimationGraph>>,
 }
@@ -597,6 +600,7 @@ fn prepare_actors(
                 &sources.gltfs,
                 &sources.clips,
                 &sources.server,
+                sources.nodes.as_deref(),
             ) {
                 Ok(Some(clips)) => {
                     let key = key.clone();
@@ -828,13 +832,25 @@ fn play_controllers(
                 if (!window_owns_action || layer.kind.is_primary()) && !inputs.preview_layer_paused(layer.kind)
                     && !inputs.preview_layer_stopped(layer.kind) {
                     consume_triggers = true;
-                    let blocker = clock.tick(
+                    let previous = clock.state;
+                    let blocker = clock.tick_with_nodes(
                         &prepared.compiled,
                         index,
                         &prepared.durations[index],
+                        &prepared.states[index],
                         &inputs,
                         delta,
                     );
+                    // 两个已标定的循环换挡时保持同一只支撑脚。混合倒回仍有权重的状态时沿用原时钟。
+                    let nodes = &prepared.states[index];
+                    if previous != clock.state && inputs.ground_distance.is_some() && !inputs.uses_preview_clock()
+                        && nodes.get(previous).is_some_and(|n| n.cycle_distance.is_some())
+                        && nodes.get(clock.state).is_some_and(|n| n.cycle_distance.is_some())
+                        && clock.times[clock.state] == 0.
+                    {
+                        let durations = &prepared.durations[index];
+                        clock.times[clock.state] = (clock.times[previous] / durations[previous]).fract() * durations[clock.state];
+                    }
                     clock.status(layer, &prepared.durations[index], &mut status.layers[index]);
                     if layer.kind.is_primary() {
                         let requested = if inputs.manual_preview() { None } else { inputs.requested_state() };
@@ -861,7 +877,11 @@ fn play_controllers(
         preview.tick(prepared, &inputs);
         let overlays = if legacy_action || action_clock.active() { &[][..] } else { preview.samples.as_slice() };
         members.update(prepared, clocks, &inputs, delta, legacy_action || action_clock.active(), overlays, &mut status);
+        status.cycle_distance = None;
         for (index, clock) in clocks.iter_mut().enumerate() {
+            if prepared.compiled.source.layers[index].kind == LayerKind::Movement {
+                status.cycle_distance = prepared.states[index].get(clock.state).and_then(|node| node.cycle_distance);
+            }
             clock.status(&prepared.compiled.source.layers[index], &prepared.durations[index], &mut status.layers[index]);
         }
         let covered = if legacy_action || action_clock.active() {
@@ -1305,7 +1325,7 @@ mod tests {
         configure(&mut definition);
         let asset = ControllerAsset::new(definition).unwrap();
         let sources = prepare::capture_sources(&asset.references, &HashMap::from([("fixture.glb".into(), file)]),
-            world.resource::<Assets<Gltf>>(), world.resource::<Assets<AnimationClip>>(), world.resource::<AssetServer>())
+            world.resource::<Assets<Gltf>>(), world.resource::<Assets<AnimationClip>>(), world.resource::<AssetServer>(), None)
             .unwrap().unwrap();
         let computed = prepare::compute(Arc::clone(&asset.compiled), Arc::clone(&rig), sources, None, true).unwrap();
         let prepared = world.resource_scope(|world, mut graphs: Mut<Assets<AnimationGraph>>| {

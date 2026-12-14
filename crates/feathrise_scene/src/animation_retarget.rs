@@ -83,7 +83,7 @@ impl TransformCurveFields {
         **field == self.translation || **field == self.scale
     }
 }
-fn transform_field_id(name: &str) -> (TypeId, usize) {
+pub(crate) fn transform_field_id(name: &str) -> (TypeId, usize) {
     let TypeInfo::Struct(info) = Transform::type_info() else {
         unreachable!("Transform is expected to be a reflected struct");
     };

@@ -34,6 +34,7 @@ pub struct ActionStateWindow {
 pub struct ControllerInputs {
     values: HashMap<String, Value>,
     next_movement: Option<String>,
+    pub(super) ground_distance: Option<f32>,
     next_action: Option<String>,
     action_window: Option<ActionStateWindow>,
     member_windows: Vec<(LayerKind, ActionStateWindow)>,
@@ -52,6 +53,18 @@ pub struct ControllerInputs {
 }
 
 impl ControllerInputs {
+    /// 角色本帧实际走过的地面距离（模型单位）。默认按时间播放，预览和未标定片段不受影响。
+    pub fn set_ground_distance(&mut self, distance: Option<f32>) {
+        self.ground_distance = distance.filter(|d| d.is_finite() && *d >= 0.);
+    }
+
+    pub(super) fn sample_step(&self, cycle: Option<f32>, duration: f32, delta: f32) -> f32 {
+        match (self.ground_distance, cycle) {
+            (Some(distance), Some(stride)) if !self.preview_clock => distance / stride * duration,
+            _ => delta,
+        }
+    }
+
     pub fn set_bool(&mut self, parameter: &str, value: bool) {
         self.set(parameter, Value::Bool(value));
     }
@@ -601,6 +614,7 @@ impl LayerClock {
         }
     }
 
+    #[cfg(test)]
     pub fn tick(
         &mut self,
         compiled: &Compiled,
@@ -609,12 +623,25 @@ impl LayerClock {
         inputs: &ControllerInputs,
         delta: f32,
     ) -> Option<RequestBlocker> {
+        self.tick_with_nodes(compiled, index, durations, &[], inputs, delta)
+    }
+
+    pub fn tick_with_nodes(
+        &mut self,
+        compiled: &Compiled,
+        index: usize,
+        durations: &[f32],
+        nodes: &[super::prepare::Nodes],
+        inputs: &ControllerInputs,
+        delta: f32,
+    ) -> Option<RequestBlocker> {
         let layer = &compiled.source.layers[index];
         let compiled_layer = &compiled.layers[index];
         let selection = inputs.preview_selection.as_ref().filter(|_| inputs.preview_clock);
         self.reset_preview(compiled_layer.initial, selection.is_some());
         for &(state, _) in self.weights.weights() {
-            self.times[state] += delta;
+            let cycle = nodes.get(state).and_then(|node| node.cycle_distance);
+            self.times[state] += inputs.sample_step(cycle, durations[state], delta);
         }
         if let Some(selection) = selection {
             // 只有新点击会改变目标。其他层保持正在预览的状态，所有层暂停自动选边。
@@ -795,6 +822,22 @@ mod tests {
             transitions: Vec::new(),
         });
         definition
+    }
+
+    #[test]
+    fn only_calibrated_cycles_advance_by_distance_and_ignore_stalled_motion() {
+        let mut inputs = ControllerInputs::default();
+        assert_eq!(inputs.sample_step(Some(2.), 0.8, 0.1), 0.1);
+        inputs.set_ground_distance(Some(0.5));
+        assert_eq!(inputs.sample_step(Some(2.), 0.8, 0.1), 0.2);
+        assert_eq!(inputs.sample_step(None, 0.8, 0.1), 0.1);
+        inputs.set_ground_distance(Some(0.));
+        assert_eq!(inputs.sample_step(Some(2.), 0.8, 0.1), 0.);
+        inputs.set_preview_clock(true);
+        assert_eq!(inputs.sample_step(Some(2.), 0.8, 0.1), 0.1);
+        inputs.set_preview_clock(false);
+        inputs.set_ground_distance(Some(f32::NAN));
+        assert_eq!(inputs.sample_step(Some(2.), 0.8, 0.1), 0.1);
     }
 
     #[test]
