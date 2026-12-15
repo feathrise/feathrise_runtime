@@ -205,7 +205,10 @@ fn variant(world: &World, cache: &PipelineCache, original: CachedRenderPipelineI
         if !matches!(descriptor.primitive.topology, PrimitiveTopology::TriangleList | PrimitiveTopology::TriangleStrip) {
             return None;
         }
-        descriptor.label = Some("editor_view_material_variant".into());
+        descriptor.label = Some(match kind {
+            Variant::Wire { .. } => super::WIRE_PIPELINE_LABEL,
+            _ => "editor_view_material_variant",
+        }.into());
         if line { descriptor.primitive.polygon_mode = PolygonMode::Line; }
         match kind {
             Variant::Wire { xray, face } => {

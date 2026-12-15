@@ -13,7 +13,7 @@ use bevy::{
         view::{ExtractedView, ViewTarget},
     },
 };
-use feathrise_scene::author_view::{GridView, ShadingView};
+use feathrise_scene::author_view::{GridView, ShadingView, WIRE_PIPELINE_LABEL};
 use serde_json::{Value, json};
 
 const MAX_PIPELINES: usize = 2048;
@@ -131,7 +131,7 @@ fn inventory(cache: &PipelineCache) -> Inventory {
             }
             CachedPipelineState::Ok(_) => match label {
                 "editor_solid_pipeline" => result.solid += 1,
-                "editor_view_wireframe" => result.wire += 1,
+                WIRE_PIPELINE_LABEL => result.wire += 1,
                 "editor_infinite_grid" => result.grid += 1,
                 _ => {}
             },

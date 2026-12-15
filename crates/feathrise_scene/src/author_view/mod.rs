@@ -16,3 +16,6 @@ pub use feathrise_environment::vegetation::wind::VegetationWindPreview;
 pub use grid_render::GridRenderPlugin;
 pub use render::ShadingRenderPlugin;
 pub use selection_outline::{SelectionOutline, supports_selection_outline};
+
+/// 主视图线框与实窗 GPU 回执共用。平直着色和叠加三角线不能代替纯线框。
+pub const WIRE_PIPELINE_LABEL: &str = "editor_view_wireframe";
