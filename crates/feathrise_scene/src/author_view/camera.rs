@@ -1,9 +1,10 @@
 //! 两端共用原作者相机附件租约；进入试玩传None，恢复真实工程相机原有附件。
-use super::components::{AmbientLease, PrepassLease, ShadingView};
+use super::components::{PrepassLease, ShadingView};
 use bevy::{
     core_pipeline::prepass::{DeferredPrepass, DepthPrepass, NormalPrepass},
     prelude::*,
 };
+use feathrise_atmosphere::time::components::AmbientLease;
 use feathrise_settings::{GraphicsRuntimeLeaseRegistry, GraphicsRuntimeRequirements};
 
 /// 由调用端在GraphicsRuntimeLeaseSystems::RestoreReleased之前发布本帧要求。

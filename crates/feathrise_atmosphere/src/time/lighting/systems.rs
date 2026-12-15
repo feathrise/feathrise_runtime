@@ -28,6 +28,7 @@ use crate::{
     WorldEnvironmentModifiers,        // 查询天气等环境系统在最终写入前生成的连续修正。
     WorldSkyProfile,                  // 查询天空盒模式的作者日间可见亮度。
     time::WorldEnvironmentMapProfile, // 查询相机IBL补光与镜面反射的日间强度基准。
+    time::components::AmbientLease,
     time::constants::{
         DAY_AMBIENT_BRIGHTNESS,        // 动态场景完整日景的相机环境光基准。
         MOON_ANGULAR_DIAMETER_RADIANS, // 月亮方向光与可见月亮共享固定视角尺寸。
@@ -95,7 +96,7 @@ pub(crate) fn apply_world_lighting(
         Option<&mut SunDisk>,  // 动态场景角直径写入光栅与Solari，并在夜间隐藏可见太阳盘。
     )>,
     mut cameras: Query<
-        (Entity, Option<&mut AmbientLight>), // 已有环境光就更新，新增相机则延迟插入。
+        (Entity, Option<&mut AmbientLight>, Option<&mut AmbientLease>),
         Or<(With<PrimarySceneView>, With<WeatherPreviewCamera>)>, // 只接管玩法主相机和明确加入天气预览的F12相机。
     >,
     skybox_modes: Query<(
@@ -270,17 +271,19 @@ pub(crate) fn apply_world_lighting(
     let ambient_brightness = (base_ambient_brightness
         * inputs.environment.ambient_light_factor.max(0.0))
     .max(inputs.environment.minimum_ambient_brightness.max(0.0)); // 阴雨可压低环境光，但夜间始终保留天气指定的可玩性下限。
-    for (entity, ambient) in &mut cameras {
-        if let Some(mut ambient) = ambient {
-            ambient.color = ambient_color; // 日出日落附近也连续插值，避免色温在边界瞬间跳变。
-            ambient.brightness = ambient_brightness; // 白天和夜晚都叠加连续天气倍率与最低可玩亮度。
-            ambient.affects_lightmapped_meshes = true; // 当前项目没有把环境光重复烘焙进光照贴图。
+    let world_ambient = AmbientLight {
+        color: ambient_color,
+        brightness: ambient_brightness,
+        affects_lightmapped_meshes: true,
+    };
+    for (entity, ambient, lease) in &mut cameras {
+        if let Some(mut lease) = lease {
+            // 工作室补光独占当前相机。天气仍持续更新，切回渲染时立即使用当下的光照。
+            lease.0 = Some(world_ambient.clone());
+        } else if let Some(mut ambient) = ambient {
+            *ambient = world_ambient.clone();
         } else {
-            commands.entity(entity).insert(AmbientLight {
-                color: ambient_color,             // 新相机首帧使用当前昼夜连续色温。
-                brightness: ambient_brightness,   // 新相机立即获得包含天气修正的最终环境亮度。
-                affects_lightmapped_meshes: true, // 与后续逐帧更新保持同一光照贴图策略。
-            });
+            commands.entity(entity).insert(world_ambient.clone());
         }
     }
     for (profile, mut skybox) in &mut skyboxes {
@@ -724,6 +727,26 @@ mod tests {
         assert!(evening_reflection > midnight_reflection); // 环境 IBL 在十九点保持比午夜更亮的暮光余量。
         assert!((midnight_ambient - NIGHT_AMBIENT_BRIGHTNESS).abs() < 0.001); // 午夜环境光精确采用夜间端点。
         assert!((midnight_reflection - 1_000.0 * NIGHT_SKY_BRIGHTNESS_FACTOR).abs() < 0.01); // 午夜环境 IBL 保留百分之二基础值。
+    }
+
+    #[test]
+    fn studio_light_preserves_the_latest_weather_for_release() {
+        let mut app = lighting_app(12.0, 1.0);
+        let studio = app.world_mut().spawn((
+            WeatherPreviewCamera,
+            AmbientLight { brightness: 800.0, ..default() },
+            AmbientLease(None),
+        )).id();
+        let game = app.world_mut().spawn(PrimarySceneView).id();
+        app.update();
+        app.world_mut().resource_mut::<WorldEnvironmentModifiers>().ambient_light_factor = 0.25;
+        app.update();
+
+        let world = app.world();
+        let latest = world.get::<AmbientLease>(studio).unwrap().0.as_ref().unwrap();
+        assert_eq!(world.get::<AmbientLight>(studio).unwrap().brightness, 800.0);
+        assert_eq!(world.get::<AmbientLight>(game).unwrap().brightness, 20.0);
+        assert_eq!(latest.brightness, 20.0);
     }
 
     #[test] // 新生成且尚无环境光组件的玩法相机必须在首帧被即时接管。

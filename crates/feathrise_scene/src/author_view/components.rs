@@ -98,9 +98,6 @@ mod grid_tests {
     }
 }
 
-#[derive(Component, Clone)]
-pub(super) struct AmbientLease(pub Option<AmbientLight>);
-
 /// 附件所有权保留原作者语义，离开该视图时只归还本模块取得的附件。
 #[derive(Component, Clone, Copy)]
 #[component(on_remove = release_prepass_graphics)]

@@ -2,6 +2,10 @@
 
 use bevy::prelude::*; // Component 与 Color 用于声明可查询的场景光照数据。
 
+/// 相机临时使用工作室补光时，昼夜系统在这里更新退出预览时要恢复的环境光。
+#[derive(Component, Clone)]
+pub struct AmbientLease(pub Option<AmbientLight>);
+
 /// 运行时生成的可见天体图层；只表达画面核心或柔光，不承担实际照明职责。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)] // 系统按值去重太阳核心、太阳柔光和月亮，测试直接断言昼夜显隐。
 pub(crate) enum CelestialVisualKind {
