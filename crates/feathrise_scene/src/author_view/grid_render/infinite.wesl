@@ -84,9 +84,11 @@ fn fragment(in: FullscreenVertexOutput) -> GridFragment {
     let fade = smoothstep(0.0002,0.003,angle);
     // 同一交点在观察空间还原深度，避免世界大坐标来回转换损失精度。
     let depth = view_z_to_depth_ndc(near_view.z + view_ray.z*t, view.clip_from_view);
+    // 光栅化会把地形顶点取整到子像素，斜视时同平面的插值深度与解析深度会逐三角形交错。
+    // 在反向 Z 比较时补偿两个 1/256 像素的深度变化和浮点舍入，保留真实交点与前景遮挡。
+    let bias = fwidth(depth) * (2.0 / 256.0) + depth * 0.0000005;
     let valid = t>=0.0 && depth>=0.0 && depth<=1.0
         && all(uv>=vec2<f32>(0.0)) && all(uv<=vec2<f32>(1.0));
     if !valid { discard; }
-    // 微量反向 Z 前移抵消浮点舍入，让同平面格线保持稳定。
-    return GridFragment(color * fade, min(1.0, depth * 1.0000005));
+    return GridFragment(color * fade, min(1.0, depth + bias));
 }
