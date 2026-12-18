@@ -1,7 +1,7 @@
 //! 原作者已发布局部结果的纯值合同；不传输入、ECS地址、GPU句柄或历史。
 
 use crate::{
-    SceneId, SceneInstanceId, SceneInstanceTransform, ScenePlacementAssetTarget, SceneWaterAsset,
+    SceneId, SceneInstanceId, SceneInstanceTransform, SceneWaterAsset,
     TerrainId, TerrainObjectTransform,
     embedded_snapshot::SparseHeightSnapshotTile,
 };
@@ -10,13 +10,6 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub const AUTHOR_PREVIEW_FORMAT: &str = "feathrise-author-preview-v1";
 pub const MAX_AUTHOR_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MeshPreview {
-    pub placement_id: String,
-    pub target: ScenePlacementAssetTarget,
-    pub local: [f32; 16],
-}
 
 #[derive(Serialize, Deserialize)]
 pub enum AuthorPreview {
@@ -36,12 +29,6 @@ pub enum AuthorPreview {
         id: TerrainId,
         pose: Option<TerrainObjectTransform>,
         active: bool,
-    },
-    Mesh {
-        scene_id: SceneId,
-        revision: u64,
-        value: Option<MeshPreview>,
-        committed: bool,
     },
     Height {
         scene_id: SceneId,
@@ -66,7 +53,6 @@ impl AuthorPreview {
             Self::Extension {scene_id,..} => scene_id,
             Self::SubscenePose { scene_id, .. }
             | Self::TerrainPose { scene_id, .. }
-            | Self::Mesh { scene_id, .. }
             | Self::Height { scene_id, .. }
             | Self::Water { scene_id, .. } => scene_id,
         }

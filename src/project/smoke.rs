@@ -170,7 +170,24 @@ fn model_vegetation_ready(world: &World, scene: &feathrise_scene_content::SceneI
         && model_surface::ready(world)
 }
 
-/// 显式验收才在完整就绪帧采一份有界状态；普通玩法帧不存在World全量证据收集。
+/// 只回读 Blender 专项的单个台阶。场景根引用正确仍不能证明游戏使用了模型的实际材质。
+fn model_colors(world: &World, root: Entity) -> Vec<[f32; 3]> {
+    let mut stack = vec![root];
+    let mut colors = Vec::new();
+    while let Some(entity) = stack.pop() {
+        if let Some(children) = world.get::<Children>(entity) { stack.extend(children.iter()); }
+        if let Some(handle) = world.get::<MeshMaterial3d<StandardMaterial>>(entity)
+            && let Some(material) = world.resource::<Assets<StandardMaterial>>().get(handle.id())
+            && world.get::<InheritedVisibility>(entity).is_some_and(|visibility| visibility.get())
+        {
+            let color = material.base_color.to_linear();
+            colors.push([color.red, color.green, color.blue]);
+        }
+    }
+    colors
+}
+
+/// 显式验收才在完整就绪帧采集状态，普通玩法帧不做全量证据收集。
 fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value {
     let startup = world.resource::<SavedGameStartup>();
     let map = startup.scene_id.0.clone();
@@ -222,13 +239,16 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
         .iter(world)
         .count();
     // 自有小场景验收同时核对真实正式实例；仅源文件指纹相同不能证明新对象已进入游戏World。
-    let instances = world
-        .query::<(&feathrise_scene::ScenePlacementInstance, &GlobalTransform, Option<&PointLight>, Option<&SpotLight>,
-            Option<&RectLight>, Option<&feathrise_scene_content::LocalWindZone>)>()
-        .iter(world)
-        .filter(|(instance, ..)| instance.scene_id().as_str() == map && instance.is_active())
-        .take(128)
-        .map(|(instance, transform, point, spot, rect, zone)| {
+    let blender_mesh = std::env::var("FEATHRISE_BLENDER_MESH_VALIDATION").as_deref() == Ok("1");
+    let mut blender_colors = Vec::new();
+    let mut instance_query = world.query::<(Entity, &feathrise_scene::ScenePlacementInstance, &GlobalTransform,
+        Option<&PointLight>, Option<&SpotLight>, Option<&RectLight>, Option<&feathrise_scene_content::LocalWindZone>)>();
+    let instances = instance_query.iter(world)
+        .filter(|(_, instance, ..)| instance.scene_id().as_str() == map && instance.is_active())
+        .map(|(root, instance, transform, point, spot, rect, zone)| {
+            if blender_mesh && instance.id() == "blender-roundtrip-source" {
+                blender_colors = model_colors(world, root);
+            }
             // 回读实际渲染组件，光学参数不能仅以作者记录或落盘 GLB 代替。
             let light = point.map(|p| (p.color, p.intensity, p.range, None))
                 .or_else(|| spot.map(|s| (s.color, s.intensity, s.range, Some([s.inner_angle, s.outer_angle]))))
@@ -252,8 +272,13 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
                 "id":instance.id(),"position":transform.translation().to_array(),
                 "asset_target":instance.asset_target(),"rendered_light":light,"wind_zone":wind_zone,
             })
-        })
-        .collect::<Vec<_>>();
+        });
+    // 单件 Blender 专项把目标放在 8193 个探针之后，F12 和编辑器都要能核对这两个实际实例。
+    let instances: Vec<_> = if blender_mesh {
+        instances.collect()
+    } else {
+        instances.take(128).collect()
+    };
     // 激活标记在整批采用的根上，子场景实体通过 batch 引用该根。
     // 只记录当前根下已采用的子场景，排除候选、父根和地形投影。
     let subscenes = world
@@ -289,6 +314,7 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
         "runtime":runtime,"placements":placements,"vegetation":vegetation,"model_vegetation":model_vegetation,"water":water,"gate":gate,"loading":loading,
         "gate_lifecycle":"生产加载完成可移除SceneStartupGate与LoadingProgress；无门时仍验唯一中性视图、真实网格和场景各域Ready",
         "primary_scene_view_count":views.len(),"primary_scene_views":views,"mesh_entities":mesh_entities,"placement_instances":instances,
+        "blender_mesh_colors":blender_colors,
         "subscene_instances":subscenes,
         "excluded_scope":"player movement, character initialization, inventory, equipment, skills and combat",
         "preset_catalogs":preset_catalogs,

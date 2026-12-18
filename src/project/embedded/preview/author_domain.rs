@@ -1,6 +1,5 @@
-//! 原作者局部结果进入现有正式资源；后台处理大数据，主线程只采用完整身份和固定小网格。
+//! 作者局部结果进入现有正式资源。后台处理大数据，主线程核对场景身份并采用完整结果。
 mod height;
-mod mesh;
 mod object_pose;
 #[cfg(test)]
 mod tests;
@@ -20,7 +19,6 @@ pub(super) struct Prepared {
 }
 enum Value {
     Extension(extension::AuthorDomainExtension),
-    Mesh(mesh::Prepared),
     Height(height::Prepared),
     Water(water::Prepared),
     ObjectPose(object_pose::Prepared),
@@ -35,12 +33,6 @@ pub(super) fn prepare(format: &str, bytes: &[u8], map: &SceneId) -> Result<Prepa
     }
     let value = match value {
         AuthorPreview::Extension {scene_id,revision,domain,payload}=>Value::Extension(extension::AuthorDomainExtension {scene_id:scene_id,revision,domain,payload}),
-        AuthorPreview::Mesh {
-            scene_id,
-            revision,
-            value,
-            committed,
-        } => Value::Mesh(mesh::prepare(scene_id, revision, value, committed)?),
         AuthorPreview::Height {
             scene_id,
             terrain_id,
@@ -67,15 +59,11 @@ pub(super) fn prepare(format: &str, bytes: &[u8], map: &SceneId) -> Result<Prepa
     };
     Ok(Prepared { value })
 }
-pub(super) fn install(app: &mut App) {
-    mesh::install(app);
-}
 #[derive(Default)]
 pub(super) struct State {
     extension:extension::State,
     pending: Option<Value>,
     height: height::State,
-    mesh: mesh::State,
     water: water::State,
     object_pose: object_pose::State,
     garbage: Option<Task<()>>,
@@ -93,7 +81,6 @@ impl State {
         #[cfg(feature = "validation")]
         {
             self.last = Some(match &value.value {
-                Value::Mesh(_) => "mesh",
                 Value::Height(_) => "height",
                 Value::Water(_) => "water",
                 Value::ObjectPose(_) => "object-pose",
@@ -104,7 +91,6 @@ impl State {
         Ok(())
     }
     pub(super) fn advance(&mut self, world: &mut World, sources_settled: bool, sources_ready: bool) -> Result<bool, String> {
-        self.mesh.reconcile(world);
         if !self.extension.advance(world)? {return Ok(false);}
         if !self.object_pose.advance(world)? { return Ok(false); }
         if let Some(task) = self.garbage.as_mut() {
@@ -132,12 +118,9 @@ impl State {
             return Ok(true);
         };
         match pending {
-            Value::Extension(value)=>{self.extension.receive(world,value)?;return Ok(false);}
-            Value::Mesh(value) => self.mesh.receive(world, value)?,
-            Value::Height(value) => {
-                self.height.start(world, value)?;
-                return Ok(false);
-            }
+            Value::Extension(value) => self.extension.receive(world, value)?,
+            Value::Height(value) => self.height.start(world, value)?,
+            Value::ObjectPose(value) => self.object_pose.start(world, value)?,
             Value::Water(mut value) => {
                 if !self.water.advance(world, &mut value)? {
                     self.pending = Some(Value::Water(value));
@@ -146,14 +129,10 @@ impl State {
                 self.garbage = Some(AsyncComputeTaskPool::get().spawn(async move {
                     drop(value);
                 }));
-                return Ok(false);
-            }
-            Value::ObjectPose(value) => {
-                self.object_pose.start(world,value)?;
-                return Ok(false);
             }
         }
-        Ok(true)
+        // 收到正文后，等待各域的实际采用或后台回收完成才发回执。
+        Ok(false)
     }
     pub(super) fn snapshot_started(&mut self, world: &mut World) -> Result<(), String> {
         self.extension.clear(world);
@@ -161,12 +140,10 @@ impl State {
         if self.pending.is_some() || self.height.busy() || self.garbage.is_some() {
             return Err("完整快照不能越过尚未完成的作者局部预览".into());
         }
-        // 正式候选尚未GPU就绪；保留提交幽灵直到实际活动根接管，不能把收到快照当成显示完成。
-        self.mesh.handoff();
         Ok(())
     }
     #[cfg(feature = "validation")]
     pub(super) fn evidence(&self, world: &World) -> serde_json::Value {
-        serde_json::json!({"domain":self.last,"mesh":self.mesh.evidence(world),"height":self.height.evidence(world),"water":self.water.evidence(world),"object_pose":self.object_pose.evidence(world),"extension":self.extension.evidence(world)})
+        serde_json::json!({"domain":self.last,"height":self.height.evidence(world),"water":self.water.evidence(world),"object_pose":self.object_pose.evidence(world),"extension":self.extension.evidence(world)})
     }
 }

@@ -69,7 +69,7 @@ pub(super) struct State {
     pub(super) applied: [u64; 4],
 }
 
-pub(super) fn install(app: &mut App) { placement::install(app); author_domain::install(app); }
+pub(super) fn install(app: &mut App) { placement::install(app); }
 pub(super) use placement::active_root;
 impl State {
     #[cfg(feature = "validation")]
