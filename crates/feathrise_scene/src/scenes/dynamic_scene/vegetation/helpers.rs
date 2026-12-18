@@ -470,7 +470,9 @@ pub(super) fn pending_assets_loaded(
 
 /// 为当前修订的唯一 Blade 网格执行一次发布前准备；缺 UV 允许补齐，其他 ABI 错误整份拒绝。
 pub(super) fn prepare_pending_blade_meshes(
-    meshes: &mut Assets<Mesh>, // 只在强资产已加载后读取，且仅对真正缺 UV0 的网格取可写引用。
+    // 保留 ResMut 到实际补 UV 时再解引用。提前转成 &mut Assets 会把空检查记为
+    // 一次无事件的全局写入，导致其他对象正在使用的网格版本失效。
+    meshes: &mut ResMut<Assets<Mesh>>,
     pending: &DynamicVegetationPending, // 资产范围仅限当前场景实际引用的预设与 LOD。
 ) -> Result<Option<usize>, String> {
     let mut handles = Vec::new();
@@ -490,7 +492,7 @@ pub(super) fn prepare_pending_blade_meshes(
 
 /// 模型、二维与体积植被在发布前使用同一顶点ABI门；不再为新表面维护另一种UV规则。
 pub(super) fn prepare_blade_mesh_handles(
-    meshes: &mut Assets<Mesh>,
+    meshes: &mut ResMut<Assets<Mesh>>,
     handles: impl IntoIterator<Item = (Handle<Mesh>, String)>,
 ) -> Result<Option<usize>, String> {
     let mut seen = HashSet::new();
@@ -567,6 +569,7 @@ pub(super) fn validate_r8_base(
 
 #[cfg(test)]
 mod tests {
+    use bevy::ecs::{change_detection::DetectChanges, system::RunSystemOnce};
     use bevy::asset::RenderAssetUsages; // 纯 CPU 顶点契约测试使用最小可渲染网格。
     use bevy::mesh::PrimitiveTopology; // 单三角形足以覆盖 position、normal 与 UV0 布局。
 
@@ -666,6 +669,17 @@ mod tests {
             &pending,
             app.world().resource::<Assets<Image>>()
         )); // 仍须真实存在，不能无条件放行。
+
+        // 从实际发布入口检查没有草叶模型的图层，避免调用处提前借出可写资产。
+        app.init_asset::<Mesh>();
+        let tick = |app: &App| app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed();
+        let before = tick(&app);
+        app.world_mut().increment_change_tick();
+        let checked = app.world_mut().run_system_once(move |mut meshes: ResMut<Assets<Mesh>>| {
+            prepare_pending_blade_meshes(&mut meshes, &pending)
+        });
+        assert_eq!(checked.unwrap(), Ok(Some(0)));
+        assert_eq!(tick(&app), before);
     }
 
     #[test]
@@ -693,6 +707,59 @@ mod tests {
             vec![[0.0_f32, 0.0, 1.0]; 3], // 三个顶点均提供 WGSL location 1 法线。
         );
         mesh // 故意不插入 UV0，模拟 HN-02 历史 GLB primitive。
+    }
+
+    #[test]
+    fn blade_preparation_only_invalidates_meshes_that_need_uv() {
+        use feathrise_scene_core::mesh_asset_versions::{self, MeshAssetVersions};
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Mesh>();
+        mesh_asset_versions::install(&mut app);
+        let (blade, other, pending) = {
+            let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+            (
+                meshes.add(blade_mesh_without_uv()),
+                meshes.add(Mesh::from(Cuboid::default())),
+                meshes.reserve_handle(),
+            )
+        };
+        for id in [blade.id(), other.id()] {
+            app.world_mut().resource_mut::<MeshAssetVersions>().watch(id);
+        }
+        app.update();
+        let version = |app: &App, id| {
+            app.world().resource::<MeshAssetVersions>().pair(id, id).unwrap()
+        };
+        let check = |app: &mut App, handles: Vec<Handle<Mesh>>| {
+            app.world_mut()
+                .run_system_once(move |mut meshes: ResMut<Assets<Mesh>>| {
+                    let handles = handles.iter().cloned().map(|mesh| (mesh, "草叶".to_owned()));
+                    prepare_blade_mesh_handles(&mut meshes, handles)
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let before = version(&app, blade.id());
+        let unrelated = version(&app, other.id());
+        // 空集合或依赖不全时没有任何网格事件，不得使正在编辑的其他网格失效。
+        assert_eq!(check(&mut app, vec![]), Some(0));
+        assert_eq!(check(&mut app, vec![blade.clone(), pending.clone()]), None);
+        app.update();
+        assert_eq!(version(&app, other.id()), unrelated);
+        assert_eq!(version(&app, blade.id()), before);
+
+        assert_eq!(check(&mut app, vec![blade.clone(), blade.clone()]), Some(1));
+        app.update();
+        let patched = version(&app, blade.id());
+        assert_ne!(patched.original, before.original);
+        assert_eq!(version(&app, other.id()), unrelated);
+
+        assert_eq!(check(&mut app, vec![blade.clone()]), Some(0));
+        app.update();
+        assert_eq!(version(&app, blade.id()), patched);
+        assert_eq!(version(&app, other.id()), unrelated);
     }
 
     #[test]

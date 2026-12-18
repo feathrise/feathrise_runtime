@@ -1,4 +1,4 @@
-// 尚未注册：单独请求 Scene0，核对原生加载器是否仍能交出同次根资产。
+// 测试专用。单独请求 Scene0，核对原生加载器在加载期间交出的同次根资产。
 #[derive(Clone)]
 struct SceneFirstLoadCounter(Arc<AtomicUsize>);
 
@@ -42,6 +42,28 @@ fn scene_first_empty_glb(has_scene: bool) -> Vec<u8> {
     bytes
 }
 
+/// 标签请求只在解码期间持有根。回调把当次真实句柄交给测试，不能再发起一次 load。
+/// 处理器随加载器保留，使用弱引用避免它反过来持有资产服务器。
+#[derive(Clone)]
+struct CaptureLoadingRoot {
+    server: std::sync::Weak<AssetServer>,
+    sender: async_channel::Sender<Handle<Gltf>>,
+}
+
+impl GltfExtensionHandler for CaptureLoadingRoot {
+    fn dyn_clone(&self) -> Box<dyn ErasedGltfExtensionHandler> { Box::new(self.clone()) }
+
+    fn on_root(&mut self, context: &mut LoadContext<'_>, _: &gltf::Gltf, _: &GltfLoaderSettings) {
+        let path = context.path().without_label();
+        if path == AssetPath::parse("embedded://handoff-proof/model.glb")
+            && let Some(server) = self.server.upgrade()
+            && let Some(root) = server.get_handle(path)
+        {
+            let _ = self.sender.try_send(root);
+        }
+    }
+}
+
 #[test]
 fn scene_first_real_gltf_load_finds_the_same_root_without_a_second_load() {
     IoTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(1).build());
@@ -51,7 +73,10 @@ fn scene_first_real_gltf_load_finds_the_same_root_without_a_second_load() {
         ("空 Scene0", scene_first_empty_glb(true)),
     ] {
         let (mut app, count) = scene_first_fixture(bytes);
-        let server = app.world().resource::<AssetServer>().clone();
+        let server = Arc::new(app.world().resource::<AssetServer>().clone());
+        let (sender, captured) = async_channel::bounded(1);
+        app.world().resource::<GltfExtensionHandlers>().0.try_write().unwrap()
+            .push(Box::new(CaptureLoadingRoot { server: Arc::downgrade(&server), sender }));
         let completed = Arc::new(AtomicUsize::new(0));
         let scene: Handle<WorldAsset> = server.load_builder().with_guard(LoadCompletion(completed.clone()))
             .load("embedded://handoff-proof/model.glb#Scene0");
@@ -61,9 +86,8 @@ fn scene_first_real_gltf_load_finds_the_same_root_without_a_second_load() {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut root: Option<Handle<Gltf>> = None;
         loop {
-            if root.is_none() { root = server.get_handle("embedded://handoff-proof/model.glb"); }
             app.update();
-            if root.is_none() { root = server.get_handle("embedded://handoff-proof/model.glb"); }
+            if root.is_none() { root = captured.try_recv().ok(); }
             if root.as_ref().is_some_and(|root| server.is_loaded(root.id()))
                 && server.is_loaded_with_dependencies(scene.id()) && completed.load(Ordering::Acquire) != 0 { break; }
             if Instant::now() >= deadline {
@@ -90,6 +114,16 @@ fn scene_first_real_gltf_load_finds_the_same_root_without_a_second_load() {
                 && app.world().resource::<WorldAssetVersions>().pair(scene.id(), scene.id()).is_some() { break; }
             assert!(Instant::now() < deadline, "{name}：Scene0 未真实实例化或资产事件未收口");
         }
+        // 场景仍在显示也不能依靠它保活根模型。核对最后一个根句柄释放后的真实回收。
+        let root_id = root.id();
+        drop(root);
+        while server.is_managed(root_id) {
+            app.update();
+            assert!(Instant::now() < deadline, "{name}：加载期间交出的根未释放");
+        }
+        assert!(server.get_handle::<Gltf>("embedded://handoff-proof/model.glb").is_none());
+        assert!(server.is_loaded_with_dependencies(scene.id()));
+        assert_eq!(count.load(Ordering::Acquire), 1);
     }
 }
 
