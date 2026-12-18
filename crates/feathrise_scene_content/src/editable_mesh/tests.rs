@@ -26,6 +26,22 @@ fn plane_is_one_open_quad_with_upward_triangles_and_explicit_codec_identity() {
 }
 
 #[test]
+fn open_mesh_keeps_intersecting_faces_and_picks_the_nearest_surface() {
+    // 末端边 3→4 穿过第一张面的内部，两个面仍各自保留原来的点和边。
+    let vertices = vec![[0, 0, 0], [4000, 0, 0], [0, 4000, 0], [1000, 1000, -1000], [1000, 1000, 1000]];
+    let faces = [[0, 1, 2], [2, 1, 3], [2, 3, 4]].map(|v| MeshFace::new(&v).unwrap());
+    let geometry = EditableMeshGeometry::from_open_surface(vertices, faces.to_vec()).unwrap();
+    let decoded: EditableMeshGeometry = serde_json::from_slice(&serde_json::to_vec(&geometry).unwrap()).unwrap();
+    assert_eq!(decoded, geometry);
+    assert_eq!(decoded.faces(), &faces);
+    // 从上方先遇到面 0，反向则先遇到折回的面 1。
+    for (z, face) in [(2000.0, 0), (-2000.0, 1)] {
+        let (hit, _) = decoded.nearest_triangle(DVec3::new(1500.0, 1500.0, z), -DVec3::Z * z, 2.0).unwrap();
+        assert_eq!(decoded.triangles_with_faces()[hit].0, face);
+    }
+}
+
+#[test]
 fn plane_topology_and_deformation_keep_an_open_disk_and_reject_invalid_candidates() {
     let plane = EditableMeshGeometry::from_plane_size_mm([2000, 2000]).unwrap();
     let points = (-1..=1).flat_map(|z| (-1..=1).map(move |x| [x * 2000, 0, z * 2000])).collect::<Vec<_>>();

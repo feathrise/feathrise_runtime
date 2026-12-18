@@ -1049,7 +1049,7 @@ impl ScenePlacementAssetTarget {
             if *roughness_milli > 1_000 {
                 return Err("可编辑网格粗糙度必须在0～1之间".into());
             }
-            crate::editable_cuboid::validate_vertices(*vertices_half_mm)?;
+            crate::editable_mesh::validate_cuboid(vertices_half_mm)?;
         }
         if let Self::EditableMesh { geometry, roughness_milli, .. } = self {
             if *roughness_milli > 1_000 { return Err("可编辑网格粗糙度必须在0～1之间".into()); }

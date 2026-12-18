@@ -166,7 +166,7 @@ fn extruded_placement_record_in(
     for side in &extrusion.sides {
         boundaries.push(MeshFace::new(&side.map(|index| index as u32))?);
     }
-    // 有效负距可以采用；穿入旧表面、重叠侧壁或翻面时完整拒绝候选。
+    // 向内挤出可以穿过原表面或形成重叠侧壁，仍由公共构造检查拓扑和三角退化。
     let target = before.asset_target.with_editable_geometry(
         geometry.with_parts(points, boundaries)?,
     )?;
@@ -272,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn extrusion_zero_subquantum_invalid_distance_and_penetrating_inward_motion_do_not_apply() {
+    fn extrusion_ignores_zero_rejects_invalid_distances_and_allows_overlapping_walls() {
         let before = record();
         assert_eq!(extruded_placement_record(&before, 3, 0.0).unwrap(), before);
         assert_eq!(
@@ -281,10 +281,11 @@ mod tests {
         );
         assert!(extruded_placement_record(&before, 3, f32::NAN).is_err());
         assert!(extruded_placement_record(&before, 60, 0.2).is_err());
-        assert!(
-            extruded_placement_record(&before, 3, -0.3).is_err(),
-            "直立盒壁上向内折返会与旧侧壁重叠，应拒绝"
-        );
+        let after = extruded_placement_record(&before, 3, -0.3).unwrap();
+        let mesh = after.asset_target.editable_geometry().unwrap();
+        assert_eq!((mesh.vertex_count(), mesh.face_count()), (12, 10));
+        // Y 轴缩放为 3，向内折返 0.3 米后，四条侧壁与原侧壁共面重叠。
+        assert!(mesh.vertices()[8..].iter().all(|point| point[1] == 1800));
     }
 
     #[test]

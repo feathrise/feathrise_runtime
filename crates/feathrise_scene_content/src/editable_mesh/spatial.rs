@@ -1,4 +1,4 @@
-//! 作者网格的局部三角包围层级。构造期复核整壳相交，之后共享给面拾取与遮挡。
+//! 作者网格的局部三角包围层级。面拾取与遮挡使用同一组实际三角，允许表面相交。
 
 use bevy::math::DVec3;
 use std::ops::Range;
@@ -22,10 +22,6 @@ impl Bounds {
 
     fn center(self) -> DVec3 {
         (self.min + self.max) * 0.5
-    }
-
-    fn overlaps(self, other: Self) -> bool {
-        !self.min.cmpgt(other.max).any() && !other.min.cmpgt(self.max).any()
     }
 
     fn ray_entry(self, origin: DVec3, direction: DVec3, mut far: f64) -> Option<f64> {
@@ -74,11 +70,7 @@ impl TriangleIndex {
         self.nodes.capacity() * size_of::<Node>() + self.order.capacity() * size_of::<u32>()
     }
 
-    pub(super) fn build(
-        triangles: &[[usize; 3]],
-        points: &[DVec3],
-        validate_mesh: bool,
-    ) -> Result<Self, String> {
+    pub(super) fn build(triangles: &[[usize; 3]], points: &[DVec3]) -> Self {
         let bounds: Vec<_> = triangles.iter()
             .map(|triangle| Bounds::triangle(triangle.map(|vertex| points[vertex])))
             .collect();
@@ -87,11 +79,7 @@ impl TriangleIndex {
         if !order.is_empty() {
             Self::build_node(&mut nodes, &mut order, 0, &bounds);
         }
-        let index = Self { nodes, order };
-        if validate_mesh && !index.nodes.is_empty() {
-            index.check_overlaps(0, 0, &bounds, triangles, points)?;
-        }
-        Ok(index)
+        Self { nodes, order }
     }
 
     fn build_node(nodes: &mut Vec<Node>, order: &mut [u32], start: usize, triangles: &[Bounds]) -> u32 {
@@ -123,49 +111,6 @@ impl TriangleIndex {
         let second = Self::build_node(nodes, right, start + middle, triangles);
         nodes[id as usize] = Node { bounds, first, second, leaf: false };
         id
-    }
-
-    fn check_overlaps(
-        &self,
-        a: u32,
-        b: u32,
-        triangles: &[Bounds],
-        indices: &[[usize; 3]],
-        points: &[DVec3],
-    ) -> Result<(), String> {
-        let first = self.nodes[a as usize];
-        let second = self.nodes[b as usize];
-        if !first.bounds.overlaps(second.bounds) {
-            return Ok(());
-        }
-        if first.leaf && second.leaf {
-            for i in first.range() {
-                let ai = self.order[i] as usize;
-                for j in second.range() {
-                    if a == b && i >= j {
-                        continue;
-                    }
-                    let bi = self.order[j] as usize;
-                    if triangles[ai].overlaps(triangles[bi])
-                        && crate::editable_cuboid::triangles_intersect_illegally(indices[ai], indices[bi], points)
-                    {
-                        return Err("可编辑网格表面不能相互穿透或重叠".into());
-                    }
-                }
-            }
-        } else if a == b {
-            // 同一子树只比较各自内部和一次两侧交叉 pair，跳过与自身重复比较的整片候选。
-            self.check_overlaps(first.first, first.first, triangles, indices, points)?;
-            self.check_overlaps(first.first, first.second, triangles, indices, points)?;
-            self.check_overlaps(first.second, first.second, triangles, indices, points)?;
-        } else if first.leaf {
-            self.check_overlaps(a, second.first, triangles, indices, points)?;
-            self.check_overlaps(a, second.second, triangles, indices, points)?;
-        } else {
-            self.check_overlaps(first.first, b, triangles, indices, points)?;
-            self.check_overlaps(first.second, b, triangles, indices, points)?;
-        }
-        Ok(())
     }
 
     pub(super) fn nearest_triangle(

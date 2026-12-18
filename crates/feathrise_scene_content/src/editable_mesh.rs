@@ -10,6 +10,7 @@ mod codec;
 mod spatial;
 mod triangulation;
 mod validation;
+pub(super) use validation::validate_cuboid;
 #[cfg(test)]
 mod tests;
 

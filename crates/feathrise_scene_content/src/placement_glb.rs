@@ -749,6 +749,30 @@ mod tests {
     }
 
     #[test]
+    fn crossed_cube_keeps_its_corners_faces_and_recipe_after_glb_reload() {
+        let mut draft = dock();
+        let cube = ScenePlacementAssetTarget::DEFAULT_CUBOID;
+        let source = cube.editable_geometry().unwrap();
+        let mut vertices = source.vertices().to_vec();
+        // 把右上角穿过对面内部，分别走固定八点和普通编辑网格的保存路径。
+        vertices[7] = [-350, 400, -3400];
+        let geometry = source.with_vertices(vertices).unwrap();
+        for target in [
+            cube.with_editable_geometry(geometry.clone()).unwrap(),
+            ScenePlacementAssetTarget::EditableMesh {
+                geometry: geometry.clone(), color_srgb: [1, 2, 3], roughness_milli: 450, collision: true,
+            },
+        ] {
+            draft.placements[0].asset_target = target;
+            let bytes = write_scene_placements_glb(&draft, PATH, None).unwrap();
+            let reopened = read_scene_placements(&bytes, PATH).unwrap();
+            assert_eq!(reopened.placements, draft.placements);
+            assert_eq!(reopened.placements[0].asset_target.editable_geometry().unwrap(), geometry);
+            assert_eq!(geometry.triangles(), source.triangles());
+        }
+    }
+
+    #[test]
     fn multi_primitive_node_preserves_materials_shared_mesh_and_round_trips() {
         let bytes = write_scene_placements_glb(&dock(), PATH, None).unwrap();
         let (mut document, bin) = read_chunks(&bytes).unwrap();

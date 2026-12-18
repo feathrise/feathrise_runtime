@@ -1,7 +1,7 @@
-//! 只在构造／解码时校验有向闭壳或开口面的邻接、坐标及自交。
+//! 构造或解码时验证拓扑、坐标和实际三角。相交的表面仍按原索引独立编辑。
 
 use super::{EDITABLE_CUBOID_EDGES, MeshFace, spatial::TriangleIndex, triangulation::visit_face_triangles};
-use bevy::math::DVec3;
+use bevy::math::{DVec3, Vec3};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
@@ -22,56 +22,78 @@ pub(super) fn validate(vertices: &[[i32; 3]], faces: &[MeshFace], open_surface: 
     let mut triangles = Vec::with_capacity(2 * vertices.len() - 4);
     let mut surface = Vec::with_capacity(triangles.capacity());
     let mut face_starts = Vec::with_capacity(faces.len() + 1);
-    let reference = points.iter().copied().sum::<DVec3>() / vertices.len() as f64;
-    let mut volume = 0.0;
+    // 穿透会让闭壳不同部分的有向体积互相抵消，整面越过对面还会改变符号。
+    // 保留原绕序，按每个实际渲染三角判断是否退化，不能通过总体积推断几何无效。
     for (face_index, face) in faces.iter().enumerate() {
         face_starts.push(triangles.len());
         visit_face_triangles(face, &points, |triangle| {
-            let [a, b, c] = triangle.map(|index| points[index]);
-            if (b - a).cross(c - a).length_squared() < 0.5 {
-                return Err("可编辑网格不能包含退化三角形".into());
-            }
-            let [a, b, c] = triangle.map(|index| render_points[index]);
-            if (b.as_dvec3() - a.as_dvec3()).cross(c.as_dvec3() - a.as_dvec3()).length_squared() == 0.0
-                || (b - a).cross(c - a).length_squared() == 0.0
-            {
-                return Err("可编辑网格三角形在当前坐标精度下退化".into());
-            }
-            let [a, b, c] = triangle.map(|index| points[index] - reference);
-            volume += a.dot(b.cross(c));
+            validate_triangle(triangle, &points, &render_points)?;
             triangles.push(triangle);
             surface.push((face_index, triangle));
             Ok(())
         })?;
     }
     face_starts.push(triangles.len());
-    if !open_surface && volume <= 1.0 {
-        return Err("可编辑网格闭壳体积退化或整体翻面".into());
-    }
-    let spatial = TriangleIndex::build(&triangles, &points, true)?;
+    let spatial = TriangleIndex::build(&triangles, &points);
     Ok(DerivedMesh { edges, edge_faces, triangles, surface, face_starts, points, bounds, spatial })
 }
 
-type LocalPoints = (Vec<DVec3>, Vec<bevy::math::Vec3>, ([i32; 3], [i32; 3]));
+fn point_coordinates(point: [i32; 3]) -> Result<(DVec3, Vec3), String> {
+    if point.iter().any(|value| !(-20_000_000..=20_000_000).contains(value)) {
+        return Err("可编辑网格顶点必须位于本地各轴±10000米范围内".into());
+    }
+    Ok((DVec3::from_array(point.map(f64::from)), Vec3::from_array(point.map(|v| v as f32 * 0.0005))))
+}
+
+fn validate_triangle(triangle: [usize; 3], points: &[DVec3], render_points: &[Vec3]) -> Result<(), String> {
+    let [a, b, c] = triangle.map(|index| points[index]);
+    if (b - a).cross(c - a).length_squared() < 0.5 {
+        return Err("可编辑网格不能包含退化三角形".into());
+    }
+    let [a, b, c] = triangle.map(|index| render_points[index]);
+    if (b.as_dvec3() - a.as_dvec3()).cross(c.as_dvec3() - a.as_dvec3()).length_squared() == 0.0
+        || (b - a).cross(c - a).length_squared() == 0.0
+    {
+        return Err("可编辑网格三角形在当前坐标精度下退化".into());
+    }
+    Ok(())
+}
+
+const DUPLICATE_POINT: &str = "可编辑网格顶点重合或在当前坐标精度下塌缩";
+
+/// 固定八点配方在场景校验时直接使用栈数组，无需为每个对象重建邻接和拾取索引。
+pub(crate) fn validate_cuboid(vertices: &[[i32; 3]; 8]) -> Result<(), String> {
+    let mut points = [DVec3::ZERO; 8];
+    let mut render_points = [Vec3::ZERO; 8];
+    for (i, &point) in vertices.iter().enumerate() {
+        let (local, render) = point_coordinates(point)?;
+        if render_points[..i].contains(&render) { return Err(DUPLICATE_POINT.into()); }
+        points[i] = local;
+        render_points[i] = render;
+    }
+    for triangle in crate::EDITABLE_CUBOID_TRIANGLES {
+        validate_triangle(triangle, &points, &render_points)?;
+    }
+    Ok(())
+}
+
+type LocalPoints = (Vec<DVec3>, Vec<Vec3>, ([i32; 3], [i32; 3]));
 
 fn points(vertices: &[[i32; 3]]) -> Result<LocalPoints, String> {
-    let mut seen = HashSet::with_capacity(vertices.len());
     let mut seen_render = HashSet::with_capacity(vertices.len());
     let mut points = Vec::with_capacity(vertices.len());
     let mut render_points = Vec::with_capacity(vertices.len());
     let [mut min, mut max] = [vertices[0]; 2];
     for &point in vertices {
-        if point.iter().any(|value| !(-20_000_000..=20_000_000).contains(value)) {
-            return Err("可编辑网格顶点必须位于本地各轴±10000米范围内".into());
-        }
-        let render = point.map(|value| value as f32 * 0.0005);
-        if !seen.insert(point) || !seen_render.insert(render.map(f32::to_bits)) {
-            return Err("可编辑网格顶点重合或在当前坐标精度下塌缩".into());
+        let (local, render) = point_coordinates(point)?;
+        // 相同的整数坐标一定映射到相同的渲染坐标，这里同时检查量化后重合的不同点。
+        if !seen_render.insert(render.to_array().map(f32::to_bits)) {
+            return Err(DUPLICATE_POINT.into());
         }
         min = std::array::from_fn(|i| min[i].min(point[i]));
         max = std::array::from_fn(|i| max[i].max(point[i]));
-        points.push(DVec3::from_array(point.map(f64::from)));
-        render_points.push(bevy::math::Vec3::from_array(render));
+        points.push(local);
+        render_points.push(render);
     }
     Ok((points, render_points, (min, max)))
 }
