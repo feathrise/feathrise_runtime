@@ -20,7 +20,7 @@ pub use builtin::{ATTRIBUTE_AUTHORING_WIRE, BuiltinVisualPrepared, builtin_place
 mod resources; // 热更新脏状态、候选事务与公开诊断。
 #[cfg(feature = "runtime_test_support")]
 pub(crate) mod runtime_test_support; // 下游回归只构造真实共享门，不放宽生产候选生命周期入口。
-mod settlement; // World实例与整网格赋水必须联合就绪后才结算候选。
+mod settlement; // World实例与碰撞必须联合就绪后才结算候选。
 mod source_grounding; // GLB 源节点按各场景各引用的真实地表准备初始姿态。
 pub(crate) use source_grounding::waits_for_source_ground;
 pub(crate) mod source_mesh_properties;
@@ -49,7 +49,6 @@ pub(crate) fn suspend_terrain_collider(commands: &mut Commands, root: Entity) {
         .try_remove::<terrain_collision::TerrainColliderProxy>();
 }
 
-use crate::shared::large_scene::DynamicWaterMeshOverrideSystems; // 候选结算必须显式等待本帧单根赋水处理完成。
 use crate::shared::world_asset_lifecycle::{
     WorldAssetLifecycleSystems, install_world_asset_lifecycle,
 }; // Scene事件先于SpawnScene推进epoch并按固定根预算撤销旧信用。
@@ -57,11 +56,10 @@ use avian3d::prelude::{
     ColliderConstructor, ColliderConstructorHierarchy, RigidBody, TrimeshFlags,
 }; // 建筑Scene0与直接primitive共用真实网格静态碰撞配置。
 use bevy::prelude::*;
-pub(crate) use components::ScenePlacementProgressPulse; // 水体增量调度器只通过根定向脉冲汇报真实推进。
 pub use components::{
-    ScenePlacementInstance, ScenePlacementPrimitiveVisual, ScenePlacementWaterEvidence,
+    ScenePlacementInstance, ScenePlacementPrimitiveVisual,
     PlacementPendingInstance,
-}; // F12与保存门读取不可变根证据，直接primitive公开窄可视标记，非空水标记限制等待帧查询。
+}; // F12与保存门读取不可变根证据，直接primitive公开窄可视标记。
 pub(crate) use resources::ScenePlacementRuntimeState; // 共享资产生命周期域只更新当前隐藏候选的Scene epoch门。
 pub use resources::{
     ScenePlacementGateEpoch, ScenePlacementGateTicket, ScenePlacementRebuildRequest,
@@ -170,15 +168,14 @@ impl Plugin for ScenePlacementDataPlugin {
             .add_observer(settlement::cancel_removed_candidate_world_asset) // 根真实移除时O(1)取消阻断与待结算席位。
             .add_observer(settlement::queue_inserted_placement_world_ready) // World完成门只定向入队，不扫描全部候选。
             .add_observer(settlement::queue_inserted_placement_grounding_ready)
-            .add_observer(settlement::queue_inserted_placement_water_status) // 水状态整组件写入与World门在队列中合并。
-            .add_observer(settlement::queue_inserted_placement_collision_ready) // 建筑碰撞Ready与World/水体使用同一候选身份。
+            .add_observer(settlement::queue_inserted_placement_collision_ready) // 建筑碰撞Ready与World使用同一候选身份。
             .add_observer(settlement::invalidate_candidate_world_asset_epoch) // 资产级全局门之后按精确根撤销旧WorldReady。
             .add_resident_systems(Update, systems::observe_placement_scene_scope) // 无条件撤销离图批次身份，不能依赖玩法run condition或DespawnOnExit递归回收。
             .configure_sets(
                 Update,
                 crate::scenes::dynamic_scene::TerrainTopologySystems::Collect
                     .after(settlement::process_pending_placement_settlements),
-            ) // World/水/碰撞授信与撤销先结算，随后才有权启动开洞。
+            ) // World/碰撞授信与撤销先结算，随后才有权启动开洞。
             .add_resident_systems(
                 Update,
                 (
@@ -188,8 +185,7 @@ impl Plugin for ScenePlacementDataPlugin {
                         .after(WorldAssetLifecycleSystems::CollectEvents),
                     settlement::process_pending_placement_settlements
                         .after(systems::observe_placement_data_events)
-                        .after(WorldAssetLifecycleSystems::InvalidateRoots)
-                        .after(DynamicWaterMeshOverrideSystems::ProcessPending), // 单根赋水处理命令落地后再判断候选能否原子采用。
+                        .after(WorldAssetLifecycleSystems::InvalidateRoots),
                     systems::rebuild_data_driven_placements
                         .after(crate::scenes::dynamic_scene::TerrainTopologySystems::Publish)
                         .after(settlement::process_pending_placement_settlements),

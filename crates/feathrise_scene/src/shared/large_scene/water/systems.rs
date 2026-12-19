@@ -1,17 +1,15 @@
-//! 正式大场景GLB水面的GPU材质初始化与固定参数同步系统。
-//! 【功能设计】初始化只克隆一次静止网格补齐顶点颜色；逐帧不访问Assets<Mesh>，只维护玩家接触并上传八槽统一事件波。
+//! 大场景水面的玩家接触与 GPU 材质同步。
+//! 只上传固定八槽事件波，逐帧不访问 Assets<Mesh>。
 
-use bevy::{
-    prelude::*,             // Observer、Query、Assets、Mesh与变换等ECS类型。
-}; // 完成Bevy类型导入。
+use bevy::prelude::*;
 use crate::{SceneRuntimeObserver, WaterInteractionSource}; // 查询唯一玩家的世界位置与Tnua实际起跳序号。
 
 use crate::scenes::dynamic_scene::{ClipmapWaterMaterial, ClipmapWaterSurface}; // Clipmap静水共用玩家八槽状态，但使用专用高度/R8材质。
 
-use super::components::{DynamicWaterCpuInteraction, DynamicWaterSurface}; // CPU查询只包含可互动水面，纯视觉整网格水由GPU全局时间驱动。
+use super::components::{DynamicWaterCpuInteraction, DynamicWaterSurface}; // CPU查询只包含可互动水面，纯视觉瀑布由 GPU 全局时间驱动。
 use super::material::{
     DynamicWaterMaterial,          // 查询并更新具体GPU水面扩展材质资产。
-    update_dynamic_water_material, // 每帧只推进固定384字节当前与历史参数。
+    update_dynamic_water_material, // 每帧只推进当前与历史参数。
 }; // 完成GPU水面材质入口导入。
 use super::ripple::update_player_ripples; // CPU只推进接触状态与八槽统一玩家事件波。
 
@@ -34,7 +32,7 @@ pub(super) fn update_dynamic_water_surfaces(
         (
             With<DynamicWaterCpuInteraction>,
             Without<ClipmapWaterSurface>,
-        ), // 纯视觉整网格水/瀑布不进入逐帧循环，Clipmap由世界坐标专用查询处理。
+        ), // 纯视觉瀑布不进入逐帧循环，Clipmap由世界坐标专用查询处理。
     >,
     mut clipmap_water_surfaces: Query<
         (
@@ -47,7 +45,7 @@ pub(super) fn update_dynamic_water_surfaces(
         ),
         With<DynamicWaterCpuInteraction>,
     >,
-    mut materials: ResMut<Assets<DynamicWaterMaterial>>, // 每张水面每帧只覆盖固定384字节材质参数。
+    mut materials: ResMut<Assets<DynamicWaterMaterial>>, // 每张水面每帧只覆盖固定大小的材质参数。
     mut clipmap_materials: Option<ResMut<Assets<ClipmapWaterMaterial>>>, // 不安装动态场景插件的独立GLB场景可缺失。
     mut splash_target: ResMut<super::splash::SplashWaterTarget>, // 当前帧唯一脚下互动水体身份。
     rain_mask_cache: Option<Res<super::rain_mask::RainMaskCache>>, // 复用当前水材质遍历定位已存在高度图材质。
@@ -127,7 +125,7 @@ pub(super) fn update_dynamic_water_surfaces(
 
     let Some(clipmap_materials) = clipmap_materials.as_deref_mut() else {
         return;
-    }; // 共享水插件可独立用于旧GLB/HN场景，不能强制要求Clipmap材质插件。
+    }; // 共享水插件可独立用于无环带场景，不能强制要求Clipmap材质插件。
     for (entity, surface, material_handle, visibility, inherited, mut water_surface) in
         &mut clipmap_water_surfaces
     {

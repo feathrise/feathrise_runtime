@@ -1,4 +1,4 @@
-//! 显式摆放World实例与整网格水体接管的联合就绪门。
+//! 显式摆放World实例与碰撞的联合就绪门。
 //!
 //! 【功能设计】`WorldInstanceReady`上的多个observer不依赖注册顺序；生命周期observer
 //! 只把真正变化的根写入固定容量去重FIFO，Update再按固定预算读取同帧最终组件值。
@@ -9,7 +9,6 @@ use bevy::prelude::*; // 实体观察、查询、命令与资源更新共用Bevy
 use bevy::world_serialization::{WorldAssetRoot, WorldInstance, WorldInstanceReady}; // 资产根换代与实例完成共同提供定向生命周期事件。
 use feathrise_scene_content::ScenePlacementAssetTarget; // 直接primitive碰撞完成后无需等待World门。
 
-use crate::shared::large_scene::DynamicWaterMeshOverrideStatus; // 水体接管是候选原子采用的显式必要条件。
 use crate::{SubsceneInstance, scenes::dynamic_scene::SubsceneRetiring};
 use crate::shared::world_asset_lifecycle::{
     WorldAssetLifecycleIndex, WorldAssetRootEpochInvalidated,
@@ -25,9 +24,9 @@ use super::resources::{
     PlacementWorldAssetInvalidations,
 }; // 固定容量FIFO消除稳定帧全原型扫描，换代票据阻断旧Ready回流。
 use super::resources::{ScenePlacementRuntimeState, ScenePlacementRuntimeStatus}; // 联合门按根撤销或登记当前候选Ready信用。
-use super::systems::fail_revision; // 任一赋水失败都复用整份修订失败和旧根保留语义。
+use super::systems::fail_revision;
 
-/// 每帧最多结算的定向根数；与候选生成预算一致，普通无水根不会积压。
+/// 每帧最多结算的定向根数；与候选生成预算一致，普通根不会积压。
 const PLACEMENT_SETTLEMENT_BUDGET_PER_FRAME: usize = 128;
 
 /// 撤销当前候选根上一次World实例化的Ready信用。
@@ -48,7 +47,7 @@ fn invalidate_candidate_root_readiness(
     true // 返回该事件确实属于当前候选。
 } // 结束候选根Ready信用撤销。
 
-/// 水体单根增量准备只在真实推进时定向触发；旧候选脉冲不能给当前保存门续命。
+/// 来源贴地增量准备只在真实推进时定向触发；旧候选脉冲不能给当前保存门续命。
 pub(crate) fn on_placement_progress(
     pulse: On<ScenePlacementProgressPulse>, // EntityEvent只唤醒所属根观察器，不分配全局消息队列。
     context: feathrise_scene_core::residency::EntitySceneScope, // 迟到完成按实体归属路由，拒绝写入父图或其他副本。
@@ -154,7 +153,7 @@ pub(super) fn on_placement_instance_ready(
     mut asset_index: ResMut<WorldAssetLifecycleIndex>, // Ready同步授予当前资产epoch，不等待根失效扫尾。
     mut state: InstanceResMut<ScenePlacementRuntimeState>,       // observer同步撤销该根旧Ready信用。
     mut status: InstanceResMut<ScenePlacementRuntimeStatus>,     // 新实例完成是候选真实推进而非稳定轮询。
-    mut commands: Commands, // 延迟写入门标记，避免与水体observer产生查询冲突。
+    mut commands: Commands, // 延迟写入门标记。
 ) {
     let instance_scope = context.instance(ready.entity);
     let Some(invalidations) = invalidations.for_instance_mut(instance_scope) else { return; };
@@ -180,13 +179,13 @@ pub(super) fn on_placement_instance_ready(
     let epoch = asset_index.mark_world_ready(ready.entity, world_asset.0.id());
     commands
         .entity(ready.entity)
-        .insert(PlacementWorldInstanceReady(epoch)); // 下一Update只接受同一资产epoch的最终水状态。
+        .insert(PlacementWorldInstanceReady(epoch)); // 下一Update只接受同一资产epoch的碰撞结果。
     status.advance_progress(); // 当前候选取得了新的World实例完成证据。
 } // 结束World实例完成观察。
 
 /// 把当前修订的变化根加入去重 FIFO，由结算系统分帧消费。
 fn queue_candidate_settlement(
-    entity: Entity,                             // 只定位发生World/水状态变化的精确根。
+    entity: Entity,                             // 只定位发生World/碰撞状态变化的精确根。
     pending: &PlacementPendingRevision,         // 入队前核对当前候选修订。
     settlements: &mut PlacementSettlementQueue, // 同根事件风暴只保留一个双向FIFO席位。
     state: &ScenePlacementRuntimeState,
@@ -387,7 +386,7 @@ pub(super) fn invalidate_candidate_world_asset_epoch(
             .entity(invalidated.entity)
             .try_insert(PlacementWorldInstanceReady(invalidated.epoch));
         status.advance_progress();
-        return; // 积压期新Ready或debounce抑制后的旧Scene恢复信用，统一重新走联合水状态结算。
+        return; // 积压期新Ready或debounce抑制后的旧Scene恢复信用，统一重新走联合结算。
     }
     if !invalidate_candidate_root_readiness(state, invalidated.entity, pending) {
         return;
@@ -399,7 +398,7 @@ pub(super) fn invalidate_candidate_world_asset_epoch(
     status.advance_progress();
 }
 
-/// World完成门落地时只定向唤醒该根，不立即读取可能尚未落地的水体状态命令。
+/// World完成门落地时只定向唤醒该根，不立即读取可能尚未落地的碰撞命令。
 pub(super) fn queue_inserted_placement_world_ready(
     insert: On<Insert<PlacementWorldInstanceReady>>, // 首次Add和同根重写都统一触发Insert。
     context: feathrise_scene_core::residency::EntitySceneScope, // 迟到完成按实体归属路由，拒绝写入父图或其他副本。
@@ -413,7 +412,7 @@ pub(super) fn queue_inserted_placement_world_ready(
     let Ok(pending) = roots.get(insert.entity) else {
         return; // 已采用、退役或非placement实体不进入队列。
     };
-    queue_candidate_settlement(insert.entity, pending, settlements, state); // 调度到 Update 读取同帧最终水状态。
+    queue_candidate_settlement(insert.entity, pending, settlements, state); // 调度到 Update 读取同帧最终状态。
 }
 
 /// 等节点姿态传播完，再为同一候选根恢复联合就绪检查。
@@ -432,30 +431,7 @@ pub(super) fn queue_inserted_placement_grounding_ready(
     }
 }
 
-/// 水体Pending/Ready/Failed整组件写入时只唤醒已经取得World完成门的候选根。
-pub(super) fn queue_inserted_placement_water_status(
-    insert: On<Insert<DynamicWaterMeshOverrideStatus>>, // runtime每次状态发布都使用整组件insert。
-    context: feathrise_scene_core::residency::EntitySceneScope, // 迟到完成按实体归属路由，拒绝写入父图或其他副本。
-    roots: Query<
-        &PlacementPendingRevision,
-        (
-            With<PlacementPendingInstance>,
-            With<PlacementWorldInstanceReady>,
-        ),
-    >, // World尚未ready时由后续门Insert负责入队，不保存无效中间事件。
-    mut settlements: InstanceResMut<PlacementSettlementQueue>,  // 同根多次状态写入只占一个席位。
-    state: InstanceRes<ScenePlacementRuntimeState>,
-) {
-    let instance_scope = context.instance(insert.entity);
-    let Some(settlements) = settlements.for_instance_mut(instance_scope) else { return; };
-    let Some(state) = state.for_instance(instance_scope) else { return; };
-    let Ok(pending) = roots.get(insert.entity) else {
-        return; // 普通正式根、F12预览或尚未World ready根不属于候选结算。
-    };
-    queue_candidate_settlement(insert.entity, pending, settlements, state); // 结算系统读取本帧最终水状态。
-}
-
-/// 仅在World实例和该根的整批赋水都成功后，按固定预算结算定向候选实例。
+/// World实例、贴地和碰撞就绪后，按固定预算结算定向候选实例。
 pub(super) fn process_pending_placement_settlements(
     mut commands: Commands, // Ready后只消费world-ready一次性标记，pending保留到整批采用。
     mut settlements: InstanceResMut<PlacementSettlementQueue>, // 稳定空帧不建立任何全根Query迭代器。
@@ -463,7 +439,6 @@ pub(super) fn process_pending_placement_settlements(
         (
             &PlacementPendingRevision,       // 核对它仍属于当前代次和修订。
             &ScenePlacementInstance,           // 建筑根额外要求碰撞层级Ready。
-            &DynamicWaterMeshOverrideStatus, // 空覆盖也必须由水体observer明确证明Ready。
             &PlacementWorldInstanceReady,    // 同InstanceId热重载必须核对当前资产epoch。
             Option<&PlacementBuildingCollisionGeneration>, // 建筑Scene热更与碰撞各自推进同一根代次。
             Option<&PlacementBuildingCollisionReady>,      // 普通根为None仍沿用既有就绪语义。
@@ -476,10 +451,10 @@ pub(super) fn process_pending_placement_settlements(
             With<PlacementWorldInstanceReady>,
             With<PlacementPendingInstance>,
         ),
-    >, // 层级未完整生成时绝不读取水体结果。
+    >, // 层级未完整生成时绝不读取碰撞结果。
     asset_index: Res<WorldAssetLifecycleIndex>, // O(1)拒绝尚未由新WorldReady追平的旧门标记。
     mut state: InstanceResMut<ScenePlacementRuntimeState>, // 按Entity登记或撤销唯一隐藏候选的Ready信用。
-    mut status: InstanceResMut<ScenePlacementRuntimeStatus>, // 赋水失败时发布可见诊断并保留旧完整根。
+    mut status: InstanceResMut<ScenePlacementRuntimeStatus>, // 记录当前候选的就绪进度。
 ) {
     for _ in 0..PLACEMENT_SETTLEMENT_BUDGET_PER_FRAME {
         let Some(entity) = settlements.pop_front() else {
@@ -488,7 +463,6 @@ pub(super) fn process_pending_placement_settlements(
         let Ok((
             pending,
             instance,
-            water_status,
             world_ready,
             collision_generation,
             collision_ready,
@@ -516,7 +490,7 @@ pub(super) fn process_pending_placement_settlements(
                     generation.world_ready > 0 && ready.0 == generation.world_ready
                 });
         if (instance.is_building() || async_shape) && !collision_matches_world {
-            continue; // World或水体先完成、或热更新后仍是旧碰撞时继续等Avian。
+            continue; // World先完成、或热更新后仍是旧碰撞时继续等Avian。
         }
         let epoch_is_current = world_asset.is_none_or(|world_asset| {
             asset_index.request_epoch_is_current(entity, world_asset.0.id(), world_ready.0)
@@ -531,25 +505,6 @@ pub(super) fn process_pending_placement_settlements(
                 .remove::<PlacementWorldInstanceReady>();
             continue; // 资产事件已先推进epoch，旧Status::Ready也不能重新授信。
         }
-        if let Some(detail) = water_status.failure_detail() {
-            let staging = state.staging.as_mut().expect("上方已确认候选存在");
-            if staging.ready_roots.remove(&entity) {
-                staging.eligibility_epoch = staging.eligibility_epoch.wrapping_add(1); // Failed撤销信用时同步废弃在途复验。
-            }
-            fail_revision(
-                &mut state,                                      // 失败状态停止当前候选的继续采用。
-                &mut status, // F3/F12可读取精确的网格匹配或属性错误。
-                format!("显式实例整网格水体接管失败：{detail}"), // 不丢失水体模块提供的具体节点诊断。
-            ); // 完成整份修订失败发布。
-            return; // 一个实例失败即足以拒绝整个隐藏候选。
-        } // 完成赋水失败门。
-        if !water_status.is_ready() {
-            let staging = state.staging.as_mut().expect("上方已确认候选存在");
-            if staging.ready_roots.remove(&entity) {
-                staging.eligibility_epoch = staging.eligibility_epoch.wrapping_add(1); // Pending仅在真实撤销时换epoch，稳定等待帧不反复重置。
-            }
-            continue; // Pending根继续等待后续帧，绝不因队列积压提前采用。
-        } // 完成赋水就绪检查。
         commands
             .entity(entity) // 本次World实例联合门已消费，根修订身份仍持续存在。
             .remove::<PlacementWorldInstanceReady>(); // 后续热更只能由新`WorldInstanceReady`重新打开门。

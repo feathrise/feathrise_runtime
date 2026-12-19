@@ -45,7 +45,7 @@ fn set_pending(app: &mut App, density: u8, revision: u32) {
         densities: [(layer.id.clone(), handle.clone())].into(),
         nonzero_layers: if density == 0 { Default::default() } else { [layer.id.clone()].into() },
         definition: SceneVegetationAsset {
-            model_surfaces: Vec::new().into(), schema_version: feathrise_scene_content::SCENE_SCHEMA_VERSION, scene_id: manifest.id.clone(),
+            schema_version: feathrise_scene_content::SCENE_SCHEMA_VERSION, scene_id: manifest.id.clone(),
             layers: vec![layer], authoring: None },
     };
     let pending = super::super::helpers::load_pending_assets(app.world().resource::<AssetServer>(),

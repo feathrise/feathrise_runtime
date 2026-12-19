@@ -7,10 +7,9 @@ use bevy::asset::{AssetId, uuid::Uuid}; // 测试生成不依赖AssetServer的�
 use bevy::prelude::*; // Rect、Handle与App测试世界。
 use bevy::world_serialization::WorldAsset; // 规划与轮询的正式Scene资产类型。
 use feathrise_scene_content::{
-    BuildingPresetRegistry, MAX_SCENE_PLACEMENT_WATER_SURFACES_PER_PLACEMENT, SceneId,
-    SceneManifestAsset, ScenePlacementAssetTarget, ScenePlacementRecord, ScenePlacementWaterKind,
-    ScenePlacementWaterSurface, ScenePlacementsAsset, ResolvedBuildingPresetCatalog,
-}; // 构造合法普通记录和最大单根水体记录。
+    BuildingPresetRegistry, SceneId, SceneManifestAsset, ScenePlacementAssetTarget,
+    ScenePlacementRecord, ScenePlacementsAsset, ResolvedBuildingPresetCatalog,
+};
 
 use super::super::{loading, planning, retirement}; // 直接验证三个私有阶段的预算和取消边界。
 use crate::BuildingVegetationClearanceState;
@@ -55,7 +54,6 @@ fn record(index: usize) -> ScenePlacementRecord {
         terrain_offset: 0.0,        // 固定高度不携带离地偏移。
         yaw_degrees: 0.0,           // 零旋转是有限合法作者值。
         scale: [1.0, 1.0, 1.0],     // 单位缩放处于正式闭区间。
-        water_surfaces: Vec::new(), // 普通规模测试不消耗水体预算。
     }
 }
 
@@ -149,18 +147,6 @@ fn volume_stream_carrier_is_validated_without_loading_scene_or_cutting_author_bb
     );
 }
 
-/// 为同一placement构造一个唯一且完整合法的水体绑定。
-fn water_surface(index: usize) -> ScenePlacementWaterSurface {
-    ScenePlacementWaterSurface {
-        mesh_index: index as u32, // 索引只作诊断，不承担最终唯一性。
-        node_path: vec!["场景根".to_owned(), format!("水面对象_{index}")], // 节点路径为每项建立唯一作者身份。
-        mesh_name: format!("水面网格_{index}"), // 网格名与路径共同匹配Blender对象。
-        kind: ScenePlacementWaterKind::Sloped,    // 类别不影响规划预算。
-        flow_speed: 1.0,                        // 一米每秒处于公开合法范围。
-        height_offset: 0.0,                     // 零偏移保留Blender原高程。
-    }
-}
-
 /// 构造一项已经完成校验、等待候选生成的强句柄计划。
 fn pending_plan(index: usize) -> PendingPlacementPlan {
     PendingPlacementPlan {
@@ -201,10 +187,7 @@ fn eight_thousand_records_are_planned_across_frames_with_fixed_budgets() {
         let advance =
             planning::advance_planning(&mut work, &document, &building_registry, &mut load)
                 .expect("全部测试记录都应合法");
-        assert!(advance.records_started <= planning::PLACEMENT_PLAN_RECORD_BUDGET_PER_FRAME); // 任何一帧都不能启动超额记录。
-        assert!(
-            advance.water_surfaces_validated <= planning::PLACEMENT_PLAN_WATER_BUDGET_PER_FRAME
-        ); // 独立水体预算在普通记录文档中保持零。
+        assert!(advance.records_completed <= planning::PLACEMENT_PLAN_RECORD_BUDGET_PER_FRAME);
         frames += 1; // 本轮更新帧已完成。
         if advance.complete {
             break; // 只在完整前缀达到文档尾部时退出。
@@ -222,90 +205,31 @@ fn eight_thousand_records_are_planned_across_frames_with_fixed_budgets() {
 }
 
 #[test]
-fn water_bindings_use_a_budget_independent_from_record_count() {
-    let scene_id = SceneId::parse("MAP-placement-water-budget").expect("测试场景ID合法"); // 文档和规划身份一致。
-    let mut placements = Vec::new(); // 四条记录各自命中单根六十四项上限。
-    for index in 0..4 {
-        let mut placement = record(index); // 复用合法基础变换和路径。
-        placement.water_surfaces = (0..MAX_SCENE_PLACEMENT_WATER_SURFACES_PER_PLACEMENT)
-            .map(|surface| water_surface(index * 100 + surface))
-            .collect(); // 每根内部身份唯一，全图精确二百五十六项。
-        placements.push(placement); // 文档顺序稳定。
-    }
-    let document = ScenePlacementsAsset {
-        schema_version: feathrise_scene_content::SCENE_SCHEMA_VERSION,      // 测试不依赖schema分支。
-        scene_id: scene_id.clone(), // 文档场景身份合法。
-        placements,             // 四个最大含水根。
-    };
-    let mut work = planning::begin_planning(
-        1,                                                         // 测试代次。
-        1,                                                         // 测试修订。
-        scene_id,                                                    // 冻结场景ID。
-        1,                                                         // 测试目录修订。
-        TEST_BUILDING_PRESET_REVISION,                             // 冻结同一建筑目录修订。
-        asset_id::<SceneManifestAsset>(11),                          // 测试清单ID。
-        asset_id::<ScenePlacementsAsset>(12),                        // 测试摆放ID。
-        Rect::from_corners(Vec2::splat(-10.0), Vec2::splat(10.0)), // 全部原点合法。
-        document.placements.len(),                                 // 冻结四条记录。
-    );
-    let building_registry = empty_building_registry(); // 水体预算测试不声明建筑条目。
-    let mut load = |_record: &ScenePlacementRecord| Handle::<WorldAsset>::default(); // 本测试只验证水体游标。
-
-    for expected_completed in 1..=4 {
-        let advance =
-            planning::advance_planning(&mut work, &document, &building_registry, &mut load)
-                .expect("二百五十六项精确位于全图上限");
-        assert_eq!(
-            advance.water_surfaces_validated,
-            planning::PLACEMENT_PLAN_WATER_BUDGET_PER_FRAME,
-        ); // 每帧精确消耗六十四项，不会因记录预算较大而全扫。
-        assert_eq!(work.next_record, expected_completed); // 每帧只有一个最大含水根完成。
-    }
-    assert_eq!(work.plans.len(), 4); // 四帧后才得到完整文档计划。
-}
-
-#[test]
-fn mesh_lod_policy_enters_complete_plan_and_mid_record_policy_change_rejects_partial_source() {
+fn mesh_lod_policy_and_collision_layer_enter_the_complete_plan() {
     let layer = feathrise_scene_content::CollisionLayerId(5);
-    for (change_policy, change_layer) in [(false,false), (true,false), (false,true)] {
-        let map = SceneId::parse("MAP-lod-plan").unwrap();
-        let policy = feathrise_scene_content::MeshLodPolicy {
-            display: feathrise_scene_content::MeshLodMode::Override(feathrise_scene_content::MeshDisplayLodSettings { max_error_pixels: 0.5, ..Default::default() }),
-            collision: feathrise_scene_content::MeshLodMode::Disabled,
-        };
-        let mut first = record(0);
-        first.mesh_lod = Some(policy);
-        first.collision_layer = layer;
-        first.water_surfaces = (0..32).map(water_surface).collect();
-        let mut second = record(1);
-        second.mesh_lod = Some(policy);
-        second.collision_layer = layer;
-        second.water_surfaces = (0..64).map(|index| water_surface(100 + index)).collect();
-        let mut document = ScenePlacementsAsset { schema_version: feathrise_scene_content::SCENE_SCHEMA_VERSION, scene_id: map.clone(), placements: vec![first, second] };
-        let mut work = planning::begin_planning(1, 1, map, 1, TEST_BUILDING_PRESET_REVISION,
-            asset_id::<SceneManifestAsset>(71), asset_id::<ScenePlacementsAsset>(72),
-            Rect::from_corners(Vec2::splat(-10.0), Vec2::splat(10.0)), document.placements.len());
-        let registry = empty_building_registry();
-        let mut load = |value: &ScenePlacementRecord| {
-            assert_eq!(value.mesh_lod, Some(policy));
-            assert_eq!(value.collision_layer, layer);
-            Handle::<WorldAsset>::default()
-        };
-        let first_frame = planning::advance_planning(&mut work, &document, &registry, &mut load).unwrap();
-        assert!(!first_frame.complete);
-        assert_eq!(work.plans.len(), 1);
-        assert_eq!(work.plans[0].record.mesh_lod, Some(policy));
-        if change_policy { document.placements[1].mesh_lod = None; }
-        if change_layer { document.placements[1].collision_layer = Default::default(); }
-        let second_frame = planning::advance_planning(&mut work, &document, &registry, &mut load);
-        if change_policy || change_layer {
-            assert!(second_frame.unwrap_err().contains("换代"));
-        } else {
-            assert!(second_frame.unwrap().complete);
-            let (prepared, _) = planning::finish_planning(work);
-            assert!(prepared.plans.iter().all(|plan| plan.record.mesh_lod == Some(policy)));
-        }
-    }
+    let map = SceneId::parse("MAP-lod-plan").unwrap();
+    let policy = feathrise_scene_content::MeshLodPolicy {
+        display: feathrise_scene_content::MeshLodMode::Override(feathrise_scene_content::MeshDisplayLodSettings { max_error_pixels: 0.5, ..Default::default() }),
+        collision: feathrise_scene_content::MeshLodMode::Disabled,
+    };
+    let mut first = record(0);
+    first.mesh_lod = Some(policy);
+    first.collision_layer = layer;
+    let document = ScenePlacementsAsset { schema_version: feathrise_scene_content::SCENE_SCHEMA_VERSION, scene_id: map.clone(), placements: vec![first] };
+    let mut work = planning::begin_planning(1, 1, map, 1, TEST_BUILDING_PRESET_REVISION,
+        asset_id::<SceneManifestAsset>(71), asset_id::<ScenePlacementsAsset>(72),
+        Rect::from_corners(Vec2::splat(-10.0), Vec2::splat(10.0)), document.placements.len());
+    let registry = empty_building_registry();
+    let mut load = |value: &ScenePlacementRecord| {
+        assert_eq!(value.mesh_lod, Some(policy));
+        assert_eq!(value.collision_layer, layer);
+        Handle::<WorldAsset>::default()
+    };
+    assert!(planning::advance_planning(&mut work, &document, &registry, &mut load).unwrap().complete);
+    let (prepared, _) = planning::finish_planning(work);
+    assert_eq!(prepared.plans.len(), 1);
+    assert_eq!(prepared.plans[0].record.mesh_lod, Some(policy));
+    assert_eq!(prepared.plans[0].record.collision_layer, layer);
 }
 
 #[test]
@@ -558,60 +482,15 @@ fn adopted_large_candidate_moves_plans_and_ids_into_the_same_retirement_slot() {
 }
 
 #[test]
-fn nested_water_paths_cannot_hide_inside_one_top_level_plan_drop() {
-    let scene_id = SceneId::parse("MAP-placement-retire-water-paths").expect("测试场景ID合法"); // 构造一个最大单根水绑定计划。
-    let mut plan = pending_plan(0); // 从普通合法计划添加嵌套水路径。
-    plan.record.water_surfaces = (0..MAX_SCENE_PLACEMENT_WATER_SURFACES_PER_PLACEMENT)
-        .map(|surface| ScenePlacementWaterSurface {
-            mesh_index: surface as u32, // 诊断索引不影响退役身份。
-            node_path: (0..64).map(|segment| format!("p{segment}")).collect(), // 每个绑定命中六十四段路径深度上限。
-            mesh_name: format!("水面_{surface}"), // 每项保留独立有界网格名。
-            kind: ScenePlacementWaterKind::Sloped,  // 固定大小枚举在转游标时直接释放。
-            flow_speed: 1.0,                      // 固定大小数值不占字符串预算。
-            height_offset: 0.0,                   // 固定大小数值不占字符串预算。
-        })
-        .collect(); // 一个PendingPlacementPlan内部共有四千零九十六个路径段。
-    let pending = PendingPlacementRevision {
-        motion_clips: None,
-        terrain_holes: Default::default(),
-        terrain_patch_count: 0,
-        generation: 1,                                           // 测试候选身份。
-        revision: 1,                                             // 测试候选修订。
-        scene_id,                                                  // 测试场景身份。
-        building_preset_revision: TEST_BUILDING_PRESET_REVISION, // 候选目录身份随计划退役。
-        building_clearances: BuildingVegetationClearanceState::empty_regions(), // 本测试不包含建筑。
-        building_clearance_floor_heights: Default::default(),
-        plans: vec![plan], // 只有一个顶层计划，防止顶层数量掩盖嵌套工作。
-    };
-    let mut state = ScenePlacementRuntimeState::default(); // 构造即将采用的候选。
-    state.pending = Some(pending); // 强计划仍归当前候选。
-    retirement::retire_plan_data(&mut state); // 只转换为拥有型嵌套游标。
-    let advance =
-        retirement::advance_retired_plan(state.retired_plan.as_mut().expect("单计划已进入退役槽")); // 精确推进一个生产帧预算。
-    assert_eq!(
-        advance.path_segments,
-        retirement::PLACEMENT_PLAN_RETIRE_PATH_BUDGET_PER_FRAME,
-    ); // 单个计划也只能释放五百一十二段路径。
-    assert!(advance.water_surfaces <= retirement::PLACEMENT_PLAN_RETIRE_WATER_BUDGET_PER_FRAME); // 完整水绑定数量另受六十四项门限制。
-    assert_eq!(advance.top_level_items, 0); // 嵌套路径尚未清空时不能提前计为已释放计划。
-    assert!(state.retired_plan.is_some()); // 一个合法大计划必须跨帧继续，而不是在当前帧深析构。
-}
-
-#[test]
-fn nested_water_strings_obey_the_shared_byte_budget() {
-    let scene_id = SceneId::parse("MAP-placement-retire-string-bytes").expect("测试场景ID合法"); // 构造合法Unicode最坏字节密度路径。
-    let long_segment = "🀄".repeat(256); // 二百五十六字符精确占一千零二十四UTF-8字节。
-    let mut plan = pending_plan(0); // 单计划排除顶层数量预算影响。
-    plan.record.water_surfaces = (0..MAX_SCENE_PLACEMENT_WATER_SURFACES_PER_PLACEMENT)
-        .map(|surface| ScenePlacementWaterSurface {
-            mesh_index: surface as u32,               // 固定大小诊断索引。
-            node_path: vec![long_segment.clone(); 4], // 每项路径总字符数一千零二十四，仍处于正式上限。
-            mesh_name: format!("m{surface}"),         // 小网格名也计入同一字符串预算。
-            kind: ScenePlacementWaterKind::Sloped,      // 固定大小语义。
-            flow_speed: 1.0,                          // 固定大小流速。
-            height_offset: 0.0,                       // 固定大小高度。
-        })
-        .collect(); // 全部合法绑定合计远超单帧三十二KiB。
+fn plan_paths_and_ids_share_the_string_byte_budget() {
+    let scene_id = SceneId::parse("MAP-placement-retire-string-bytes").unwrap();
+    // 计划数低于每帧额度，确保仅字节预算能阻塞退役。
+    let plans = (0..32).map(|index| {
+        let mut plan = pending_plan(index);
+        plan.record.id = format!("{}{index}", "a".repeat(511));
+        plan.record.asset_path = format!("{}.glb", "面".repeat(1022));
+        plan
+    }).collect();
     let mut state = ScenePlacementRuntimeState::default(); // 构造采用终止边界。
     state.pending = Some(PendingPlacementRevision {
         motion_clips: None,
@@ -623,7 +502,7 @@ fn nested_water_strings_obey_the_shared_byte_budget() {
         building_preset_revision: TEST_BUILDING_PRESET_REVISION, // 候选目录身份随计划退役。
         building_clearances: BuildingVegetationClearanceState::empty_regions(), // 本测试不包含建筑。
         building_clearance_floor_heights: Default::default(),
-        plans: vec![plan], // 一个计划即可验证共享字节门。
+        plans,
     });
     retirement::retire_plan_data(&mut state); // 转成不析构内部字符串的游标。
     let advance = retirement::advance_retired_plan(
@@ -633,8 +512,7 @@ fn nested_water_strings_obey_the_shared_byte_budget() {
             .expect("长字符串计划已进入退役槽"),
     );
     assert!(advance.string_bytes <= retirement::PLACEMENT_PLAN_RETIRE_STRING_BYTES_PER_FRAME); // 多个普通合法字符串不能合计越过三十二KiB。
-    assert!(advance.path_segments < retirement::PLACEMENT_PLAN_RETIRE_PATH_BUDGET_PER_FRAME); // 本夹具应由字节门先于五百一十二段数量门阻塞。
-    assert_eq!(advance.top_level_items, 0); // 未清空嵌套字符串前顶层计划仍由退役槽持有。
+    assert!((1..32).contains(&advance.top_level_items));
 }
 
 #[test]

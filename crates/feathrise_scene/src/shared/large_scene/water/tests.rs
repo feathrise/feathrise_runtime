@@ -11,7 +11,6 @@ const WATER_VERTEX_SHADER_SOURCE: &str = include_str!("shaders/vertex.wesl"); //
 const WATER_PREPASS_SHADER_SOURCE: &str = include_str!("shaders/prepass.wesl"); // 锁定预通道与主通道共用同一uniform哨兵分支。
 const WATER_MATERIAL_SOURCE: &str = include_str!("material.rs"); // 锁定扩展材质必须选择新片元入口。
 const WATER_SHADER_REGISTRY_SOURCE: &str = include_str!("shaders.rs"); // 锁定内置Shader资产必须随插件登记。
-const LEGACY_WATER_SYSTEMS_SOURCE: &str = include_str!("systems.rs"); // 锁定旧GLB动态水的方向光阴影接收策略。
 const PAINTED_WATER_SPAWN_SOURCE: &str = include_str!("painted/spawn.rs"); // 锁定绘制水与GPU预热实体使用同一接影策略。
 
 #[test] // 水面生产WGSL必须通过当前Bevy所用同版本Naga的语法与语义校验。
@@ -84,10 +83,10 @@ fn ribbon_water_shader_keeps_visible_downstream_advection() {
     ); // 防止普通河、急流和瀑布再次退化成同一种平面水。
     assert!(
         WATER_FRAGMENT_SHADER_SOURCE.contains(
-            "let spline_ribbon_mode = encoded_ribbon_style >= -0.5 && encoded_ribbon_style <= 2.5;"
+            "let ribbon_mode = encoded_ribbon_style >= -0.5 && encoded_ribbon_style <= 2.5;"
         ), // 只有专用高位样式哨兵附近的UV1才能进入样条分支。
         "普通第二套UV不得被误判为样条水流数据",
-    ); // 防止带常规UV1的旧GLB水面被强制改色、加泡沫和扰动法线。
+    ); // 防止带常规UV1的水面被强制改色、加泡沫和扰动法线。
     assert!(
         WATER_SHADER_SOURCE.contains("const RIBBON_STYLE_SENTINEL: f32 = 16.0;"), // 顶点采样必须使用与Rust网格编码相同的高位值。
         "顶点Shader必须锁定样条UV1身份哨兵",
@@ -127,41 +126,8 @@ fn quantized_water_phase_is_continuous_across_global_time_wrap() {
     assert!(WATER_SHADER_SOURCE.contains("fn water_wrap_safe_phase_offset")); // 数值证明必须对应正式共享Shader helper。
 } // 结束每小时水动画相位连续性回归。
 
-#[test] // Blender整网格即使没有UV1也必须在顶点、预通道和片元三处共用UV0流场。
-fn whole_mesh_water_uses_uniform_style_sentinel_without_uv1() {
-    let normalized_fragment_shader = WATER_FRAGMENT_SHADER_SOURCE.replace("\r\n", "\n"); // Windows检出仍验证同一WGSL片段。
-    assert!(
-        WATER_SHADER_SOURCE.contains(
-            "let encoded_whole_mesh_style = surface_settings.y - RIBBON_STYLE_SENTINEL;",
-        ), // 顶点与预通道共用函数必须从uniform流向x槽解码整网格身份。
-        "公共水采样必须支持uniform整网格样式哨兵",
-    );
-    assert!(
-        WATER_SHADER_SOURCE.contains("let ribbon_mode = whole_mesh_mode || spline_ribbon_mode;"), // 整网格分支与旧样条分支共用已验证流场实现。
-        "uniform哨兵和旧UV1样条必须并列进入流场",
-    );
-    assert!(
-        WATER_SHADER_SOURCE.contains("spline_ribbon_mode && !whole_mesh_mode",), // 整网格即使原资产带普通UV1也只能使用uniform作者速度。
-        "整网格水不得误读原UV1.x为局部流速",
-    );
-    assert!(
-        WATER_FRAGMENT_SHADER_SOURCE.contains("var ribbon_mode = whole_mesh_mode;"), // 片元分支在UV1条件编译之外就可由uniform启用。
-        "整网格片元流场不得依赖VERTEX_UVS_B",
-    );
-    assert!(
-        normalized_fragment_shader.contains(
-            "dynamic_water_uniform.current.surface_settings.w,\n        RIBBON_STYLE_SENTINEL + max(encoded_whole_mesh_style, 0.0),",
-        ), // 无UV1时从uniform合成共用helper所需的速度与样式。
-        "整网格片元流场必须使用uniform流速和样式",
-    );
-    for shader in [WATER_VERTEX_SHADER_SOURCE, WATER_PREPASS_SHADER_SOURCE] {
-        assert!(shader.contains("vertex.uv,")); // 两个顶点入口都必须把原UV0传给共用采样，UV1只是可选的旧样条数据。
-        assert!(shader.contains("rest_uv_b,")); // 无UV1时的有限占位值不影哇uniform整网格解码。
-    } // 完成前向与prepass输入一致性检查。
-} // 完成无UV1整网格流场源码契约回归。
-
-#[test] // Blender整网格缺失TANGENT时必须保留波高位移，并只在可恢复真实UV0方向时扰动片元法线。
-fn whole_mesh_water_safely_falls_back_without_vertex_tangents() {
+#[test] // 样条缺失 TANGENT 时仍保留波高位移，并由导数恢复流向。
+fn spline_water_safely_falls_back_without_vertex_tangents() {
     for shader in [WATER_VERTEX_SHADER_SOURCE, WATER_PREPASS_SHADER_SOURCE] {
         assert!(
             shader.contains("var rest_local_tangent = vec3<f32>(0.0, 0.0, 0.0);"), // 零向量是公共采样识别“无切线”的唯一入口契约。
@@ -183,7 +149,7 @@ fn whole_mesh_water_safely_falls_back_without_vertex_tangents() {
         "缺TANGENT时必须禁用方向性解析height_gradient",
     );
     assert!(
-        WATER_SHADER_SOURCE.contains("primary_gradient = vec3<f32>(0.0, 0.0, 0.0);"), // 低频波高仍计算，但不能把uniform哨兵触发的+X回退写入法线。
+        WATER_SHADER_SOURCE.contains("primary_gradient = vec3<f32>(0.0, 0.0, 0.0);"), // 低频波高仍计算，但不能把零流向的+X回退写入法线。
         "缺TANGENT样条水必须把背景方向性梯度安全归零",
     );
 
@@ -220,7 +186,7 @@ fn whole_mesh_water_safely_falls_back_without_vertex_tangents() {
         WATER_FRAGMENT_SHADER_SOURCE.contains("if derivative_frame.valid {"), // 退化雅可比不得把零向量送入normalize或修改PBR法线。
         "UV0雅可比退化时必须安全跳过方向性微法线",
     );
-} // 完成无TANGENT整网格水安全降级源码契约回归。
+}
 
 #[test] // 新片元入口必须完整保留StandardMaterial透明度、PBR光照和后处理契约。
 fn dynamic_water_fragment_keeps_standard_material_pbr_contract() {
@@ -258,10 +224,6 @@ fn dynamic_water_fragment_keeps_standard_material_pbr_contract() {
 
 #[test] // 所有直接生成的动态水都必须让Standard PBR采样方向光阴影。
 fn dynamic_water_spawn_paths_keep_directional_shadow_receiving_enabled() {
-    assert!(
-        !LEGACY_WATER_SYSTEMS_SOURCE.contains("NotShadowReceiver"), // 旧GLB水不得再显式退出方向光阴影接收。
-        "旧GLB动态水必须接收山体对太阳/月亮直射光的遮挡",
-    ); // 防止可见天体已被山体遮住时水面直射亮柱仍然存在。
     assert!(
         !PAINTED_WATER_SPAWN_SOURCE.contains("NotShadowReceiver"), // 绘制水与预热实体都不得生成禁接影标记。
         "绘制水必须接收山体对太阳/月亮直射光的遮挡",

@@ -31,7 +31,7 @@ pub(crate) struct DynamicWaterGpuFrame {
     pub(super) time_and_visual: Vec4, // x为时间，y为波谷压暗，z为岸边波幅指数，w保留。
     pub(super) ripple_shape: Vec4,    // x/y/z/w依次为寿命、速度、环带半宽和波长。
     pub(super) ripple_limits: Vec4, // x/y/z/w依次为建立时间、高度上限、有效波源数和信号归一化振幅。
-    pub(super) surface_settings: Vec4, // x为岸边UV宽度，y/z为局部XZ流向或整网格样式哨兵，w为基础流速。
+    pub(super) surface_settings: Vec4, // x为岸边UV宽度，y/z为局部XZ流向，w为基础流速。
     pub(super) wave_directions_amplitudes: [Vec4; 4], // xy方向、z振幅、w波数，固定四组。
     pub(super) wave_speeds: Vec4,      // 四组波峰米制速度，与水流速度完全分离。
     pub(super) wave_steepness: Vec4,   // 四组水平Gerstner位移比例。

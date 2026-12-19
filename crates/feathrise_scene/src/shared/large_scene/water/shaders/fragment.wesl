@@ -1,6 +1,6 @@
 //! 正式动态水面的透明StandardMaterial PBR片元入口。
-//! 【功能设计】旧GLB水面与水平静水完整保留作者颜色、纹理、透明度和PBR；uniform标记的整网格水使用UV0，
-//! 旧样条河流继续使用UV0/UV1生成下游流纹。缺TANGENT时由统一片元导数恢复UV0世界坐标架，退化面则安全跳过微法线。
+//! 水平静水保留作者颜色、纹理、透明度和 PBR，样条河流使用 UV0/UV1 生成下游流纹。
+//! 缺 TANGENT 时由统一片元导数恢复 UV0 世界坐标架，退化面安全跳过微法线。
 
 
 // 逐像素流动结果只保存标准PBR输入需要的有限标量，不创建新纹理或额外材质绑定。
@@ -297,30 +297,19 @@ fn fragment(
         }
     }
 
-    @if(VERTEX_UVS_A) let world_position_dx = dpdx(in.world_position.xyz); // 所有四像素导数在动态水身份分支前统一求值，满足WGSL导数一致性约束。
-    @if(VERTEX_UVS_A) let world_position_dy = dpdy(in.world_position.xyz); // 保存屏幕y方向世界位置变化，供UV0雅可比反演复用。
-    @if(VERTEX_UVS_A) let uv_dx = dpdx(in.uv); // 一次取得UV0的屏幕x导数，带限与缺切线坐标架共用同一结果。
-    @if(VERTEX_UVS_A) let uv_dy = dpdy(in.uv); // 一次取得UV0的屏幕y导数，避免在非统一控制流中调用导数内建函数。
-    @if(VERTEX_UVS_A) let along_pixel_meters = max(abs(uv_dx.x), abs(uv_dy.x)); // 估算沿程米制脚印。
-    @if(VERTEX_UVS_A) let lateral_pixel_ratio = max(abs(uv_dx.y), abs(uv_dy.y)); // 估算跨河UV脚印，宽河远景流线不会缩成闪烁亚像素。
-    @if(VERTEX_UVS_A) let encoded_whole_mesh_style = dynamic_water_uniform.current.surface_settings.y - RIBBON_STYLE_SENTINEL; // 整网格不增加UV1，从原单位流向x槽解码强制样式。
-    @if(VERTEX_UVS_A) let whole_mesh_mode = encoded_whole_mesh_style >= -0.5 && encoded_whole_mesh_style <= 2.5;
-    @if(VERTEX_UVS_A) var ribbon_mode = whole_mesh_mode; // 整网格只要有UV0就能进入流场，不要求原GLB具有第二套UV。
-    @if(VERTEX_UVS_A) var flow_uv_b = vec2<f32>(
-        dynamic_water_uniform.current.surface_settings.w,
-        RIBBON_STYLE_SENTINEL + max(encoded_whole_mesh_style, 0.0),
-    ); // 为共用流场合成“uniform作者流速 + 整网格样式”，不写回Mesh。
+    @if(VERTEX_UVS_A && VERTEX_UVS_B && !CLIPMAP_WATER) let world_position_dx = dpdx(in.world_position.xyz); // 所有四像素导数在动态水身份分支前统一求值，满足WGSL导数一致性约束。
+    @if(VERTEX_UVS_A && VERTEX_UVS_B && !CLIPMAP_WATER) let world_position_dy = dpdy(in.world_position.xyz); // 保存屏幕y方向世界位置变化，供UV0雅可比反演复用。
+    @if(VERTEX_UVS_A && VERTEX_UVS_B && !CLIPMAP_WATER) let uv_dx = dpdx(in.uv); // 一次取得UV0的屏幕x导数，带限与缺切线坐标架共用同一结果。
+    @if(VERTEX_UVS_A && VERTEX_UVS_B && !CLIPMAP_WATER) let uv_dy = dpdy(in.uv); // 一次取得UV0的屏幕y导数，避免在非统一控制流中调用导数内建函数。
+    @if(VERTEX_UVS_A && VERTEX_UVS_B && !CLIPMAP_WATER) let along_pixel_meters = max(abs(uv_dx.x), abs(uv_dy.x)); // 估算沿程米制脚印。
+    @if(VERTEX_UVS_A && VERTEX_UVS_B && !CLIPMAP_WATER) let lateral_pixel_ratio = max(abs(uv_dx.y), abs(uv_dy.y)); // 估算跨河UV脚印，宽河远景流线不会缩成闪烁亚像素。
     @if(VERTEX_UVS_A && VERTEX_UVS_B && !CLIPMAP_WATER) let encoded_ribbon_style = in.uv_b.y - RIBBON_STYLE_SENTINEL; // 常规第二套UV不会满足专用样条样式范围。
-    @if(VERTEX_UVS_A && VERTEX_UVS_B && !CLIPMAP_WATER) let spline_ribbon_mode = encoded_ribbon_style >= -0.5 && encoded_ribbon_style <= 2.5;
-    @if(VERTEX_UVS_A && VERTEX_UVS_B && !CLIPMAP_WATER) if !whole_mesh_mode && spline_ribbon_mode {
-        ribbon_mode = true; // 未强制整网格时，保留旧样条UV1身份、样式和局部速度。
-        flow_uv_b = in.uv_b;
-    }
-    @if(VERTEX_UVS_A) if ribbon_mode {
-        rain_shore = rain_shore * water_bank_fade(in.uv, dynamic_water_uniform.current.surface_settings.x); // 样条与整网格延续现有同源岸线衰减。
+    @if(VERTEX_UVS_A && VERTEX_UVS_B && !CLIPMAP_WATER) let ribbon_mode = encoded_ribbon_style >= -0.5 && encoded_ribbon_style <= 2.5;
+    @if(VERTEX_UVS_A && VERTEX_UVS_B && !CLIPMAP_WATER) if ribbon_mode {
+        rain_shore = rain_shore * water_bank_fade(in.uv, dynamic_water_uniform.current.surface_settings.x);
         let flow = sample_ribbon_flow(
             in.uv, // 使用网格冻结的累计米和横向位置。
-            flow_uv_b, // 旧样条使用UV1，整网格使用uniform合成的速度与样式。
+            in.uv_b, // UV1 保存样条的局部流速与样式。
             globals.time, // 与顶点位移共用RenderWorld共享时间，纯视觉水面无需CPU逐材质更新。
             dynamic_water_uniform.current.surface_settings.w, // 样条描述符保存整河稳定平均速度。
             dynamic_water_uniform.current.surface_settings.x, // 与几何波共用岸边固定宽度。

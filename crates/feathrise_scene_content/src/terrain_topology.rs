@@ -105,9 +105,8 @@ impl crate::ScenePlacementRecord {
         if self.height_mode.follows_terrain()
             || self.building_preset_id.is_some()
             || self.courtyard.is_some()
-            || !self.water_surfaces.is_empty()
         {
-            return Err("三维地形必须使用固定高度，且不能同时作为建筑、院落或网格水".into());
+            return Err("三维地形必须使用固定高度，且不能同时作为建筑或院落".into());
         }
         let cutouts: Vec<_> = patch.cutout.iter().chain(&patch.cutouts).copied().collect();
         if cutouts.is_empty() {

@@ -467,7 +467,6 @@ fn placement_record(id: impl Into<String>) -> ScenePlacementRecord {
         terrain_offset: 0.0,        // 固定高度不携带离地偏移。
         yaw_degrees: 0.0,           // 候选生命周期测试不需要旋转。
         scale: [1.0, 1.0, 1.0],     // 单位缩放保持记录有效。
-        water_surfaces: Vec::new(), // 这些测试只验证批次门，不进入整网格水队列。
     }
 }
 
@@ -837,7 +836,7 @@ fn hot_reload_revokes_an_in_progress_full_ready_verification() {
     {
         let mut state = app.world_mut().resource_mut::<ScenePlacementRuntimeState>();
         let staging = state.staging.as_mut().expect("候选仍在复验");
-        assert!(staging.ready_roots.remove(&roots[0])); // 模拟新WorldInstanceReady先撤销旧水体信用。
+        assert!(staging.ready_roots.remove(&roots[0])); // 模拟新WorldInstanceReady先撤销旧就绪信用。
         staging.eligibility_epoch = staging.eligibility_epoch.wrapping_add(1);
     }
     app.update(); // 缺失最新信用时必须复位游标且保持隐藏。
@@ -855,7 +854,7 @@ fn hot_reload_revokes_an_in_progress_full_ready_verification() {
     {
         let mut state = app.world_mut().resource_mut::<ScenePlacementRuntimeState>();
         let staging = state.staging.as_mut().expect("候选等待最新Ready");
-        assert!(staging.ready_roots.insert(roots[0])); // 模拟最新World和整网格水重新联合Ready。
+        assert!(staging.ready_roots.insert(roots[0])); // 模拟最新World和碰撞重新联合Ready。
         staging.eligibility_epoch = staging.eligibility_epoch.wrapping_add(1);
     }
     app.update(); // 新epoch第一帧仍只复验固定前缀。

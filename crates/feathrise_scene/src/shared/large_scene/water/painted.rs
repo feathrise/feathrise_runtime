@@ -128,7 +128,7 @@ impl WaterSurfaceDescriptor {
     }
 }
 
-/// 旧水文件、河流和Blender整网格使用的固定缓波；新静水由目录完全覆盖。
+/// 河流与无独立预设的水面使用的固定缓波；新静水由目录完全覆盖。
 pub(crate) fn legacy_macro_waves() -> [WaterMacroWave; WATER_MACRO_WAVE_COUNT] {
     [
         WaterMacroWave {

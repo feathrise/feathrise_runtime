@@ -105,7 +105,7 @@ macro_rules! json_asset_loader {
                 _settings: &Self::Settings,
                 _load_context: &mut LoadContext<'_>,
             ) -> Result<Self::Asset, Self::Error> {
-                // 水网和GLB水绑定没有数量总门，JSON不能再以旧容量间接截断它们。
+                // 水网与摆放记录按实际内容读取，不通过 JSON 字节数限制数量。
                 let max_bytes = match $extension {
                     "scene_water.json" | "scene_placements.json" => usize::MAX,
                     _ => MAX_SCENE_JSON_BYTES,
@@ -248,67 +248,7 @@ pub(crate) fn normalized_placement_path(context: &LoadContext<'_>) -> Result<Str
 }
 
 json_asset_loader!(SceneSurfaceLoader, SceneSurfaceAsset, "scene_surface.json");
-/// 模型密度块是植被文档的IO依赖；用类型加载器保持有界读取和原生热更新追踪。
-#[derive(Default, TypePath)]
-pub(crate) struct ModelVegetationBlockLoader;
-impl AssetLoader for ModelVegetationBlockLoader {
-    type Asset = crate::model_vegetation_io::Block;
-    type Settings = ();
-    type Error = BevyError;
-    async fn load(&self, reader: &mut dyn Reader, _: &(), _: &mut LoadContext<'_>) -> Result<Self::Asset, Self::Error> {
-        let bytes = read_bounded(reader, crate::model_vegetation_io::MAX_BYTES, "模型植被块").await?;
-        let mut block: Self::Asset = parse_json_bytes(&bytes)?;
-        if block.samples.len() > crate::model_vegetation_io::BLOCK_SAMPLES {
-            return Err(Error::new(ErrorKind::InvalidData, "模型植被块超过4096样本预算").into());
-        }
-        block.source_bytes = bytes.len();
-        Ok(block)
-    }
-    fn extensions(&self) -> &[&str] { &[] } // 仅由父文档按明确类型加载，普通JSON不会误选该加载器。
-}
-
-#[derive(Default, TypePath)]
-pub(crate) struct SceneVegetationLoader;
-impl AssetLoader for SceneVegetationLoader {
-    type Asset = SceneVegetationAsset;
-    type Settings = ();
-    type Error = BevyError;
-    async fn load(&self, reader: &mut dyn Reader, _: &(), context: &mut LoadContext<'_>) -> Result<Self::Asset, Self::Error> {
-        let bytes = read_bounded(reader, MAX_SCENE_JSON_BYTES, "场景植被文档").await?;
-        let mut asset: Self::Asset = parse_json_bytes(&bytes)?;
-        let folder = context.path().path().parent().and_then(|p|p.to_str())
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData,"模型植被文档没有场景私有目录"))?
-            .replace('\\',"/");
-        let mut total = 0usize;
-        let mut targets = std::collections::BTreeSet::new();
-        for shared in std::sync::Arc::make_mut(&mut asset.model_surfaces) {
-            let surface = std::sync::Arc::make_mut(shared);
-            surface.validate().map_err(Error::other)?;
-            if !targets.insert(serde_json::to_string(&surface.target)?) {
-                return Err(Error::other("模型植被目标重复").into());
-            }
-            if surface.sample_blocks.is_empty() { continue; }
-            if !surface.samples.is_empty() { return Err(Error::other("模型植被不能同时声明内联样本和分块源").into()); }
-            let mut samples = Vec::new();
-            for (ordinal, relative) in surface.sample_blocks.iter().enumerate() {
-                crate::model_vegetation_io::validate_block_path(&folder,relative).map_err(Error::other)?;
-                let block = context.load_builder().load_value::<crate::model_vegetation_io::Block>(relative.clone()).await?.take();
-                total = total.checked_add(block.source_bytes).filter(|n|*n <= crate::model_vegetation_io::MAX_BYTES)
-                    .ok_or_else(|| Error::other("模型植被超过64MiB读取预算"))?;
-                if block.format != 1 || block.scene_id != asset.scene_id || block.target != surface.target
-                    || block.topology != surface.topology || block.ordinal != ordinal {
-                    return Err(Error::other("模型植被块身份或顺序不一致").into());
-                }
-                samples.extend(block.samples);
-            }
-            surface.samples = samples;
-            surface.sample_blocks.clear();
-            surface.validate().map_err(Error::other)?;
-        }
-        Ok(asset)
-    }
-    fn extensions(&self) -> &[&str] { &["scene_vegetation.json"] }
-}
+json_asset_loader!(SceneVegetationLoader, SceneVegetationAsset, "scene_vegetation.json");
 json_asset_loader!(SceneWaterLoader, SceneWaterAsset, "scene_water.json");
 json_asset_loader!(
     SceneBoundariesLoader,

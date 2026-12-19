@@ -155,10 +155,7 @@ fn message_cursor_loss_is_detectable_and_permanently_fail_closed() {
 #[test]
 fn stable_frame_source_contains_no_world_root_changed_scan() {
     let lifecycle = include_str!("mod.rs");
-    let water = include_str!("../large_scene/water/mesh_overrides/runtime.rs");
     let settlement = include_str!("../placement_data/settlement.rs");
-    assert!(!water.contains(concat!("Changed<", "WorldInstance>")));
-    assert!(!water.contains(concat!("Changed<", "DynamicWaterMeshOverrides>")));
     assert!(!settlement.contains(concat!("Changed<", "WorldInstance>")));
     assert!(lifecycle.contains("MessageCursor<AssetEvent<WorldAsset>>"));
     assert!(lifecycle.contains("ApplyDeferred"));

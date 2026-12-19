@@ -159,7 +159,7 @@ fn building_snapshot(world: &World, entity: Entity, map: &feathrise_scene_conten
         "record":record,"resolved_record":resolved,
         // 保留生产精确门，不能用容差把旧根或错误资产认作当前保存记录。
         "matches_saved_record":world.get::<ScenePlacementInstance>(entity)
-            .is_some_and(|instance| instance.matches_record(map, resolved, &[])),
+            .is_some_and(|instance| instance.matches_record(map, resolved)),
         "pose_matches_resolved_record":local.is_some_and(|local| building_pose_matrix_matches(local.to_matrix(), expected.to_matrix()))
             && global.is_some_and(|global| building_pose_matrix_matches(global.to_matrix(), expected_world.to_matrix())),
         "position":global.map(|transform| transform.translation().to_array()),
@@ -270,7 +270,7 @@ mod tests {
         let pose = source.terrain_binding.as_ref().unwrap().resolve(Default::default()).unwrap();
         let resolved = resolved_building_record(&source, Some(pose));
         let instance = ScenePlacementInstance::new(&map, &resolved);
-        assert!(!instance.matches_record(&map, &source, &[]), "复现旧验收比较了错误空间");
+        assert!(!instance.matches_record(&map, &source), "复现旧验收比较了错误空间");
         let local = pose.as_transform();
         // 与正式建筑相同地插入静态碰撞组合，必须经过真实物理钩子、固定更新与父变换传播，
         // 不能用手写近似四元数或直接复制作者GlobalTransform替代这次回归。

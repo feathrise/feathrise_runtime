@@ -108,7 +108,7 @@ pub(super) fn sync_proxies(
         Or<(With<DynamicWaterSurface>, With<WaterRenderChunk>)>,
     >, // 无已有边界不扫描Mesh或伪造范围，等源完整边界出现后再接管。
     mut removed_render_chunk: RemovedComponents<WaterRenderChunk>,
-    mut removed_water: RemovedComponents<DynamicWaterSurface>, // 整网格取消赋水会移除水组件。
+    mut removed_water: RemovedComponents<DynamicWaterSurface>, // 卸载水面时一并撤回捕获代理。
     mut removed_material: RemovedComponents<MeshMaterial3d<DynamicWaterMaterial>>, // 源改回普通材质时不能保留捕获。
     mut removed_mesh: RemovedComponents<Mesh3d>, // 源撤销几何时不能保留旧代理。
     mut removed_bounds: RemovedComponents<Aabb>, // 边界撤销也撤销旧代理，避免无限裁剪例外。
@@ -220,7 +220,7 @@ pub(super) fn sync_proxies(
         sync_source_uniform(id, source, &cache, &mut captures); // 材质数值同时更新时本帧就同步。
     } // 完成固定预算安装。
     for event in events.read() {
-        // 对没有CPU玩家互动循环的整网格材质也处理作者数值更新。
+        // 对没有CPU玩家互动循环的纯视觉水面材质也处理作者数值更新。
         if let AssetEvent::Added { id } | AssetEvent::Modified { id } = event {
             if let Some(source) = materials.get(*id) {
                 sync_source_uniform(*id, source, &cache, &mut captures);

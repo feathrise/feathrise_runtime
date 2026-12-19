@@ -12,32 +12,25 @@ use bevy::prelude::*; // 批次显隐、场景根注销、父子关系断边与�
 
 use super::super::resources::{
     ScenePlacementRuntimeState, PendingPlacementPlan, PendingPlacementRevision,
-    PlacementCandidatePlanRetirement, PlacementPlanRetirement, PlacementPlanRetirementCursor,
-    PlacementPlanning, PlacementPlanningRetirement, PlacementRecordPlanning,
-    PlacementSceneLoadTracker, PlacementTreeCleanup, PlacementWaterIdentityRetirement,
+    PlacementPlanItems, PlacementPlanRetirement, PlacementPlanRetirementCursor,
+    PlacementPlanning, PlacementSceneLoadTracker, PlacementTreeCleanup,
 }; // 活动/候选所有权、规划大容器与退役树精确游标。
 
-pub(super) const PLACEMENT_PLAN_RETIRE_BUDGET_PER_FRAME: usize = 128; // 空水计划、稳定ID或Scene队列项最多释放一百二十八个。
-pub(super) const PLACEMENT_PLAN_RETIRE_WATER_BUDGET_PER_FRAME: usize = 64; // 水绑定及其重复身份独立限制为六十四项。
-pub(super) const PLACEMENT_PLAN_RETIRE_PATH_BUDGET_PER_FRAME: usize = 512; // 节点路径字符串最多释放五百一十二段。
-pub(super) const PLACEMENT_PLAN_RETIRE_STRING_BYTES_PER_FRAME: usize = 32 * 1024; // ID、资产路径、网格名和路径段合计三十二KiB。
+pub(super) const PLACEMENT_PLAN_RETIRE_BUDGET_PER_FRAME: usize = 128; // 计划、稳定ID或Scene队列项最多释放一百二十八个。
+pub(super) const PLACEMENT_PLAN_RETIRE_STRING_BYTES_PER_FRAME: usize = 32 * 1024; // ID和资产路径合计三十二KiB。
 pub(super) const PLACEMENT_TREE_CLEANUP_BUDGET_PER_FRAME: usize = 128; // 退役树每帧只处理固定数量静默、断边或叶销毁操作。
 const MAX_RETIRED_PLACEMENT_TREES: usize = 3; // 既有退役树加活动/候选切换场景最多形成三个清理所有权。
 
-/// 单帧退役真实工作量；测试用它证明四组独立预算都没有被嵌套析构绕过。
+/// 单帧退役真实工作量；测试用它证明两组独立预算都没有被嵌套析构绕过。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PlacementPlanRetireAdvance {
     pub(super) top_level_items: usize, // 完成的计划壳、稳定ID和Scene ID/队列项。
-    pub(super) water_surfaces: usize,  // 完成的水绑定或规划重复身份。
-    pub(super) path_segments: usize,   // 逐个释放的节点路径字符串。
     pub(super) string_bytes: usize,    // 本帧实际释放的作者字符串字节。
 }
 
-/// 一帧四组独立剩余额度；合法单个超大字符串只允许在全新帧独占一次。
+/// 一帧两组独立剩余额度；合法单个超大字符串只允许在全新帧独占一次。
 struct PlacementPlanRetireBudget {
     top_level_items: usize,              // 普通计划和集合条目额度。
-    water_surfaces: usize,               // 水绑定/身份额度。
-    path_segments: usize,                // 节点路径段额度。
     string_bytes: usize,                 // 所有作者字符串累计字节额度。
     released_any: bool,                  // 防止多个超预算单项在同帧连续放行。
     advance: PlacementPlanRetireAdvance, // 对外只发布真实释放计数。
@@ -47,8 +40,6 @@ impl Default for PlacementPlanRetireBudget {
     fn default() -> Self {
         Self {
             top_level_items: PLACEMENT_PLAN_RETIRE_BUDGET_PER_FRAME,
-            water_surfaces: PLACEMENT_PLAN_RETIRE_WATER_BUDGET_PER_FRAME,
-            path_segments: PLACEMENT_PLAN_RETIRE_PATH_BUDGET_PER_FRAME,
             string_bytes: PLACEMENT_PLAN_RETIRE_STRING_BYTES_PER_FRAME,
             released_any: false,
             advance: PlacementPlanRetireAdvance::default(),
@@ -86,101 +77,22 @@ enum RetirementStep {
     Blocked,  // 当前独立预算耗尽，必须等下一帧。
 }
 
-/// 把水绑定转换为不会一次析构完整节点路径的拥有型游标。
-fn water_surface_cursor(
-    surface: feathrise_scene_content::ScenePlacementWaterSurface,
-) -> PlacementWaterIdentityRetirement {
-    PlacementWaterIdentityRetirement {
-        node_path: surface.node_path.into_iter(), // Vec::into_iter只移动缓冲所有权，不扫描路径段。
-        mesh_name: Some(surface.mesh_name),       // 网格名延后到同一水绑定预算内释放。
-    }
-}
-
-/// 把一个规划唯一性身份转换为相同的路径/网格名游标。
-fn water_identity_cursor(identity: (Vec<String>, String)) -> PlacementWaterIdentityRetirement {
-    PlacementWaterIdentityRetirement {
-        node_path: identity.0.into_iter(), // HashSet拥有型迭代器取出的Vec仍按段释放。
-        mesh_name: Some(identity.1),       // 重复身份的网格名同样受字节预算。
-    }
-}
-
 /// 把完整强句柄计划转换为嵌套析构游标；标量字段在当前常数工作内释放。
 fn pending_plan_cursor(plan: PendingPlacementPlan) -> PlacementPlanRetirementCursor {
     PlacementPlanRetirementCursor {
         id: Some(plan.record.id),                 // 稳定ID保留到字节预算允许的帧。
         asset_path: Some(plan.record.asset_path), // 资产路径保留到字节预算允许的帧。
-        scene: Some(plan.scene),                  // 强句柄在该计划所有水绑定释放后才计为顶层完成。
-        water_surfaces: plan.record.water_surfaces.into_iter(), // Vec所有权O(1)转成前向游标。
-        current_water_surface: None,              // 首个水绑定只在有独立额度时取出。
+        scene: Some(plan.scene),
     }
 }
 
-/// 把规划中未完成的单记录转换为与正式计划相同的嵌套析构游标。
-fn current_record_cursor(
-    record: feathrise_scene_content::ScenePlacementRecord,
-) -> PlacementPlanRetirementCursor {
-    PlacementPlanRetirementCursor {
-        id: Some(record.id),                 // 已冻结ID仍按字符串字节预算释放。
-        asset_path: Some(record.asset_path), // 已冻结路径仍按字符串字节预算释放。
-        scene: None,                         // 未完成记录尚未请求强Scene0句柄。
-        water_surfaces: record.water_surfaces.into_iter(), // 已通过校验的水绑定前缀逐项退役。
-        current_water_surface: None,         // 具体路径段在后续固定预算帧取出。
-    }
-}
-
-/// 推进一个水绑定/身份的一个字符串步骤。
-fn advance_water_identity(
-    cursor: &mut PlacementWaterIdentityRetirement,
-    budget: &mut PlacementPlanRetireBudget,
-) -> RetirementStep {
-    if budget.water_surfaces == 0 {
-        return RetirementStep::Blocked; // 没有水绑定额度时不预先释放其内部路径。
-    }
-    if let Some(segment) = cursor.node_path.as_slice().first() {
-        if budget.path_segments == 0 || !budget.charge_string(segment.len()) {
-            return RetirementStep::Blocked; // 路径段同时受数量和总字节两道门。
-        }
-        let _ = cursor.node_path.next(); // 当前段在这一受预算操作末尾析构。
-        budget.path_segments -= 1;
-        budget.advance.path_segments += 1;
-        return RetirementStep::Progress;
-    }
-    if let Some(mesh_name) = cursor.mesh_name.as_ref() {
-        if !budget.charge_string(mesh_name.len()) {
-            return RetirementStep::Blocked; // 网格名不能绕过全帧字符串字节预算。
-        }
-        let _ = cursor.mesh_name.take(); // 名称释放后该水绑定不再持有任何动态字符串。
-    }
-    budget.water_surfaces -= 1;
-    budget.advance.water_surfaces += 1;
-    budget.released_any = true;
-    RetirementStep::Complete // 调用者现在可安全丢弃空路径/名称壳。
-}
-
-/// 推进一个计划的嵌套水绑定、作者字符串或最终强句柄壳。
+/// 先按字节预算释放作者字符串，再释放强句柄。
 fn advance_plan_cursor(
     cursor: &mut PlacementPlanRetirementCursor,
     budget: &mut PlacementPlanRetireBudget,
 ) -> RetirementStep {
     if budget.top_level_items == 0 {
         return RetirementStep::Blocked; // 第129个计划不能先释放内部字符串再延期计数。
-    }
-    if cursor.current_water_surface.is_none() {
-        if budget.water_surfaces == 0 && !cursor.water_surfaces.as_slice().is_empty() {
-            return RetirementStep::Blocked; // 尚有水绑定时必须先取得独立水额度。
-        }
-        if let Some(surface) = cursor.water_surfaces.next() {
-            cursor.current_water_surface = Some(water_surface_cursor(surface)); // O(1)移动当前绑定，不析构其路径。
-        }
-    }
-    if let Some(surface) = cursor.current_water_surface.as_mut() {
-        match advance_water_identity(surface, budget) {
-            RetirementStep::Complete => {
-                cursor.current_water_surface = None; // 仅空壳在完成本次水预算后释放。
-                return RetirementStep::Progress;
-            }
-            step => return step, // 路径推进或预算阻塞原样返回。
-        }
     }
     if let Some(id) = cursor.id.as_ref() {
         if !budget.charge_string(id.len()) {
@@ -196,29 +108,15 @@ fn advance_plan_cursor(
         let _ = cursor.asset_path.take(); // 字符串按精确字节计费后释放。
         return RetirementStep::Progress;
     }
-    let _ = cursor.scene.take(); // 空水或全部水绑定已退役后才释放一个强句柄。
+    let _ = cursor.scene.take(); // 该计划的作者字符串均已释放。
     budget.finish_top_level();
     RetirementStep::Complete
 }
 
 /// 把中途规划的所有大容器O(1)转换为拥有型前向游标。
-fn planning_retirement(planning: PlacementPlanning) -> PlacementPlanningRetirement {
-    let (current_record, water_identities) = match planning.current_record {
-        Some(record) => {
-            let PlacementRecordPlanning {
-                record,
-                water_identities,
-                ..
-            } = record; // 单记录作者快照与重复身份集合分别移入前向游标。
-            let identities = water_identities.into_iter().peekable(); // HashSet桶只转移所有权，不从头反复扫描。
-            (Some(current_record_cursor(record)), Some(identities))
-        }
-        None => (None, None), // 普通记录边界没有额外单记录游标。
-    };
-    PlacementPlanningRetirement {
-        current_record,
-        water_identities,
-        current_water_identity: None,
+fn planning_retirement(planning: PlacementPlanning) -> PlacementPlanItems {
+    PlacementPlanItems {
+        ready_scene_ids: std::collections::HashSet::new().into_iter(),
         plans: planning.plans.into_iter(), // Vec转拥有型游标是O(1)。
         current_plan: None,
         placement_ids: planning.ids.into_iter().peekable(), // Peekable允许读取下一字符串长度后再真正移动。
@@ -232,12 +130,12 @@ fn planning_retirement(planning: PlacementPlanning) -> PlacementPlanningRetireme
 fn candidate_retirement(
     pending: Option<PendingPlacementRevision>,
     tracker: Option<PlacementSceneLoadTracker>,
-) -> PlacementCandidatePlanRetirement {
+) -> PlacementPlanItems {
     let plans = pending
         .map(|pending| pending.plans.into_iter())
         .unwrap_or_else(|| Vec::new().into_iter()); // 缺失半边仍构造安全空游标并释放另一半。
     let Some(tracker) = tracker else {
-        return PlacementCandidatePlanRetirement {
+        return PlacementPlanItems {
             plans,
             current_plan: None,
             placement_ids: std::collections::HashSet::new().into_iter().peekable(),
@@ -247,7 +145,7 @@ fn candidate_retirement(
             scene_checks: std::collections::VecDeque::new().into_iter(),
         }; // 防御性不一致状态仍不得同步析构pending计划。
     };
-    PlacementCandidatePlanRetirement {
+    PlacementPlanItems {
         plans,
         current_plan: None,
         placement_ids: tracker.placement_ids.into_iter().peekable(),
@@ -290,78 +188,13 @@ fn advance_scalar_item<T>(
     RetirementStep::Progress
 }
 
-/// 按固定次序推进中途规划，当前嵌套游标阻塞时不越过它释放后续容器。
-fn advance_planning_retirement(
-    planning: &mut PlacementPlanningRetirement,
-    budget: &mut PlacementPlanRetireBudget,
-) -> RetirementStep {
-    if let Some(record) = planning.current_record.as_mut() {
-        return match advance_plan_cursor(record, budget) {
-            RetirementStep::Complete => {
-                planning.current_record = None;
-                RetirementStep::Progress
-            }
-            step => step,
-        };
-    }
-    if planning.current_water_identity.is_none() {
-        if let Some(identity) = planning
-            .water_identities
-            .as_mut()
-            .and_then(|identities| identities.next())
-        {
-            planning.current_water_identity = Some(water_identity_cursor(identity)); // 所有权移动不释放内部路径。
-        } else {
-            planning.water_identities = None; // 耗尽迭代器只剩空HashSet桶壳。
-        }
-    }
-    if let Some(identity) = planning.current_water_identity.as_mut() {
-        return match advance_water_identity(identity, budget) {
-            RetirementStep::Complete => {
-                planning.current_water_identity = None;
-                RetirementStep::Progress
-            }
-            step => step,
-        };
-    }
-    if planning.current_plan.is_none() && planning.plans.len() > 0 {
-        planning.current_plan = planning.plans.next().map(pending_plan_cursor); // 只取一个计划进入嵌套游标。
-    }
-    if let Some(plan) = planning.current_plan.as_mut() {
-        return match advance_plan_cursor(plan, budget) {
-            RetirementStep::Complete => {
-                planning.current_plan = None;
-                RetirementStep::Progress
-            }
-            step => step,
-        };
-    }
-    match advance_placement_id(&mut planning.placement_ids, budget) {
-        RetirementStep::Complete => {}
-        step => return step,
-    }
-    match advance_scalar_item(&mut planning.scene_ids, budget) {
-        RetirementStep::Complete => {}
-        step => return step, // Scene归属集尚有内容时不越过它处理后续队列。
-    }
-    match advance_scalar_item(&mut planning.queued_scene_ids, budget) {
-        RetirementStep::Complete => {}
-        step => return step, // 排队去重集尚有内容时保持稳定释放次序。
-    }
-    match advance_scalar_item(&mut planning.scene_checks, budget) {
-        RetirementStep::Complete => {}
-        step => return step, // 首轮检查队列逐项完成后规划阶段才算完全退役。
-    }
-    RetirementStep::Complete
-}
-
-/// 按相同预算推进完整候选计划和Scene身份集合。
-fn advance_candidate_retirement(
-    candidate: &mut PlacementCandidatePlanRetirement,
+/// 中途取消和完整采用共用同一顺序、同一帧预算。
+fn advance_plan_items(
+    candidate: &mut PlacementPlanItems,
     budget: &mut PlacementPlanRetireBudget,
 ) -> RetirementStep {
     if candidate.current_plan.is_none() && candidate.plans.len() > 0 {
-        candidate.current_plan = candidate.plans.next().map(pending_plan_cursor); // 嵌套水路径不随Vec::next直接析构。
+        candidate.current_plan = candidate.plans.next().map(pending_plan_cursor); // 作者字符串按字节预算释放。
     }
     if let Some(plan) = candidate.current_plan.as_mut() {
         return match advance_plan_cursor(plan, budget) {
@@ -395,33 +228,19 @@ fn advance_candidate_retirement(
     RetirementStep::Complete
 }
 
-/// 推进一帧退役；返回四组真实计数供严格预算回归使用。
+/// 推进一帧退役；返回两组真实计数供严格预算回归使用。
 pub(super) fn advance_retired_plan(
     retired: &mut PlacementPlanRetirement,
 ) -> PlacementPlanRetireAdvance {
     let mut budget = PlacementPlanRetireBudget::default();
-    loop {
-        if let Some(planning) = retired.planning.as_mut() {
-            match advance_planning_retirement(planning, &mut budget) {
+    for slot in [&mut retired.planning, &mut retired.candidate] {
+        while let Some(items) = slot.as_mut() {
+            match advance_plan_items(items, &mut budget) {
                 RetirementStep::Progress => continue,
-                RetirementStep::Complete => {
-                    retired.planning = None; // 所有拥有型迭代器均耗尽后只释放空分配壳。
-                    continue;
-                }
-                RetirementStep::Blocked => break,
+                RetirementStep::Complete => *slot = None,
+                RetirementStep::Blocked => return budget.advance,
             }
         }
-        if let Some(candidate) = retired.candidate.as_mut() {
-            match advance_candidate_retirement(candidate, &mut budget) {
-                RetirementStep::Progress => continue,
-                RetirementStep::Complete => {
-                    retired.candidate = None; // 完整候选的大容器已经逐项释放完毕。
-                    continue;
-                }
-                RetirementStep::Blocked => break,
-            }
-        }
-        break; // 两阶段都已完成。
     }
     budget.advance
 }

@@ -40,7 +40,7 @@ impl Material for RainHeightMaterial {
         _layout: &MeshVertexBufferLayoutRef,
         _key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        // 原整网格水可以双面，捕获同样不能按绕序漏面。
+        // 水面材质可以双面，捕获同样不能按绕序漏面。
         descriptor.primitive.cull_mode = None; // 真实可见的斜面和镜像变换水面都保留。
         Ok(()) // 保持标准Opaque深度写入与更近测试。
     } // 完成专用化。

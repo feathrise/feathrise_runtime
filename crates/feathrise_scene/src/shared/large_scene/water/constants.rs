@@ -21,4 +21,4 @@ pub(super) const PLAYER_RIPPLE_TROUGH_DARKENING: f32 = 0.18; // 只把波谷最�
 pub(super) const PLAYER_RIPPLE_MIN_DEPTH: f32 = 0.01; // 脚底至少低于静止水位一厘米才算入水，排除齐平陆地和物理浮点抖动。
 pub(super) const PLAYER_RIPPLE_MAX_DEPTH: f32 = 3.0; // 当前河床约深二点四米，允许玩家踩在河床时继续扰动上方水面。
 pub(super) const PLAYER_RIPPLE_TELEPORT_DISTANCE: f32 = 12.0; // 单帧位移超过十二米视为传送，避免整段路径错误发出波纹。
-pub(super) const RIBBON_STYLE_SENTINEL: f32 = 16.0; // 样条UV1.y与Blender整网格uniform流向x槽共用的高位哨兵，必须与WGSL一致。
+pub(super) const RIBBON_STYLE_SENTINEL: f32 = 16.0; // 样条UV1.y的高位哨兵，必须与WGSL一致。

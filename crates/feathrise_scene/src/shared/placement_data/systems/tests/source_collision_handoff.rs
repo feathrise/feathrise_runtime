@@ -10,7 +10,6 @@ use crate::shared::placement_data::{
         TerrainColliderProxy, tests::{floor, source_collision_app, source_collision_fixture}},
     source_mesh_properties::SourceMeshProperties,
 };
-use crate::shared::large_scene::DynamicWaterMeshOverrideStatus;
 use crate::shared::world_asset_lifecycle::WorldAssetLifecycleIndex;
 use crate::{BuildingVegetationClearanceState, SubsceneActive, SubsceneInstance};
 use avian3d::{collider_tree::ColliderTrees, prelude::{SpatialQuery, SpatialQueryFilter}};
@@ -87,7 +86,7 @@ fn run_handoff(adopt: bool) {
         source_collision_fixture(),
         PlacementPendingInstance, PlacementPendingRevision { generation: 4, revision: 9 },
         PlacementBuildingCollisionGeneration { world_ready: 1, collision_ready: 0 },
-        PlacementWorldInstanceReady(0), DynamicWaterMeshOverrideStatus::Ready)).id();
+        PlacementWorldInstanceReady(0))).id();
     let meshes = [world.resource_mut::<Assets<Mesh>>().add(floor(0.)),
         world.resource_mut::<Assets<Mesh>>().add(floor(2.))];
     for (root, mesh) in [(old, &meshes[0]), (next, &meshes[1])] {

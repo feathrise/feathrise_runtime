@@ -2,8 +2,6 @@
 
 #[path = "smoke_author_tools.rs"]
 mod author_tools;
-#[path = "smoke_model_surface.rs"]
-mod model_surface;
 #[path = "smoke_volume.rs"]
 mod volume;
 
@@ -14,7 +12,7 @@ use bevy::{
     tasks::{IoTaskPool, Task, futures::check_ready},
 };
 use feathrise_scene::{
-    DynamicModelVegetationStatus, DynamicSceneRuntimePhase, DynamicSceneRuntimeStatus, DynamicVegetationPhase,
+    DynamicSceneRuntimePhase, DynamicSceneRuntimeStatus, DynamicVegetationPhase,
     DynamicVegetationStatus, DynamicWaterPhase, DynamicWaterStatus, ScenePlacementRuntimePhase,
     ScenePlacementRuntimeStatus,
 };
@@ -40,7 +38,6 @@ struct GameSmoke {
     completed: bool,
     saved_play: bool,
     return_requested: Option<Instant>,
-    model_surface_validation: bool,
     volume_requirements: std::sync::Arc<volume::Requirements>,
 }
 
@@ -73,11 +70,6 @@ pub(super) fn install(
     if author_tools::enabled() {
         author_tools::install(app)?;
     }
-    let model_surface_validation = std::env::var("FEATHRISE_MODEL_SURFACE_VALIDATION")
-        .is_ok_and(|value| value == "1");
-    if model_surface_validation {
-        model_surface::install(app);
-    }
     // 有限验收不依赖窗口是否恰好获得前台；普通游戏仍使用自己的失焦更新策略。
     app.insert_resource(bevy::winit::WinitSettings::continuous());
     let budget = std::env::var("NEW_EDITOR_GAME_SMOKE_SECONDS")
@@ -98,7 +90,6 @@ pub(super) fn install(
         completed: false,
         saved_play,
         return_requested: None,
-        model_surface_validation,
         volume_requirements,
     })
     .add_systems(Last, advance);
@@ -127,47 +118,10 @@ fn ready(world: &mut World) -> bool {
         && world.get_resource::<DynamicSceneRuntimeStatus>().is_some_and(|state| state.scene_id.as_ref() == Some(&startup.scene_id) && state.phase == DynamicSceneRuntimePhase::Ready)
         && world.get_resource::<ScenePlacementRuntimeStatus>().is_some_and(|state| state.scene_id.as_ref() == Some(&startup.scene_id) && state.phase == ScenePlacementRuntimePhase::Ready)
         && world.get_resource::<DynamicVegetationStatus>().is_some_and(|state| state.scene_id.as_ref() == Some(&startup.scene_id) && state.phase == DynamicVegetationPhase::Ready)
-        && model_vegetation_ready(world, &startup.scene_id)
         && world.get_resource::<DynamicWaterStatus>().is_none_or(|state| state.phase == DynamicWaterPhase::Disabled || (state.scene_id.as_ref() == Some(&startup.scene_id) && state.phase == DynamicWaterPhase::Ready && state.applied_generation == state.desired_generation));
     let volume_requirements = world.resource::<GameSmoke>().volume_requirements.clone();
     ready && volume::ready(world, &volume_requirements)
         && (!author_tools::enabled() || author_tools::render_ready(world))
-}
-
-/// 只在本轮模型夹具显式启用时补充生产回执门；未读到已登记文档不能被当成空画布。
-fn model_vegetation_ready(world: &World, scene: &feathrise_scene_content::SceneId) -> bool {
-    if !world.resource::<GameSmoke>().model_surface_validation {
-        return true;
-    }
-    let Some(handles) = world
-        .get_resource::<feathrise_scene_content::SceneContentRegistry>()
-        .and_then(|registry| registry.handles(scene))
-    else {
-        return false;
-    };
-    let Some(handle) = handles.vegetation.as_ref() else {
-        return true;
-    };
-    let Some(document) = world
-        .get_resource::<Assets<feathrise_scene_content::SceneVegetationAsset>>()
-        .and_then(|assets| assets.get(handle))
-    else {
-        return false;
-    };
-    if document.model_surfaces.is_empty() {
-        // B隔离工程允许没有模型密度；A目标的存在和完整保存另由父级独立核对。
-        return true;
-    }
-    world
-        .get_resource::<DynamicModelVegetationStatus>()
-        .is_some_and(|status| {
-            status.scene_id.as_ref() == Some(scene)
-                && status.instance_path.as_ref()
-                    == Some(&feathrise_scene_content::SceneInstancePath::root(scene.clone()))
-                && status.ready
-                && !status.failed
-        })
-        && model_surface::ready(world)
 }
 
 /// 只回读 Blender 专项的单个台阶。场景根引用正确仍不能证明游戏使用了模型的实际材质。
@@ -203,11 +157,6 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
         "scene_id":state.scene_id.as_ref().map(|id|&id.0), "phase":format!("{:?}", state.phase), "revision":state.revision,
         "layer_count":state.layer_count, "blade_layers":state.blade_layer_count, "blade_windows":state.blade_window_count,
         "mesh_instances":state.mesh_instance_count, "mesh_batches":state.mesh_batch_count, "detail":state.detail,
-    }));
-    let model_vegetation = world.get_resource::<DynamicModelVegetationStatus>().map(|state| serde_json::json!({
-        "ready":state.ready,"failed":state.failed,"scene_id":state.scene_id.as_ref().map(|id|&id.0),
-        "blade_windows":state.blade_window_count,"mesh_batches":state.mesh_batch_count,
-        "surface_count":state.surface_count,"detail":state.detail,"runtime_revision":state.runtime_revision,
     }));
     let water = world.get_resource::<DynamicWaterStatus>().map(|state| serde_json::json!({
         "scene_id":state.scene_id.as_ref().map(|id|&id.0), "phase":format!("{:?}", state.phase), "revision":state.revision,
@@ -301,8 +250,6 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
         Err(error) => (Vec::new(), Some(error)),
     };
     let author_tools = author_tools::enabled().then(|| author_tools::snapshot(world));
-    let model_surface_gpu = world.resource::<GameSmoke>().model_surface_validation
-        .then(|| model_surface::snapshot(world));
     let wind_field = world.get_resource::<feathrise_vegetation::wind::LocalWindField>()
         .map(|field| serde_json::json!({"zone_count":field.zone_count(),"revision":field.revision()}));
     let passed = passed
@@ -311,7 +258,7 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
     serde_json::json!({
         "schema":2,"entry":"production-SceneRuntimePlugin","passed":passed,"reason":reason,
         "scene_id":map,"name":name,"source":world.resource::<GameSmoke>().source,
-        "runtime":runtime,"placements":placements,"vegetation":vegetation,"model_vegetation":model_vegetation,"water":water,"gate":gate,"loading":loading,
+        "runtime":runtime,"placements":placements,"vegetation":vegetation,"water":water,"gate":gate,"loading":loading,
         "gate_lifecycle":"生产加载完成可移除SceneStartupGate与LoadingProgress；无门时仍验唯一中性视图、真实网格和场景各域Ready",
         "primary_scene_view_count":views.len(),"primary_scene_views":views,"mesh_entities":mesh_entities,"placement_instances":instances,
         "blender_mesh_colors":blender_colors,
@@ -322,7 +269,6 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
         "terrain_evidence_error":terrain_evidence_error,
         "local_wind_field":wind_field,
         "author_tools":author_tools,
-        "model_surface_gpu":model_surface_gpu,
         "elapsed_seconds":world.resource::<GameSmoke>().started.elapsed().as_secs_f64(),
         "present":{"ready":present.ready,"accepted_count":present.successful_present_count,"epoch":present.presentation_epoch},
         "screenshot":"game.png","world":"separate-game-process",
@@ -459,11 +405,6 @@ fn advance(world: &mut World) {
     }
     if world.resource::<GameSmoke>().writer.is_some() {
         return;
-    }
-    // 观察不依赖其他加载门先通过；失败与超时也必须留下真实模型窗和GPU等待证据。
-    if world.resource::<GameSmoke>().model_surface_validation {
-        let scene = world.resource::<SavedGameStartup>().scene_id.clone();
-        model_surface::observe(world, &scene);
     }
     let failed = world
         .get_resource::<LoadingProgress>()

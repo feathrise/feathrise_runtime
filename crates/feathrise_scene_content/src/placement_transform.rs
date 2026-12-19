@@ -9,6 +9,14 @@ use bevy::prelude::*; // Rect、Transform与向量转换保持和正式场景完
 
 use crate::{SceneId, ScenePlacementRecord, ScenePlacementRotationOffset}; // 公共记录和场景身份共同生成可定位诊断。
 
+/// 判断名称是否是Bevy glTF loader为缺少显式名称的节点生成的`GltfNodeN`占位值。
+pub fn is_generated_gltf_node_name(name: &str) -> bool {
+    let Some(index) = name.strip_prefix("GltfNode") else {
+        return false; // 普通Blender名称即使包含相同字样，也不能被误判为loader占位名。
+    };
+    !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()) // 仅完整十进制索引后缀属于loader生成规则。
+}
+
 /// 单轴缩放允许的闭区间下界；零或负缩放不得进入场景层级。
 pub const MIN_SCENE_PLACEMENT_SCALE: f32 = 0.001;
 /// 单轴缩放允许的闭区间上界；阻止损坏数据制造异常世界包围盒。
@@ -57,12 +65,6 @@ impl ScenePlacementRecord {
             return Err("主场景内置对象不能同时引用外部模型、三维地形或建筑预设".into());
         }
         if let Some(policy) = self.mesh_lod { policy.validate()?; }
-        if !self.asset_target.is_scene0() && !self.water_surfaces.is_empty() {
-            return Err(format!(
-                "实例{}是单primitive摆放，不能保存只适用于Scene0层级的整网格水绑定",
-                self.id,
-            )); // 子资产没有Blender节点路径树，拒绝把Scene0水语义错误套到直接网格上。
-        }
         let translation = Vec3::from_array(self.translation); // 作者数组只转换一次。
         let scale = Vec3::from_array(self.scale); // 三轴必须共同满足有限闭区间。
         if !translation.is_finite()
@@ -111,7 +113,6 @@ mod tests {
             terrain_offset: 0.0,                                     // 固定高度不携带地形偏移。
             yaw_degrees: 45.0,                                       // 有限角度允许采用。
             scale: [1.0, 1.0, 1.0],                                  // 单位缩放是普通合法基线。
-            water_surfaces: Vec::new(),                              // 水体语义由独立公共校验负责。
         }
     }
 
@@ -360,33 +361,5 @@ mod tests {
         let mut ambiguous = decoded;
         ambiguous.asset_path = "gltf/ambiguous.glb".into();
         assert!(ambiguous.validated_transform(&map, bounds).is_err());
-    }
-
-    #[test]
-    fn primitive_target_rejects_scene_hierarchy_water_bindings() {
-        let mut value = record();
-        value.asset_target = crate::ScenePlacementAssetTarget::Primitive {
-            mesh: 1,
-            primitive: 0,
-            material: None,
-            collision: false,
-        };
-        value.water_surfaces.push(crate::ScenePlacementWaterSurface {
-            mesh_index: 1,
-            node_path: vec!["水面对象".to_owned()],
-            mesh_name: "水面网格".to_owned(),
-            kind: crate::ScenePlacementWaterKind::Horizontal,
-            flow_speed: 1.0,
-            height_offset: 0.0,
-        });
-        let scene_id = SceneId::parse("MAP-primitive-water").expect("测试场景ID合法");
-        let error = value
-            .validated_transform(
-                &scene_id,
-                Rect::from_corners(Vec2::splat(-10.0), Vec2::splat(10.0)),
-            )
-            .expect_err("直接primitive没有Scene0节点树，必须拒绝整网格水绑定");
-
-        assert!(error.contains("单primitive"));
     }
 }

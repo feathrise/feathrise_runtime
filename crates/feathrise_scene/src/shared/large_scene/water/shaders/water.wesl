@@ -64,7 +64,7 @@ fn water_wrap_safe_phase_offset(elapsed: f32, angular_speed: f32) -> f32 {
     ) * WATER_TAU; // 相位始终限制在一圈内，长时间和高速水流也不损失f32三角精度。
 }
 
-// 生成样条用UV1.y、整网格赋水用uniform流向x槽写入同一高位哨兵；常规单位流向和普通UV1都不会误命中。
+// 样条生成器在 UV1.y 写入高位样式哨兵，避免把普通 UV1 误判成样条。
 const RIBBON_STYLE_SENTINEL: f32 = 16.0;
 
 // 将零到一权重转换为两端无折角的三次平滑曲线。
@@ -183,26 +183,21 @@ fn sample_dynamic_water(
     );
     let bank_fade = water_bank_fade(rest_uv, surface_settings.x);
 
-    // 整网格水在原本只接受单位流向的x槽写入`16 + style`，使Shader直接把原UV0解释为沿程米和横向零到一。
-    let encoded_whole_mesh_style = surface_settings.y - RIBBON_STYLE_SENTINEL;
-    let whole_mesh_mode = encoded_whole_mesh_style >= -0.5 && encoded_whole_mesh_style <= 2.5;
     // 普通湖面仍使用每层统一流向；零向量按旧版东西向安全回退。
     var flow_direction = surface_settings.yz;
-    if whole_mesh_mode || dot(flow_direction, flow_direction) <= 0.000001 {
+    if dot(flow_direction, flow_direction) <= 0.000001 {
         flow_direction = vec2<f32>(1.0, 0.0);
     } else {
         flow_direction = normalize(flow_direction);
     }
     let cross_direction = vec2<f32>(-flow_direction.y, flow_direction.x);
     let encoded_ribbon_style = rest_uv_b.y - RIBBON_STYLE_SENTINEL; // 先从专用UV1.y解码样条样式。
-    let spline_ribbon_mode = encoded_ribbon_style >= -0.5 && encoded_ribbon_style <= 2.5; // 只接受哨兵附近的河流、急流和瀑布三种样式。
-    let ribbon_mode = whole_mesh_mode || spline_ribbon_mode; // 整网格和旧样条共用后续稳定沿程流场。
-    let spline_ribbon_style = select(0.0, max(encoded_ribbon_style, 0.0), spline_ribbon_mode);
-    let ribbon_style = select(spline_ribbon_style, max(encoded_whole_mesh_style, 0.0), whole_mesh_mode); // uniform哨兵优先，不读可能存在的普通UV1。
+    let ribbon_mode = encoded_ribbon_style >= -0.5 && encoded_ribbon_style <= 2.5;
+    let ribbon_style = select(0.0, max(encoded_ribbon_style, 0.0), ribbon_mode);
     let rapid_weight = clamp(ribbon_style, 0.0, 1.0);
     let waterfall_weight = clamp(ribbon_style - 1.0, 0.0, 1.0);
     let surface_flow_speed = max(surface_settings.w, 0.0); // 湖面保存统一作者速度，样条描述则保存沿程截面的稳定平均速度。
-    let local_flow_speed = select(surface_flow_speed, max(rest_uv_b.x, 0.0), spline_ribbon_mode && !whole_mesh_mode); // 只有旧样条从UV1.x读局部速度，整网格始终使用uniform作者速度。
+    let local_flow_speed = select(surface_flow_speed, max(rest_uv_b.x, 0.0), ribbon_mode);
     let visual_flow_speed = min(surface_flow_speed, 8.0); // 八米每秒上限避免极端作者值在常见帧率下退化成时间频闪。
     var primary_phase = dot(rest_local_position.xz, flow_direction * 0.105 + cross_direction * 0.035)
         - water_wrap_safe_phase_offset(elapsed, 1.10 * local_flow_speed);
@@ -216,7 +211,7 @@ fn sample_dynamic_water(
     } else {
         base_normal = normalize(base_normal);
     }
-    let has_valid_flow_tangent = dot(rest_local_tangent, rest_local_tangent) > 0.000001; // 缺TANGENT时不得把固定+X误当作整网格真实下游方向。
+    let has_valid_flow_tangent = dot(rest_local_tangent, rest_local_tangent) > 0.000001; // 缺TANGENT时不得把固定+X误当作样条真实下游方向。
     var flow_tangent = rest_local_tangent;
     if !has_valid_flow_tangent {
         flow_tangent = vec3<f32>(flow_direction.x, 0.0, flow_direction.y);

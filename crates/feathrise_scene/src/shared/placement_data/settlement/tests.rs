@@ -25,7 +25,6 @@ fn ordinary_record(id: &str) -> ScenePlacementRecord {
         terrain_offset: 0.0,
         yaw_degrees: 0.0,
         scale: [1.0; 3],
-        water_surfaces: Vec::new(),
     }
 }
 
@@ -45,7 +44,6 @@ fn install_settlement_runtime(app: &mut App) {
         .add_observer(cancel_removed_candidate_world_asset)
         .add_observer(queue_inserted_placement_world_ready)
         .add_observer(queue_inserted_placement_grounding_ready)
-        .add_observer(queue_inserted_placement_water_status)
         .add_observer(queue_inserted_placement_collision_ready)
         .add_systems(Update, process_pending_placement_settlements); // Update只消费FIFO，不迭代全部候选Query。
 }
@@ -113,7 +111,6 @@ fn settled_root_keeps_pending_marker_until_whole_candidate_adoption() {
                 generation: 7, // 当前测试代次。
                 revision: 3,   // 当前测试修订。
             },
-            DynamicWaterMeshOverrideStatus::Ready, // 水体结果已经明确成功。
         ))
         .id(); // 此时没有World门，因此状态observer不会入队。
     app.insert_resource(state_with_candidate(
@@ -162,7 +159,6 @@ fn source_grounding_only_settles_after_matching_propagated_epoch() {
         ordinary_pending_instance("glb-child-grounding", gate.clone()),
         PlacementPendingInstance,
         PlacementPendingRevision { generation: 4, revision: 7 },
-        DynamicWaterMeshOverrideStatus::Ready,
         SourceGroundingRequired,
     )).id();
     app.insert_resource(state_with_candidate(staging, candidate, 4, 7, false, gate));
@@ -178,79 +174,6 @@ fn source_grounding_only_settles_after_matching_propagated_epoch() {
     app.update();
     assert!(app.world().get::<PlacementWorldInstanceReady>(candidate).is_none());
     assert!(app.world().resource::<ScenePlacementRuntimeState>().staging.as_ref().unwrap().ready_roots.contains(&candidate));
-}
-
-#[test]
-fn same_frame_world_ready_and_pending_status_are_order_independent() {
-    let mut app = App::new(); // 模拟GLB热更同帧由两个observer写入World门与水状态。
-    install_settlement_runtime(&mut app); // 使用正式FIFO合并路径。
-    let staging_root = app.world_mut().spawn_empty().id(); // 候选容器身份。
-    let gate = PlacementInstanceGate::new(false); // 根和候选批次使用同一Pending门。
-    let pending = PlacementPendingRevision {
-        generation: 8, // 当前测试代次。
-        revision: 4,   // 当前测试修订。
-    };
-    let candidate = app
-        .world_mut()
-        .spawn((
-            ordinary_pending_instance("order-independent", gate.clone()), // 明确走普通根既有联合门。
-            PlacementPendingInstance,                                     // 热更期间继续隐藏。
-            PlacementPendingRevision {
-                generation: pending.generation, // 根代次与事务一致。
-                revision: pending.revision,     // 根修订与事务一致。
-            },
-            DynamicWaterMeshOverrideStatus::Ready, // 模拟上轮旧实例成功状态。
-        ))
-        .id();
-    app.insert_resource(state_with_candidate(
-        staging_root,
-        candidate,
-        8,
-        4,
-        true,
-        gate,
-    )); // 旧实例已经授信。
-    {
-        let mut state = app.world_mut().resource_mut::<ScenePlacementRuntimeState>(); // 新World ready首先撤销旧信用。
-        assert!(invalidate_candidate_root_readiness(
-            &mut state, candidate, &pending
-        )); // 同修订换代必须命中当前根。
-    }
-    app.world_mut().entity_mut(candidate).insert((
-        PlacementWorldInstanceReady(0),          // 新World层级已完成。
-        DynamicWaterMeshOverrideStatus::Pending, // 新水体仍在有界预检。
-    )); // 两次Insert无论内部组件顺序如何都只占一个FIFO席位。
-
-    assert_eq!(app.world().resource::<PlacementSettlementQueue>().len(), 1); // 同根事件已经合并。
-    app.update(); // 处理时读取同帧最终Pending值。
-    assert!(
-        !app.world()
-            .resource::<ScenePlacementRuntimeState>()
-            .staging
-            .as_ref()
-            .expect("候选仍存在")
-            .ready_roots
-            .contains(&candidate)
-    ); // 旧Ready不能因observer顺序短暂回流。
-    assert!(
-        app.world()
-            .get::<PlacementWorldInstanceReady>(candidate)
-            .is_some()
-    ); // World门保留等待后续水状态事件。
-
-    app.world_mut()
-        .entity_mut(candidate)
-        .insert(DynamicWaterMeshOverrideStatus::Ready); // 后续水体成功Insert再次定向入队。
-    app.update(); // 只有最新最终状态才可授信。
-    assert!(
-        app.world()
-            .resource::<ScenePlacementRuntimeState>()
-            .staging
-            .as_ref()
-            .expect("候选仍存在")
-            .ready_roots
-            .contains(&candidate)
-    ); // 第二次联合门完整成功后恢复Ready。
 }
 
 #[test]
@@ -274,7 +197,6 @@ fn stale_building_collision_generation_cannot_authorize_reloaded_world() {
                 revision: 9,    // 当前测试文件修订。
             },
             PlacementWorldInstanceReady(0), // 新World已经完成联合结算所需的渲染门。
-            DynamicWaterMeshOverrideStatus::Ready, // 本夹具没有水覆盖且已明确Ready。
             PlacementBuildingCollisionGeneration {
                 world_ready: 2,     // Scene0已经进入第二代World。
                 collision_ready: 1, // Avian仍只完成第一代旧碰撞。
@@ -324,61 +246,6 @@ fn stale_building_collision_generation_cannot_authorize_reloaded_world() {
             .ready_roots
             .contains(&candidate)
     ); // 只有World与碰撞代次完全相等才授信。
-}
-
-#[test]
-fn failed_latest_water_keeps_credit_revoked_and_fails_revision() {
-    let mut app = App::new(); // 构造一根等待最新水结果的隐藏候选。
-    install_settlement_runtime(&mut app); // 使用状态Insert定向事件。
-    let staging_root = app.world_mut().spawn_empty().id(); // 失败时保留隐藏容器供修复重试。
-    let gate = PlacementInstanceGate::new(false); // 根和候选批次使用同一Pending门。
-    let candidate = app
-        .world_mut()
-        .spawn((
-            ordinary_pending_instance("failed-water", gate.clone()), // 普通根只等待World与水状态。
-            PlacementPendingInstance,                                // 失败候选不得暴露。
-            PlacementPendingRevision {
-                generation: 9, // 当前测试代次。
-                revision: 5,   // 当前测试修订。
-            },
-            DynamicWaterMeshOverrideStatus::Pending, // 初值不会在World门之前入队。
-        ))
-        .id();
-    app.insert_resource(state_with_candidate(
-        staging_root,
-        candidate,
-        9,
-        5,
-        false,
-        gate,
-    )); // 安装当前候选事务。
-    app.world_mut().entity_mut(candidate).insert((
-        PlacementWorldInstanceReady(0), // World门已经完成。
-        DynamicWaterMeshOverrideStatus::Failed("新GLB缺少有效UV0".to_owned()), // 最新水预检明确失败。
-    ));
-
-    app.update(); // 固定预算结算必须拒绝整份修订。
-
-    let world = app.world(); // 读取失败诊断和Ready集合。
-    assert!(
-        !world
-            .resource::<ScenePlacementRuntimeState>()
-            .staging
-            .as_ref()
-            .expect("失败候选保留等待修复")
-            .ready_roots
-            .contains(&candidate)
-    ); // Failed根不得取得任何旧信用。
-    assert_eq!(
-        world.resource::<ScenePlacementRuntimeStatus>().phase,
-        ScenePlacementRuntimePhase::Failed
-    ); // 可见状态必须阻止候选原子采用。
-    assert!(
-        world
-            .resource::<ScenePlacementRuntimeStatus>()
-            .detail
-            .contains("缺少有效UV0")
-    ); // 保留水体模块精确诊断。
 }
 
 #[test]
@@ -499,7 +366,6 @@ fn stable_frames_with_8192_pending_roots_leave_directed_queue_empty() {
                 generation: 11, // 所有根共享同一测试代次。
                 revision: 7,    // 所有根共享同一测试修订。
             },
-            DynamicWaterMeshOverrideStatus::Pending, // 没有World门时状态Insert不会进入结算FIFO。
             Name::new(format!("稳定根_{index}")),    // 保证实体真实存在且易于失败定位。
         ));
     }
@@ -536,7 +402,6 @@ fn cancelled_candidate_retires_stale_settlements_at_128_per_frame() {
                     revision: 8,    // 已取消旧修订。
                 },
                 PlacementWorldInstanceReady(0), // 确保处理Query能命中并进入无staging分支。
-                DynamicWaterMeshOverrideStatus::Ready, // 陈旧成功值不得产生新信用。
             ))
             .id();
         roots.push(entity); // 队列随后按这些稳定Entity定向退役。

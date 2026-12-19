@@ -27,7 +27,7 @@ pub(super) fn collect_preview(
                 ready.matches(collision)
                     && ready.scale == global.scale()
                     && instance.is_active()
-                    && instance.matches_record(&target.scene_id, &target.record, &[])
+                    && instance.matches_record(&target.scene_id, &target.record)
                     && global.to_matrix().is_finite()
                     && global.to_matrix().inverse().is_finite()
                     && target

@@ -7,11 +7,10 @@ use feathrise_scene_content::SceneId; // 候选容器名称继续使用重建系
 use avian3d::prelude::{RigidBody, RigidBodyDisabled}; // 所有内置盒共享禁用候选刚体，采用/退役只切换一次物理门。
 
 use crate::BuildingVegetationClearanceState; // 建筑候选与显式实例在同一原子采用点发布正式净空。
-use crate::shared::large_scene::DynamicWaterMeshOverrides; // 候选根携带当前JSON快照，World ready后空覆盖直通、非空覆盖进入单根队列。
 
 use super::super::building_placement_collision; // 建筑正式根与F12预览共用真实网格静态碰撞。
 use super::super::components::{
-    ScenePlacementInstance, ScenePlacementWaterEvidence,
+    ScenePlacementInstance,
     PlacementBuildingCollisionGeneration, PlacementInstanceGate, PlacementPendingInstance,
     PlacementDirectSource, PlacementPendingRevision, PlacementStagingRoot,
 }; // 候选批次通过共享门保持作者身份原子切换。
@@ -170,13 +169,11 @@ fn spawn_ready_placement(
         return Ok((root, !plan.record.asset_target.is_builtin_mesh()));
     }
     {
-        let has_water_surfaces = !plan.record.water_surfaces.is_empty();
         let mut root_commands = commands.spawn((
             Name::new(format!("场景实例_{}", plan.record.id)),
             WorldAssetRoot(plan.scene.clone()),
             plan.transform,
             ScenePlacementInstance::new_pending(scene_id, &plan.record, gate.clone()),
-            DynamicWaterMeshOverrides::new(plan.record.water_surfaces.clone()), // 空数组也保留热改入口，新值不复制World实例。
             PlacementPendingInstance,
             PlacementPendingRevision {
                 generation,
@@ -211,14 +208,11 @@ fn spawn_ready_placement(
                 .insert(PlacementBuildingCollisionGeneration::default())
                 .observe(super::super::settlement::on_placement_building_collision_ready);
         }
-        if has_water_surfaces {
-            root_commands.insert(ScenePlacementWaterEvidence); // 保存等待只查询全图最多256项非空水体根。
-        }
         let entity = root_commands
-            .observe(super::super::settlement::on_placement_instance_ready) // 实例完成只写门标记，下一Update再与赋水结果合并结算。
-            .observe(super::super::settlement::on_placement_progress) // 水体增量任务只用定向真实推进脉冲续接同一候选门。
+            .observe(super::super::settlement::on_placement_instance_ready) // 实例完成只写门标记，下一Update再与碰撞结果合并结算。
+            .observe(super::super::settlement::on_placement_progress) // 来源贴地任务只用定向真实推进脉冲续接同一候选门。
             .id();
-        Ok((entity, false)) // Scene0必须等待World与可选水体联合门发送真实Ready信用。
+        Ok((entity, false)) // Scene0必须等待World与碰撞联合门发送真实Ready信用。
     }
 }
 
@@ -281,7 +275,7 @@ fn spawn_placement_batch(
                 &staging.gate, staging.generation, staging.revision)?
         };
         if immediately_ready {
-            staging.ready_roots.insert(entity); // 两个依赖已Ready且无Scene水体事务，可直接取得候选信用。
+            staging.ready_roots.insert(entity); // 两个依赖已Ready，可直接取得候选信用。
         }
         staging.roots.push(entity); // 采用时不扫描世界，只解除本候选已知根的隔离标记。
         if plan.record.terrain_patch.is_some() {

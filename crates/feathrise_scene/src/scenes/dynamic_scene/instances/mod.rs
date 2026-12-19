@@ -81,8 +81,7 @@ pub(super) fn install(app: &mut App) {
         .add_resident_systems(Update, driver::drive.after(SceneInstanceGraphPublishSet)
             .before(crate::SceneApplicationSet::PublishSource)
             .after(crate::shared::world_asset_lifecycle::WorldAssetLifecycleSystems::InvalidateRoots)
-            .after(crate::shared::placement_data::PlacementCollisionPreparation)
-            .after(crate::shared::large_scene::DynamicWaterMeshOverrideSystems::ProcessPending))
+            .after(crate::shared::placement_data::PlacementCollisionPreparation))
         .add_resident_systems(Update, driver::publish_startup.after(driver::drive)
             .before(crate::shared::scene_runtime::complete_scene_startup))
         .add_resident_systems(PostUpdate, super::vegetation::follow_subscene_blade_windows

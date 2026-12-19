@@ -490,7 +490,7 @@ pub(super) fn prepare_pending_blade_meshes(
     prepare_blade_mesh_handles(meshes, handles)
 }
 
-/// 模型、二维与体积植被在发布前使用同一顶点ABI门；不再为新表面维护另一种UV规则。
+/// 二维和体积地形的植被在发布前共用顶点布局校验。
 pub(super) fn prepare_blade_mesh_handles(
     meshes: &mut ResMut<Assets<Mesh>>,
     handles: impl IntoIterator<Item = (Handle<Mesh>, String)>,
@@ -587,7 +587,6 @@ mod tests {
             }))
             .unwrap(); // 只反序列化，不分配高度。
         let vegetation = SceneVegetationAsset {
-            model_surfaces: Vec::new().into(),
             schema_version: SCENE_SCHEMA_VERSION,
             scene_id: manifest.id.clone(),
             layers: Vec::new(),

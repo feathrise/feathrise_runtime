@@ -8,7 +8,7 @@ use feathrise_scene_content::{
     SceneWaterRiver, SceneWaterSegmentKind, SceneWaterSplinePoint, SceneWaterfall,
 }; // 公共作者类型是河流、急流与瀑布的唯一数据来源。
 
-use super::constants::RIBBON_STYLE_SENTINEL; // 样条与Blender导入整网格共用唯一UV1模式哨兵，避免Rust编码分叉。
+use super::constants::RIBBON_STYLE_SENTINEL; // 样条UV1与水面着色器约定相同的样式哨兵。
 use super::footprint::RibbonWaterFootprint; // 斜河互动足迹逐顶点复用实际渲染三角剖分。
 use super::painted::{
     BuiltWaterSurface, PaintedWaterMeshData, WaterSurfaceDescriptor, WaterSurfaceKind,

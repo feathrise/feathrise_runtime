@@ -89,7 +89,6 @@ fn grass_pending(app: &mut App) -> super::super::resources::DynamicVegetationPen
         densities: [(layer.id.clone(), image.clone())].into(),
         nonzero_layers: [layer.id.clone()].into(),
         definition: SceneVegetationAsset {
-            model_surfaces: Vec::new().into(),
             schema_version: feathrise_scene_content::SCENE_SCHEMA_VERSION,
             scene_id: manifest.id.clone(),
             layers: vec![layer],

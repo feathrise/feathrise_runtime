@@ -135,7 +135,10 @@ fn surface_render_lookup_selects_one_of_two_clipmap_objects_and_applies_pose_onc
         let mesh = meshes.add(Rectangle::new(64.0, 64.0));
         let display = world.spawn((Mesh3d(mesh.clone()), local)).id();
         addresses.insert(path, entity);
-        scenes.values.insert(entity, DynamicSceneRuntimeState { active_scene_id: Some(owner.clone()), root: Some(root), ..default() });
+        // 显示查询只接受已绑定高度资源的活动地形。两个独立对象分别登记自己的高度清单。
+        scenes.values.insert(entity, DynamicSceneRuntimeState { active_scene_id: Some(owner.clone()), root: Some(root),
+            sparse_height_path: Some(format!("scenes/MAP-surface-lookup/{name}/height_tiles.scene_height_manifest.json").into()),
+            ..default() });
         let mut clipmap = SparseClipmapRuntime::default();
         clipmap.applied = Some(DisplayBuildIdentity { scene_id: owner.clone(), root, plan: plan.clone() });
         clipmap.display = Some(display);

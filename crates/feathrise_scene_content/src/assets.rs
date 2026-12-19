@@ -171,9 +171,6 @@ pub struct SceneVegetationAsset {
     /// 可选作者图层图；缺少时F12从正式层无损生成一对一作者层，运行时始终忽略该字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authoring: Option<SceneVegetationAuthoring>,
-    /// 模型种植面与二维密度共用图层规则；稳定对象身份不依赖碰撞或地形容器。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub model_surfaces: std::sync::Arc<Vec<std::sync::Arc<crate::ModelSurfaceVegetation>>>,
 }
 
 impl Default for SceneVegetationAsset {
@@ -183,7 +180,6 @@ impl Default for SceneVegetationAsset {
             scene_id: SceneId::default(),
             layers: Vec::new(),
             authoring: None,
-            model_surfaces: Vec::new().into(),
         }
     }
 }
@@ -1234,8 +1230,4 @@ pub struct ScenePlacementRecord {
     pub yaw_degrees: f32,
     /// 三轴缩放。
     pub scale: [f32; 3],
-    /// 由Blender完成拓扑后，在当前实例内按节点路径与网格名赋予的整网格水体覆盖。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    // 旧摆放JSON缺少字段时保持普通模型；空覆盖也不污染新保存文件。
-    pub water_surfaces: Vec<crate::placement_water::ScenePlacementWaterSurface>, // 每个节点路径与网格名组合最多出现一次，正式采用前由公共纯校验确认。
 }

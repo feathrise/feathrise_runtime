@@ -83,7 +83,7 @@ pub(super) fn calculate_player_ripple_sample(
         // 同时返回限幅高度和归一化颜色信号，保证两种表现来自完全相同的波形。
         height: ripple_height.clamp(-PLAYER_RIPPLE_MAX_HEIGHT, PLAYER_RIPPLE_MAX_HEIGHT)
             * bank_fade, // 限制叠加高度并让波纹在两侧埋边处归零。
-        visual_signal: visual_signal.clamp(-1.0, 1.0) * bank_fade, // 限制颜色对比并让岸边保持 Blender 原生颜色。
+        visual_signal: visual_signal.clamp(-1.0, 1.0) * bank_fade, // 限制颜色对比并让岸边保持作者指定的颜色。
     } // 返回当前顶点的完整玩家波纹采样。
 } // 结束玩家互动波纹采样计算。
 

@@ -176,8 +176,7 @@ impl SceneTerrainKind {
     /// 旧数据水域后端是否能从该地形路线取得完整GLB河床。
     ///
     /// SparseClipmap的静水与样条水使用各自专用后端；这里仍返回false，避免误入
-    /// 要求完整高度缓存与CPU地形网格的构建器。摆放GLB的整网格赋水只依赖对象
-    /// 自身的网格、层级和UV，三类地形共用该入口，不受此地形河床能力门限制。
+    /// 要求完整高度缓存与CPU地形网格的构建器。
     pub const fn supports_glb_derived_water(self) -> bool {
         false
     }

@@ -126,7 +126,7 @@ mod tests {
         assert_eq!(world.get::<GameplayCounter>(child).unwrap().0, 456);
         assert_eq!(world.get::<ChildOf>(child).unwrap().parent(), root);
         assert_eq!(world.get::<Transform>(root).unwrap().translation, Vec3::new(9.0, 2.0, 3.0));
-        assert!(world.get::<ScenePlacementInstance>(root).unwrap().matches_record(&after.scene_id, &after.placements[0], &[]));
+        assert!(world.get::<ScenePlacementInstance>(root).unwrap().matches_record(&after.scene_id, &after.placements[0]));
     }
     #[test]
     fn spot_pitch_updates_the_engineering_view_light_without_replacing_its_root() {

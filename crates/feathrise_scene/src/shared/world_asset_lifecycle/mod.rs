@@ -1,7 +1,7 @@
 //! `WorldAsset`热重载的定向根epoch、固定容量索引与有界失效分发。
 //!
 //! 【功能设计】Bevy 0.19原地热重载会复用`InstanceId`，因此本域在`Update`
-//! （严格早于`SpawnScene`）先推进资产epoch。旧水工作和隐藏候选立即失去采用资格；
+//! （严格早于`SpawnScene`）先推进资产epoch。旧版隐藏候选立即失去采用资格；
 //! 根级Pending/Ready集合再按固定预算定向撤销，新`WorldInstanceReady`必须携当前epoch重新授信。
 
 mod index;
@@ -14,7 +14,6 @@ use bevy::prelude::*;
 use bevy::world_serialization::{WorldAsset, WorldAssetRoot};
 use std::collections::VecDeque;
 
-use crate::shared::large_scene::DynamicWaterMeshOverrides;
 use crate::shared::placement_data::{
     ScenePlacementRuntimeState, ScenePlacementRuntimeStatus, complete_world_asset_invalidation,
     observe_world_asset_event, world_asset_event_is_relevant,
@@ -39,7 +38,7 @@ pub(crate) struct WorldAssetRootEpochInvalidated {
     pub(crate) ready_after_event: bool,
 }
 
-/// 供水体任务和placement结算建立显式调度依赖。
+/// 供摆放候选结算建立显式调度依赖。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
 pub(crate) enum WorldAssetLifecycleSystems {
     CollectEvents,
@@ -66,7 +65,7 @@ fn synchronize_placement_message_gate(
     changed
 }
 
-/// 唯一WorldAsset消息读者同时驱动水体epoch和候选Scene加载状态，避免两个游标双重换代。
+/// 同一 WorldAsset 消息游标驱动资产版本与候选场景的加载状态。
 fn collect_world_asset_lifecycle_events(
     mut cursor: Local<MessageCursor<AssetEvent<WorldAsset>>>,
     mut pending: Local<VecDeque<AssetEvent<WorldAsset>>>,
@@ -103,7 +102,7 @@ fn collect_world_asset_lifecycle_events(
     if let Some(state) = placement_state.as_deref_mut()
         && !index.events_caught_up()
     {
-        state.world_asset_events_caught_up = false; // 必须早于本帧水工作和候选采用关闭全局门。
+        state.world_asset_events_caught_up = false; // 必须早于本帧候选采用关闭全局门。
     }
     let count = pending.len().min(WORLD_ASSET_EVENT_BUDGET_PER_FRAME);
     for event in pending.drain(..count) {
@@ -183,22 +182,10 @@ fn process_world_asset_root_invalidations(
     }
 }
 
-/// 覆盖组件插入时登记当前强Scene0句柄；同一bundle重复通知保持幂等。
-fn register_inserted_mesh_override_root(
-    insert: On<Insert<DynamicWaterMeshOverrides>>,
-    roots: Query<&WorldAssetRoot>,
-    mut index: ResMut<WorldAssetLifecycleIndex>,
-) {
-    let Ok(root) = roots.get(insert.entity) else {
-        return;
-    };
-    index.register(insert.entity, root.0.id());
-}
-
-/// `WorldAssetRoot`后插入或替换时把既有覆盖组件迁到新资产桶。
+/// 只为摆放实例登记资产根，替换资源时迁到新资产桶。
 fn register_inserted_world_asset_root(
     insert: On<Insert<WorldAssetRoot>>,
-    roots: Query<&WorldAssetRoot, Or<(With<DynamicWaterMeshOverrides>, With<crate::shared::placement_data::PlacementPendingInstance>, With<crate::shared::placement_data::ScenePlacementInstance>)>>,
+    roots: Query<&WorldAssetRoot, Or<(With<crate::shared::placement_data::PlacementPendingInstance>, With<crate::shared::placement_data::ScenePlacementInstance>)>>,
     mut index: ResMut<WorldAssetLifecycleIndex>,
 ) {
     let Ok(root) = roots.get(insert.entity) else {
@@ -209,7 +196,7 @@ fn register_inserted_world_asset_root(
 
 fn unregister_discarded_world_asset_root(
     discard: On<Discard<WorldAssetRoot>>,
-    roots: Query<(), Or<(With<DynamicWaterMeshOverrides>, With<crate::shared::placement_data::PlacementPendingInstance>, With<crate::shared::placement_data::ScenePlacementInstance>)>>,
+    roots: Query<(), Or<(With<crate::shared::placement_data::PlacementPendingInstance>, With<crate::shared::placement_data::ScenePlacementInstance>)>>,
     mut index: ResMut<WorldAssetLifecycleIndex>,
 ) {
     if roots.contains(discard.entity) {
@@ -217,14 +204,7 @@ fn unregister_discarded_world_asset_root(
     }
 }
 
-fn unregister_removed_mesh_override_root(
-    remove: On<Remove<DynamicWaterMeshOverrides>>,
-    mut index: ResMut<WorldAssetLifecycleIndex>,
-) {
-    index.unregister(remove.entity);
-}
-
-/// 两个上层插件都会调用；首个调用者完成唯一资源、系统和observer安装。
+/// 复用同一个消息游标，防止重复安装。
 pub(crate) fn install_world_asset_lifecycle(app: &mut App) {
     if app.world().contains_resource::<WorldAssetLifecycleIndex>() {
         return;
@@ -246,12 +226,10 @@ pub(crate) fn install_world_asset_lifecycle(app: &mut App) {
             Update,
             (process_world_asset_root_invalidations, ApplyDeferred)
                 .chain()
-                .in_set(WorldAssetLifecycleSystems::InvalidateRoots), // observer命令在水处理与候选采用前显式落地。
+                .in_set(WorldAssetLifecycleSystems::InvalidateRoots), // 候选采用前先应用根换代命令。
         )
-        .add_observer(register_inserted_mesh_override_root)
         .add_observer(register_inserted_world_asset_root)
-        .add_observer(unregister_discarded_world_asset_root)
-        .add_observer(unregister_removed_mesh_override_root);
+        .add_observer(unregister_discarded_world_asset_root);
 }
 
 #[cfg(test)]

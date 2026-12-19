@@ -7,9 +7,9 @@ use bevy::asset::AssetId; // 规划身份冻结清单、摆放JSON与去重Scene
 use bevy::prelude::*; // Entity、Transform、Rect与Resource。
 use bevy::world_serialization::{InstanceId, WorldAsset}; // 候选场景强句柄与换代阻断票据都只保存轻量身份。
 use feathrise_scene_content::{
-    BuildingWorldQuad, SceneId, SceneManifestAsset, ScenePlacementRecord, ScenePlacementWaterSurface,
+    BuildingWorldQuad, SceneId, SceneManifestAsset, ScenePlacementRecord,
     SceneMotionAsset, SceneMotionClips, SceneMotionTrack, ScenePlacementsAsset,
-}; // 增量规划冻结输入资产身份、单记录快照及其水体退役游标。
+}; // 增量规划冻结输入资产身份和单记录快照。
 use feathrise_scene_core::state::ScenePhase; // 识别切换场景并清理旧实例。
 
 use super::components::PlacementInstanceGate; // 同批placement共享O(1)作者活动门。
@@ -92,7 +92,7 @@ struct PlacementSettlementQueueLinks {
 /// 生命周期observer只写入发生变化的根；稳定帧不再扫描全部候选原型。
 #[derive(Resource, Default)]
 pub(super) struct PlacementSettlementQueue {
-    head: Option<Entity>, // 下一项需要读取最终World/水联合门状态的根。
+    head: Option<Entity>, // 下一项需要读取最终World/碰撞联合门状态的根。
     tail: Option<Entity>, // 新定向事件以O(1)追加到队尾。
     links: HashMap<Entity, PlacementSettlementQueueLinks>, // 反向索引同时提供去重和根移除取消。
 }
@@ -177,7 +177,7 @@ impl PlacementWorldAssetInvalidations {
             return true; // 未发生资产根替换时，GLB同实例热重载Ready仍然合法。
         };
         if blocked == instance_id {
-            return false; // 旧实例迟到Ready不得重新授信或重建水材质。
+            return false; // 旧实例迟到Ready不得重新授信。
         }
         self.blocked_instances.remove(&entity); // 新InstanceId首次Ready结束换代间隙。
         true
@@ -202,7 +202,7 @@ pub struct ScenePlacementRebuildRequest {
 #[derive(Debug)]
 pub(crate) struct PendingPlacementPlan {
     pub(crate) motion: Option<super::motion::PlacementMotion>,
-    pub(crate) record: ScenePlacementRecord, // 强句柄等待期保留文件内目标、原始变换与赋水数组的同一完整JSON快照。
+    pub(crate) record: ScenePlacementRecord, // 强句柄等待期保留文件内目标与原始变换的同一完整JSON快照。
     pub(crate) scene: Handle<WorldAsset>,  // Scene0继续作为同源GLTF解析与完整场景依赖的强句柄。
     pub(crate) transform: Transform, // 已校验记录一次转换为Bevy运行时变换，不在生成帧重复计算。
 }
@@ -220,20 +220,6 @@ pub(crate) struct PendingPlacementRevision {
     pub(crate) building_clearances: Arc<[BuildingWorldQuad]>, // 全部记录完成后一次冻结，不暴露规划前缀。
     pub(crate) building_clearance_floor_heights: Arc<[f32]>, // 与净空同序的地基层，洞内外共享XZ时仍可区分。
     pub(crate) plans: Vec<PendingPlacementPlan>,
-}
-
-/// 正在校验一条含整网格水体的摆放记录。
-///
-/// 【功能设计】整份JSON不在启动帧深拷贝；只冻结当前一条记录，
-/// 并用水体游标在最多六十四项的独立帧预算下完成稳定身份校验。
-#[derive(Debug)]
-pub(crate) struct PlacementRecordPlanning {
-    pub(crate) source_pose: Transform,
-    pub(crate) record: ScenePlacementRecord, // 基础字段已冻结，水体Vec只追加已通过当帧预算校验的前缀。
-    pub(crate) transform: Transform,       // 基础字段校验后只转换一次运行时变换。
-    pub(crate) total_water_surfaces: usize, // 启动记录时冻结的源绑定数，跨帧变化立即失败。
-    pub(crate) next_water_surface: usize,  // 下一个待校验水体绑定索引。
-    pub(crate) water_identities: HashSet<(Vec<String>, String)>, // 同根节点路径与网格名组合必须唯一。
 }
 
 /// 一次正式摆放文件的有界增量规划事务。
@@ -255,9 +241,7 @@ pub(crate) struct PlacementPlanning {
     pub(crate) world_bounds: Rect,    // 轻量范围在开始时完整校验并冻结。
     pub(crate) total_records: usize,  // 与启动时文档长度一致，变化时失败关闭。
     pub(crate) next_record: usize,    // 下一条未启动校验的记录游标。
-    pub(crate) total_water_surfaces: usize, // 逐记录累计全图二百五十六项硬门。
     pub(crate) ids: HashSet<String>,  // 增量拒绝重复placement ID，不再单帧建全表。
-    pub(crate) current_record: Option<PlacementRecordPlanning>, // 最多保留一条未完成的含水记录。
     pub(crate) plans: Vec<PendingPlacementPlan>, // 已完整校验的前缀，完成时O(1)移入候选修订。
     pub(crate) building_clearances: Vec<BuildingWorldQuad>, // 每条建筑记录完成时追加一个固定大小世界四边形。
     pub(crate) building_clearance_floor_heights: Vec<f32>,  // 固定小预算随该条记录一起追加。
@@ -298,26 +282,11 @@ pub(crate) struct PlacementSceneLoadTracker {
     pub(crate) scene_checks: VecDeque<AssetId<WorldAsset>>, // 每帧只弹出启动帧队列长度内的固定数量。
 }
 
-/// 中途取消规划的拥有型逐项释放游标。
+/// 中途规划和完整候选共用逐项释放游标。
 #[derive(Debug)]
-pub(crate) struct PlacementPlanningRetirement {
-    pub(crate) current_record: Option<PlacementPlanRetirementCursor>, // 跨帧未完成的单记录快照也按水绑定/路径预算释放。
-    pub(crate) water_identities:
-        Option<std::iter::Peekable<hash_set::IntoIter<(Vec<String>, String)>>>, // 当前单记录的节点路径/网格去重身份。
-    pub(crate) current_water_identity: Option<PlacementWaterIdentityRetirement>, // HashSet取出的单项继续逐路径段释放。
-    pub(crate) plans: std::vec::IntoIter<PendingPlacementPlan>, // 已完整校验的强句柄计划前缀。
-    pub(crate) current_plan: Option<PlacementPlanRetirementCursor>, // Vec取出的计划不能连同嵌套水路径整项析构。
-    pub(crate) placement_ids: std::iter::Peekable<hash_set::IntoIter<String>>, // 已见placement稳定ID。
-    pub(crate) scene_ids: hash_set::IntoIter<AssetId<WorldAsset>>, // 已见唯一Scene资产ID。
-    pub(crate) queued_scene_ids: hash_set::IntoIter<AssetId<WorldAsset>>, // 已进入首轮检查队列的Scene ID。
-    pub(crate) scene_checks: vec_deque::IntoIter<AssetId<WorldAsset>>,    // 首轮Scene检查队列。
-}
-
-/// 候选取消或采用后的拥有型逐项释放游标。
-#[derive(Debug)]
-pub(crate) struct PlacementCandidatePlanRetirement {
+pub(crate) struct PlacementPlanItems {
     pub(crate) plans: std::vec::IntoIter<PendingPlacementPlan>, // 完整候选的强句柄计划。
-    pub(crate) current_plan: Option<PlacementPlanRetirementCursor>, // 当前计划的水绑定和路径段跨帧析构游标。
+    pub(crate) current_plan: Option<PlacementPlanRetirementCursor>, // 作者字符串按字节预算逐项释放。
     pub(crate) placement_ids: std::iter::Peekable<hash_set::IntoIter<String>>, // 规划唯一性集合随候选保持到终止边界。
     pub(crate) scene_ids: hash_set::IntoIter<AssetId<WorldAsset>>,             // 资产事件归属全集。
     pub(crate) ready_scene_ids: hash_set::IntoIter<AssetId<WorldAsset>>, // 已Ready的Scene信用。
@@ -325,21 +294,12 @@ pub(crate) struct PlacementCandidatePlanRetirement {
     pub(crate) scene_checks: vec_deque::IntoIter<AssetId<WorldAsset>>,   // Waiting检查队列。
 }
 
-/// 一个强句柄计划或规划中单记录的嵌套析构游标。
+/// 一个强句柄计划的析构游标。
 #[derive(Debug)]
 pub(crate) struct PlacementPlanRetirementCursor {
     pub(crate) id: Option<String>, // placement稳定ID按字符串字节预算释放。
     pub(crate) asset_path: Option<String>, // GLB路径按字符串字节预算释放。
-    pub(crate) scene: Option<Handle<WorldAsset>>, // 强句柄只在全部嵌套水绑定释放后作为顶层计划项释放。
-    pub(crate) water_surfaces: std::vec::IntoIter<ScenePlacementWaterSurface>, // 每项继续拆成路径段游标。
-    pub(crate) current_water_surface: Option<PlacementWaterIdentityRetirement>, // 当前水绑定不允许一次析构完整节点路径。
-}
-
-/// 一个水绑定或去重身份的路径段/网格名析构游标。
-#[derive(Debug)]
-pub(crate) struct PlacementWaterIdentityRetirement {
-    pub(crate) node_path: std::vec::IntoIter<String>, // 节点路径每段同时受路径段和字符串字节预算。
-    pub(crate) mesh_name: Option<String>, // 网格名受字符串字节预算，释放后才算完成一个水绑定。
+    pub(crate) scene: Option<Handle<WorldAsset>>, // 作者字符串释放后再释放强句柄。
 }
 
 /// 一代规划或完整候选的不可见大容器退役所有权。
@@ -348,8 +308,8 @@ pub(crate) struct PlacementWaterIdentityRetirement {
 /// 按固定预算释放计划、稳定ID和Scene依赖身份，避免在交互帧同步析构八千项。
 #[derive(Debug)]
 pub(crate) struct PlacementPlanRetirement {
-    pub(crate) planning: Option<PlacementPlanningRetirement>, // 中途规划各大容器转换为不回扫旧桶的拥有型游标。
-    pub(crate) candidate: Option<PlacementCandidatePlanRetirement>, // 完整计划与Scene集合在同一候选终止边界退役。
+    pub(crate) planning: Option<PlacementPlanItems>, // 中途规划各大容器转换为不回扫旧桶的拥有型游标。
+    pub(crate) candidate: Option<PlacementPlanItems>, // 完整计划与Scene集合在同一候选终止边界退役。
 }
 
 /// 已建立但仍保持隐藏的候选实体树。
@@ -384,14 +344,14 @@ pub(crate) struct PlacementStaging {
     pub(crate) building_clearances: Arc<[BuildingWorldQuad]>, // 候选取消或采用都不复制完整数组。
     pub(crate) building_clearance_floor_heights: Arc<[f32]>, // 与候选净空在同一采用点发布。
     pub(crate) next_plan: usize,
-    /// 仅收录当前代次/修订且最新一次World实例化后整网格水已Ready的根。
+    /// 仅收录当前代次/修订且最新一次World实例化后碰撞已就绪的根。
     pub(crate) ready_roots: HashSet<Entity>, // 每个本批候选根最多授信一次，重复事件不增长。
     /// 相关Scene事件先按AssetId全局阻止采用，根级旧信用随后由共享索引按128项/帧撤销。
     pub(crate) blocked_scene_assets: HashMap<AssetId<WorldAsset>, u64>,
     pub(crate) total_instances: usize,
     /// Commands创建的容器必须至少在下一帧被真实Query观察一次，零placement不能用预留Entity冒充已生成。
     pub(crate) container_observed: bool,
-    /// 任一根的新World实例或水状态换代都会推进，令在途完整复验从头开始。
+    /// 任一根的新World实例或碰撞状态换代都会推进，令在途完整复验从头开始。
     pub(crate) eligibility_epoch: u64,
     pub(crate) verification_epoch: u64,
     pub(crate) verification_cursor: usize,
@@ -452,7 +412,7 @@ pub(crate) struct ScenePlacementRuntimeState {
     pub(crate) building_preset_revision: u64, // 建筑目录成功换代会触发同一有界 placement 重建链。
     pub(crate) generation: u32,
     pub(crate) revision: u32,
-    /// 记录与整网格水体正在按固定预算生成强Scene0句柄计划。
+    /// 记录正在按固定预算生成强Scene0句柄计划。
     pub(crate) planning: Option<PlacementPlanning>,
     pub(crate) pending: Option<PendingPlacementRevision>,
     /// 已规划完整的去重Scene依赖以队列而非全表`any/all`轮询。

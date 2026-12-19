@@ -1,13 +1,11 @@
-//! 二维密度页与稀疏模型样本共用的单点作者组解析；调用方在后台冻结完整结果。
-use std::collections::BTreeMap;
-use crate::{SceneVegetationAsset, SceneVegetationAuthorGroup, SceneVegetationAuthorGroupMode,
-    SceneVegetationOutputMergeMode};
+//! 地形植被密度的单点作者组解析。
+use crate::SceneVegetationAuthorGroupMode;
 
 /// 密度之外的稳定层参数；同一组内数组顺序就是作者目录顺序。
 #[derive(Clone, Copy)]
 pub struct VegetationGroupLayer { pub priority: i32, pub weight: f32 }
 
-/// 组规则唯一实现，二维编译、模型草木和检查器均使用同一水填充及稳定覆盖选择。
+/// 组规则唯一实现，二维编译和检查器均使用同一水填充及稳定覆盖选择。
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_vegetation_group(mode: SceneVegetationAuthorGroupMode, capacity: f32,
     threshold: f32, seed: u64, cell_meters: f32, layers: &[VegetationGroupLayer],
@@ -70,59 +68,6 @@ pub fn resolve_vegetation_group(mode: SceneVegetationAuthorGroupMode, capacity: 
             }
             output[winner] = demands[winner]; // 取得所有权仍保留原需求，不把小密度放大到一。
         }
-    }
-}
-
-struct Layer { id: String, output: usize, opacity: f32, parameters: VegetationGroupLayer }
-struct Group { definition: SceneVegetationAuthorGroup, layers: Vec<Layer> }
-
-/// 构建一次的后台样本编译器；模型样本保存作者层 ID，运行结果仅引用正式输出下标。
-pub struct SurfaceVegetationCompiler { groups: Vec<Group>, outputs: BTreeMap<String, usize>, count: usize }
-impl SurfaceVegetationCompiler {
-    pub fn new(definition: &SceneVegetationAsset) -> Result<Self, String> {
-        let outputs: BTreeMap<_,_> = definition.layers.iter().enumerate().map(|(i,l)| (l.id.clone(),i)).collect();
-        if outputs.len() != definition.layers.len() { return Err("植被正式输出 ID 重复".into()); }
-        let mut groups = Vec::new();
-        if let Some(authoring) = &definition.authoring {
-            authoring.validate(&definition.layers)?;
-            for group in authoring.groups.iter().filter(|g| g.enabled) {
-                let layers = authoring.layers.iter().filter(|l| l.enabled && l.group_id == group.id).map(|l| Layer {
-                    id:l.id.clone(), output:outputs[&l.output_layer_id], opacity:l.opacity,
-                    parameters:VegetationGroupLayer {priority:l.priority,weight:l.weight},
-                }).collect();
-                groups.push(Group {definition:group.clone(),layers});
-            }
-        }
-        Ok(Self {groups,outputs,count:definition.layers.len()})
-    }
-    pub fn resolve(&self, source: &[(String,u8)], position: [f32;2]) -> Vec<(usize,u8)> {
-        let mut result = vec![0u8;self.count];
-        if self.groups.is_empty() {
-            // 未含作者图的旧源只允许已存在的正式 ID；坏作者引用不能制造额外输出。
-            for (id,value) in source { if let Some(&i) = self.outputs.get(id) { result[i] = *value; } }
-        }
-        for group in &self.groups {
-            let parameters: Vec<_> = group.layers.iter().map(|l| l.parameters).collect();
-            let demands: Vec<_> = group.layers.iter().map(|l| source.iter().find(|(id,_)| id == &l.id)
-                .map_or(0.,|(_,p)| f32::from(*p)/255.*l.opacity).clamp(0.,1.)).collect();
-            let mut resolved = vec![0.;demands.len()];
-            let g = &group.definition;
-            resolve_vegetation_group(g.mode,g.capacity,g.claim_threshold,g.selection_seed,
-                g.selection_cell_meters,&parameters,&demands,&mut resolved,position);
-            let mut values = vec![0u8;self.count];
-            for (layer,value) in group.layers.iter().zip(resolved) {
-                values[layer.output] = values[layer.output].saturating_add((value.clamp(0.,1.)*255.).round() as u8);
-            }
-            for (destination,value) in result.iter_mut().zip(values) {
-                *destination = match g.output_merge {
-                    SceneVegetationOutputMergeMode::Maximum => (*destination).max(value),
-                    SceneVegetationOutputMergeMode::AddClamped => destination.saturating_add(value),
-                    SceneVegetationOutputMergeMode::ReplaceNonZero if value > 0 => value,
-                    SceneVegetationOutputMergeMode::ReplaceNonZero => *destination,
-                };
-            }
-        }
-        result.into_iter().enumerate().filter(|(_,p)| *p > 0).collect()
     }
 }
 

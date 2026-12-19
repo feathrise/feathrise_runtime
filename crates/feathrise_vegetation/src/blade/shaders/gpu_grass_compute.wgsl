@@ -1483,7 +1483,6 @@ fn volume_camera_keep_probability(point:vec3<f32>,normal:vec3<f32>)->f32 {
 }
 fn classify_volume_candidate(index:u32) {
     volume_source_size=textureDimensions(volume_source);
-    if (grass_patch.grid.w&0x20000000u)!=0u {classify_surface_sample(index);return;}
     let divisions=max(u32(grass_patch.density_world.x),1u);let subcells=divisions*divisions;
     let header=volume_texel(0u);let size=volume_source_size;
     let count=select(size.x*size.y/3u,u32(max(header.x,0.0)),header.w<0.0);
@@ -1536,36 +1535,6 @@ fn classify_volume_candidate(index:u32) {
     let normal_matrix=transpose(mat3x3<f32>(grass_patch.world_to_source[0].xyz,grass_patch.world_to_source[1].xyz,grass_patch.world_to_source[2].xyz));
     let world_normal=normalize(normal_matrix*normal);
     compact_grass[output]=CompactGrassInstance(world_point.x,world_point.y,world_point.z,pack_appearance(seed,root,grass_patch.grid.w,coverage),pack4x8snorm(vec4<f32>(world_normal,1.0)));
-}
-
-// 模型根点来自原primitive/三角面重心细分；只在GPU选择LOD、密度及姿态，不把点重新投到邻面。
-fn classify_surface_sample(index:u32) {
-    if index>=grass_patch.grid.y {return;}
-    let cell=volume_cell(index); let point=cell.value.xyz; let normal=normalize(cell.surface.xyz);
-    let axis=u32(cell.author.w)&3u; let spacing=max(grass_patch.density_world.y,0.01);
-    let fine_cell=vec2<i32>(floor(volume_uv(point,axis)/spacing));
-    let level=(grass_patch.grid.w>>LOD_LEVEL_SHIFT)&LOD_LEVEL_MASK;
-    let world_point=(grass_patch.source_to_world*vec4<f32>(point,1.0)).xyz;
-    let world_focus=(grass_patch.source_to_world*vec4<f32>(grass_patch.focus_radius.xyz,1.0)).xyz;
-    let distance=length(world_point-world_focus); let multiplier=quality_view_distance_multiplier();
-    let limit=max(grass_patch.focus_radius.w*multiplier,0.01);
-    if distance>=limit || !volume_lod_selects(fine_cell,level,spacing,cell,axis) {return;}
-    let seed=hash_u32(u32(cell.author.w)^grass_patch.grid.z);
-    let residency=1.0-smoothstep(limit-clamp(grass_patch.lod_density.z*multiplier,0.01,limit),limit,distance);
-    if probability_rejects(hash_unit(seed^RESIDENCY_FADE_SALT),residency) {return;}
-    atomicAdd(&grass_state.distance_survivors,1u);
-    let side=lod_parent_side(level);
-    // 最细候选各自承担表面积；宽原型按side²稀疏化，保持同一作者密度而不叠加所有档。
-    let probability=density_with_gain(cell.value.w)*cell.surface.w*cell.surface.w/(spacing*spacing*side*side);
-    if probability_rejects(hash_unit(seed^0x165667b1u),probability) {return;}
-    if probability_rejects(hash_unit(seed^CAMERA_PROXIMITY_SALT),volume_camera_keep_probability(point,normal)) {return;}
-    atomicAdd(&grass_state.density_survivors,1u); atomicAdd(&grass_state.surface_survivors,1u);
-    let slot=atomicAdd(&depth_buckets[0u].reserved_instances,1u);
-    if slot>=depth_buckets[0u].capacity {return;}
-    let normal_matrix=transpose(mat3x3<f32>(grass_patch.world_to_source[0].xyz,grass_patch.world_to_source[1].xyz,grass_patch.world_to_source[2].xyz));
-    let world_normal=normalize(normal_matrix*normal); let output=depth_buckets[0u].first_instance+slot;
-    compact_grass[output]=CompactGrassInstance(world_point.x,world_point.y,world_point.z,
-        pack_appearance(seed,volume_uv(point,axis),grass_patch.grid.w,1.0),pack4x8snorm(vec4<f32>(world_normal,1.0)));
 }
 
 @compute @workgroup_size(1) // 单线程收尾在全部分类dispatch完成后生成安全间接实例数。

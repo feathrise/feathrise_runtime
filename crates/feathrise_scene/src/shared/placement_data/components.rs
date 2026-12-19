@@ -9,8 +9,8 @@ use bevy::prelude::*;
 use crate::shared::authoring_version::AuthoringVersion; // 作者重施和正式批次采用是两个独立身份。
 use super::resources::ScenePlacementGateEpoch; // 正式批次变化通知同一World内所有来源域。
 use feathrise_scene_content::{
-    SceneId, SceneMotionMaterialSample, ScenePlacementAssetTarget, ScenePlacementRecord, ScenePlacementWaterSurface,
-}; // 根冻结场景、文件内目标与完整作者记录的非水结构证据，水数组由当前覆盖组件共同证明。
+    SceneId, SceneMotionMaterialSample, ScenePlacementAssetTarget, ScenePlacementRecord,
+}; // 根冻结场景、文件内目标与完整作者记录。
 
 /// 共享批次门的内部状态；数值只写入同一`AtomicU8`，不得持久化或跨进程解释。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,7 +201,7 @@ impl ScenePlacementInstance {
         Ok(updated)
     }
 
-    /// 仅变换热改复用真实运行根；资产、碰撞、赋水与LOD结构变化仍走正式候选。
+    /// 仅变换热改复用真实运行根；资产、碰撞与LOD结构变化仍走正式候选。
     pub fn with_updated_transform_record(&self, record: &ScenePlacementRecord) -> Option<Self> {
         if self.id != record.id || self.asset_path != record.asset_path
             || self.asset_target != record.asset_target || self.building_preset_id != record.building_preset_id
@@ -251,12 +251,11 @@ impl ScenePlacementInstance {
         self.terrain_patch.as_ref()
     }
 
-    /// 当前根与草稿记录及实际水覆盖是否组成同一个完整作者快照。
+    /// 当前根是否对应同一份草稿记录。
     pub fn matches_record(
         &self,
         scene_id: &SceneId,
         record: &ScenePlacementRecord,
-        water_surfaces: &[ScenePlacementWaterSurface],
     ) -> bool {
         self.scene_id == *scene_id // 跨场景同名placement首先失败关闭。
             && self.id == record.id // 同图内稳定ID必须一致。
@@ -269,7 +268,6 @@ impl ScenePlacementInstance {
             && self.translation == record.translation // 平移变化必须由对应预览或正式候选证明。
             && self.rotation == record.rotation() // 旋转变化不能借用旧根Ready。
             && self.scale == record.scale // 缩放变化不能借用旧根Ready。
-            && water_surfaces == record.water_surfaces // 当前覆盖组件补齐可热改的水数组证据。
     }
 
     /// 当前根是否属于已原子采用批次或编辑器自己的独立预览。
@@ -341,7 +339,7 @@ mod builtin_record_update_tests {
             let updated = original.with_author_preview_mesh_lod_policy(expected.mesh_lod).unwrap();
             assert_eq!(updated.is_active(), active);
             assert_eq!(updated.is_pending(), !active);
-            assert!(updated.matches_record(&map, &expected, &[]));
+            assert!(updated.matches_record(&map, &expected));
             assert_ne!(updated.authoring_version(), original.authoring_version());
             assert_eq!(updated.authoring_version(), updated.with_author_preview_mesh_lod_policy(expected.mesh_lod).unwrap().authoring_version());
             gate.activate(); assert!(updated.is_active());
@@ -372,7 +370,7 @@ mod builtin_record_update_tests {
             let refreshed = original.with_updated_record(&changed).unwrap();
             assert_ne!(original.authoring_version(), refreshed.authoring_version(), "同正式批次的后来作者参数也须撤销旧保存租约");
             assert_eq!(refreshed.authoring_version(), refreshed.clone().authoring_version());
-            assert!(refreshed.matches_record(&map, &changed, &[]));
+            assert!(refreshed.matches_record(&map, &changed));
             assert_eq!(refreshed.is_active(), active);
             assert_eq!(refreshed.is_pending(), !active);
             gate.activate();
@@ -513,7 +511,7 @@ mod rain_shelter_gate_tests {
 ///
 /// 【功能设计】直接primitive没有Scene0对象层级和`GltfMeshName`，中央视口只能
 /// 通过本标记命中其可视网格，再从祖先`ScenePlacementInstance`恢复整条摆放记录；
-/// 该路径不会伪造Blender节点、网格水绑定或Scene0展开需求。
+/// 该路径不会伪造Blender节点或Scene0展开需求。
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct ScenePlacementPrimitiveVisual;
 
@@ -550,13 +548,6 @@ pub struct PlacementPendingInstance;
 #[derive(Component, Clone, Debug)]
 pub(super) struct PlacementDirectSource(pub Handle<bevy::world_serialization::WorldAsset>);
 
-/// 标记当前根的`DynamicWaterMeshOverrides`含至少一项作者绑定。
-///
-/// 保存预检只查询本标记与覆盖组件的交集，因此8192个普通placement不会在等待帧被反复扫描；
-/// 正式候选、编辑器预览及F12热改写侧必须与完整覆盖数组同批维护本标记。
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct ScenePlacementWaterEvidence;
-
 /// 标记根在整个隐藏候选生命期中所属的代次/修订。
 ///
 /// 根暂时Ready后仍保留身份，因此GLB热更再次发出`WorldInstanceReady`时
@@ -567,7 +558,7 @@ pub(super) struct PlacementPendingRevision {
     pub(super) revision: u32,
 }
 
-/// 水体增量准备向所属候选根汇报一次真实游标/阶段推进。
+/// 来源贴地准备向所属候选根汇报一次真实游标/阶段推进。
 ///
 /// 事件直接定向到根上注册的observer，不需要全局消息资源；旧代次、已采用或已退役根
 /// 即使迟到触发，也会被observer按当前`PlacementPendingRevision`失败关闭。
@@ -576,7 +567,7 @@ pub(crate) struct ScenePlacementProgressPulse {
     pub entity: Entity,
 }
 
-/// 标记Bevy已完整实例化候选根，等待可选整网格水体接管结果。
+/// 标记Bevy已完整实例化候选根，等待碰撞准备就绪。
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)] // 瞬时门标记只在隐藏候选事务内存在。
 pub(super) struct PlacementWorldInstanceReady(pub(super) u64); // 资产epoch让同InstanceId热重载也不能复用旧WorldReady。
 

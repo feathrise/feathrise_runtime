@@ -36,7 +36,7 @@ fn vertex(vertex_in: Vertex) -> DynamicWaterVertexOutput {
     @if(VERTEX_COLORS) rest_vertex_alpha = vertex.color.a;
     let water_sample = sample_dynamic_water(
         false,
-        globals.time, // 视觉动画读取RenderWorld共享时间，纯视觉整网格水无需逐材质CPU写入。
+        globals.time, // 视觉动画读取RenderWorld共享时间，纯视觉水面无需逐材质CPU写入。
         vertex.position,
         rest_local_normal,
         rest_local_tangent,

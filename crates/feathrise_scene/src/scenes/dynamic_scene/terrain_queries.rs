@@ -338,11 +338,10 @@ impl TerrainObjectQueries<'_, '_> {
     pub fn paint_surface_snapshot(&self, path: &feathrise_scene_content::SceneInstancePath) -> Option<crate::paint_surface::PaintSurfaceSnapshot> {
         let entity = self.runtime.as_ref()?.active_entity(path)?;
         let (instance, _, _) = self.definitions.get(entity).ok()?;
-        let (object, geometry, version) = self.snapshot_at(entity, &instance.source_scene_id, path)?;
+        let (_, geometry, version) = self.snapshot_at(entity, &instance.source_scene_id, path)?;
         Some(crate::paint_surface::PaintSurfaceSnapshot {
-            target: feathrise_scene_content::SurfaceTarget::Terrain { terrain_id: object.id.clone() },
             instance_path: path.clone(), geometry_revision: version.geometry_revision(),
-            geometry: crate::paint_surface::PaintSurfaceGeometry::Terrain(geometry),
+            geometry,
         })
     }
     fn snapshot_at(&self, entity: Entity, owner: &SceneId, path: &feathrise_scene_content::SceneInstancePath) -> Option<(std::sync::Arc<feathrise_scene_content::SceneTerrainObject>, TerrainObjectRaySnapshot, TerrainSurfaceVersion)> {

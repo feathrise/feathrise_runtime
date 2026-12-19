@@ -1,6 +1,6 @@
 //! 正式大场景水面的 GPU 波浪与逐像素沿程流动扩展材质。
 //! 【功能设计】顶点阶段负责真实波高和运动历史；片元阶段只为样条水增加连续流纹、急流白沫和微法线，
-//! Blender或作者提供的颜色、透明度、纹理与StandardMaterial PBR光照契约继续完整保留。
+//! 作者提供的颜色、透明度、纹理与StandardMaterial PBR光照契约继续完整保留。
 
 use bevy::asset::Asset; // GPU水面扩展作为ExtendedMaterial的一部分进入Assets和RenderAssets。
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, StandardMaterial}; // 组合原生PBR材质与自有顶点位移扩展。
@@ -21,7 +21,7 @@ use super::constants::{
     PLAYER_RIPPLE_LIFETIME,         // 单个玩家波源保留秒数。
     PLAYER_RIPPLE_MAX_HEIGHT,       // 多个波源叠加后的几何限幅。
     PLAYER_RIPPLE_SPEED,            // 玩家波前向外传播速度。
-    PLAYER_RIPPLE_TROUGH_DARKENING, // 波谷对Blender原生材质的最大乘色压暗。
+    PLAYER_RIPPLE_TROUGH_DARKENING, // 波谷对原生材质的最大乘色压暗。
 }; // 完成GPU参数常量导入。
 use super::painted::{WaterSurfaceDescriptor, legacy_macro_waves, legacy_micro_normals};
 use super::shaders::{
@@ -48,7 +48,7 @@ pub struct DynamicWaterExtension {
     #[sampler(104)]
     pub(super) micro_normal_b: Option<Handle<Image>>, // 第二层使用独立采样器，允许不同过滤和滚动贴图。
     #[storage(119, read_only)] // 全局64字节天气由环境插件每帧只上传一次。
-    pub(super) surface_weather: Handle<ShaderBuffer>, // 所有湖泊、样条和整网格共享，无单材质天气更新。
+    pub(super) surface_weather: Handle<ShaderBuffer>, // 所有湖泊与样条共享，无单材质天气更新。
     #[storage(118, read_only)] // 与地表使用同一固定遮雨体集合。
     pub(super) rain_shelter: Handle<ShaderBuffer>, // 无碰撞桥面也能阻止水面雨纹。
 } // 结束GPU水面材质扩展定义。
@@ -68,8 +68,8 @@ impl Default for DynamicWaterExtension {
     } // 结束默认入口。
 } // 结束默认共享缓冲身份保证。
 
-/// Blender标准水材质与项目GPU波浪扩展组成的具体资产类型。
-pub type DynamicWaterMaterial = ExtendedMaterial<StandardMaterial, DynamicWaterExtension>; // 编辑器绘制水面与Blender正式水面共享同一具体材质类型。
+/// 标准水材质与项目GPU波浪扩展组成的具体资产类型。
+pub type DynamicWaterMaterial = ExtendedMaterial<StandardMaterial, DynamicWaterExtension>;
 
 impl MaterialExtension for DynamicWaterExtension {
     // 主渲染与方向光阴影使用当前帧位移、动态法线和波谷顶点乘色。
@@ -97,9 +97,9 @@ impl MaterialExtension for DynamicWaterExtension {
 pub(super) fn dynamic_water_gpu_frame(
     elapsed_seconds: f32, // 连续时间驱动四层独立风浪与两层微法线相位。
     player_ripples: &[PlayerWaterRipple], // 最多八个仍在寿命内的统一玩家事件波源。
-    flow_direction: Vec2, // 普通水体是局部XZ流向；整网格可用x高位哨兵强制UV0流场，样条仍读UV1。
+    flow_direction: Vec2, // 局部XZ流向，样条的流速和样式另由UV1提供。
     flow_speed: f32,      // 当前水体的流动速度；静水四层风浪使用各自速度，不受零流速影响。
-    appearance: Option<&WaterSurfaceDescriptor>, // Some为数据驱动静水，None为旧GLB或样条兼容外观。
+    appearance: Option<&WaterSurfaceDescriptor>, // Some为数据驱动静水，None为默认样条外观。
 ) -> DynamicWaterGpuFrame {
     let mut packed_ripples = [Vec4::ZERO; super::constants::PLAYER_RIPPLE_CAPACITY]; // 固定数组避免逐帧分配和可变长度GPU上传。
     for (packed, ripple) in packed_ripples.iter_mut().zip(player_ripples) {
@@ -182,9 +182,9 @@ pub(super) fn dynamic_water_gpu_frame(
     } // 返回可直接上传材质Uniform的单帧参数。
 } // 结束单帧GPU水面参数构造。
 
-/// 从Blender导入材质创建首帧无运动脉冲的GPU水面材质。
+/// 从标准材质创建首帧无运动脉冲的GPU水面材质。
 pub(super) fn create_dynamic_water_material(
-    base: StandardMaterial, // 已保留全部Blender颜色、透明度、纹理和PBR参数的独立副本。
+    base: StandardMaterial, // 已保留全部作者颜色、透明度、纹理和PBR参数的独立副本。
     elapsed_seconds: f32,   // 初始化时的连续时间让首次可见帧与全局背景波相位一致。
     flow_direction: Vec2,   // 首帧同时冻结当前水体流向，避免材质出现默认方向脉冲。
     flow_speed: f32,        // 首帧同时冻结当前水体流速，供主通道与运动历史共用。

@@ -16,7 +16,7 @@ use super::super::footprint::WaterInteractionFootprint; // 湖面、斜河与禁
 use super::super::material::{
     DynamicWaterMaterial, create_dynamic_water_material, rebase_dynamic_water_material,
     update_dynamic_water_material,
-}; // 复用正式Blender水面的MaterialExtension及候选批次时间重置。
+}; // 复用正式水面的MaterialExtension及候选批次时间重置。
 use super::{
     PaintedWaterMeshData, PaintedWaterPurpose, PaintedWaterSurface, WaterSurfaceDescriptor,
 }; // 候选登记与真实实体生成复用父模块稳定公开数据契约。

@@ -88,7 +88,6 @@ fn primitive_plan_spawns_exact_mesh_and_material_without_world_scene_root() {
                 terrain_offset: 0.0,
                 yaw_degrees: 20.0,
                 scale: [1.0, 2.0, 1.0],
-                water_surfaces: Vec::new(),
             };
             let plan = PendingPlacementPlan {
                 motion: None,
@@ -115,7 +114,6 @@ fn primitive_plan_spawns_exact_mesh_and_material_without_world_scene_root() {
         .0
         .expect("测试系统应发布primitive根");
     assert!(app.world().get::<WorldAssetRoot>(root).is_none());
-    assert!(app.world().get::<DynamicWaterMeshOverrides>(root).is_none()); // 直接primitive没有Scene0层级与整网格水事务。
     assert!(
         app.world()
             .get::<ScenePlacementInstance>(root)
@@ -204,7 +202,6 @@ fn skinned_primitive_is_rejected_by_direct_mesh_guard() {
                 terrain_offset: 0.0,             // 没有额外贴地偏移。
                 yaw_degrees: 0.0,                // 保持默认朝向。
                 scale: [1.0, 1.0, 1.0],          // 保持原始比例。
-                water_surfaces: Vec::new(),      // 子资产本就不携带整网格水绑定。
             }; // 完成最小正式记录。
             let plan = PendingPlacementPlan {
                 motion: None,

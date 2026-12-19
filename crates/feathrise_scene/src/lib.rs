@@ -9,7 +9,7 @@ mod application;
 pub mod animation_retarget; // SDK作者预览与游戏共享跨GLB骨架映射和骨长保护，不依赖应用角色类型。
 pub mod character_animation; // 角色控制器的作者数据、规则求值和实际骨骼播放共用一套接口。
 pub mod author_view;
-pub mod paint_surface; // 模型与地形的只读种植表面；索引和密度编译由调用方后台任务拥有。
+pub mod paint_surface; // 只读地形种植、地表和体素编辑几何。
 pub use application::{SceneViewLayers, ScenePhysicsPolicy, SceneApplicationHooks, SceneApplicationStartupStatus, SceneApplicationSet, SceneCollisionParticipant, SceneRuntimeObserver, VegetationInteractionSource, WaterInteractionSource};
 pub use scenes::dynamic_scene::sources::SceneRuntimeCatalog;
 
@@ -59,8 +59,6 @@ pub use scenes::{
     DYNAMIC_TERRAIN_MESH_NAME,
     DYNAMIC_TERRAIN_WHITE_MATERIAL_NAME,
     DynamicBladeDraft,
-    DynamicModelVegetationDraft,
-    DynamicModelVegetationStatus,
     DynamicBladeDraftSnapshot, // 完整Blade会话快照供F12发布。
     DynamicClipmapAuthoringView,
     DynamicClipmapGroundSurface,
@@ -115,7 +113,7 @@ pub use scenes::{
 }; // F3通过场景crate稳定入口读取接管证据，并在诊断发布后同帧应用新节点LOD状态。
 #[cfg(any(feature = "test_panel", feature = "author_view"))] // 当前场景网格状态只存在本进程内。
 pub use resources::TerrainGridPreview; // 菜单、加载和切换场景由F12会话统一更新。
-pub use shared::authoring_version::AuthoringVersion; // 编辑器保存只冻结轻量作者拥有权，不复制完整摆放或水覆盖。
+pub use shared::authoring_version::AuthoringVersion; // 编辑器保存只冻结轻量作者拥有权，不复制完整摆放。
 pub use shared::building_vegetation_clearance::{
     BuildingVegetationClearanceAuthoringIdentity, BuildingVegetationClearanceSnapshot,
     BuildingVegetationClearanceState,
@@ -125,8 +123,7 @@ pub use shared::large_scene::TerrainShadingPreview; // 仅开发构建暴露F12�
 #[cfg(any(feature = "test_panel", feature = "author_view"))]
 pub use shared::large_scene::terrain_backfaces::TerrainBackfacesPreview; // 全部父/子实例和玩法视图共用的地形显示意图。
 pub use shared::large_scene::{
-    BuiltWaterSurface, DynamicWaterMaterial, DynamicWaterMeshOverrideNumericPatch,
-    DynamicWaterMeshOverrideStatus, DynamicWaterMeshOverrides, MAX_SCENE_SPLINE_WATER_TRIANGLES,
+    BuiltWaterSurface, DynamicWaterMaterial, MAX_SCENE_SPLINE_WATER_TRIANGLES,
     MAX_RIVER_RIBBON_SECTIONS, MAX_TERRAIN_GPU_UPLOAD_BYTES_PER_FRAME,
     MAX_WATER_GPU_UPLOAD_BYTES_PER_FRAME, MAX_WATERFALL_RIBBON_SECTIONS, PaintedWaterMeshData,
     PaintedWaterPurpose, PaintedWaterSurface, PaintedWaterSurfaceSpawn, PaintedWaterTerrainInput,
@@ -144,7 +141,7 @@ pub use shared::placement_data::{
     CinematicMotionMaterialOwner, ScenePlacementMotionSample, active_scene_motion_clips,
     sample_placement_clip, sample_scene_placement_clip,
     ScenePlacementGateEpoch, ScenePlacementGateTicket, ScenePlacementRebuildRequest, ScenePlacementRuntimePhase, ScenePlacementRuntimeStatus,
-    ScenePlacementWaterEvidence, PlacementPendingInstance, TerrainMeshUpload,
+    PlacementPendingInstance, TerrainMeshUpload,
     TerrainPatchColliderFailure, TerrainPatchCollisionRequest, building_placement_collision,
     direct_primitive_requires_skinning, terrain_placement_collision,
 }; // F12与保存门以公开只读实例快照定位正式placement根，并复用直接primitive蒙皮安全门。

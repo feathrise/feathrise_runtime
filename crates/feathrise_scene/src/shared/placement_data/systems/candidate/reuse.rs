@@ -17,7 +17,6 @@ pub(crate) struct PlacementReuseInputs<'w, 's> {
         's,
         (
             &'static ScenePlacementInstance,
-            Option<&'static DynamicWaterMeshOverrides>,
             Option<&'static WorldAssetRoot>,
             Option<&'static PlacementDirectSource>,
             Option<&'static PlacementBuildingCollisionGeneration>,
@@ -82,7 +81,7 @@ pub(super) fn index_active_roots(
     end == active.roots.len()
 }
 
-/// 命中ID仅是线索，正式作者记录与水覆盖必须完全一致才有权沿用原Entity。
+/// 命中ID仅是线索，正式作者记录必须完全一致才有权沿用原Entity。
 pub(super) fn reuse_placement(
     commands: &mut Commands,
     map: &SceneId,
@@ -107,7 +106,7 @@ pub(super) fn reuse_placement(
         .get(&id_hash(&plan.record.id))
         .copied()
         .flatten()?;
-    let (instance, water, asset, direct_source, collision_generation, collision_ready, builtin_visual, motion, source_collision, source_grounding) =
+    let (instance, asset, direct_source, collision_generation, collision_ready, builtin_visual, motion, source_collision, source_grounding) =
         roots.roots.get(entity).ok()?;
     // 作者记录没变也可能换成冻结来源；旧 WorldAsset 不能借新候选的身份继续复用。
     if plan.record.asset_target.is_scene0() && asset.is_none_or(|asset| asset.0.id() != plan.scene.id()) {
@@ -125,11 +124,7 @@ pub(super) fn reuse_placement(
         (Some(platform), Some(track)) if platform.motion.shares_definition(track) => {}
         _ => return None, // 同批动画更新一起更换相位。未更新的动画根保留当前相位。
     }
-    if !instance.matches_record(
-        map,
-        &plan.record,
-        water.map_or(&[], DynamicWaterMeshOverrides::surfaces),
-    ) {
+    if !instance.matches_record(map, &plan.record) {
         return None;
     }
     // Avian 会连同旧刚体销毁仍由它持有的 ColliderOf 实体，即使网格的 ChildOf 已经搬走。
@@ -165,7 +160,7 @@ pub(super) fn reuse_placement(
         },
     ));
     let ready = if let Some(asset) = asset {
-        // 复用不是伪造World/水Ready。当前真实World epoch重投原联合结算；热更间隙继续等真实observer。
+        // 复用不是伪造World Ready。当前真实World epoch重投原联合结算；热更间隙继续等真实observer。
         if let Some(epoch) = roots.lifecycle.current_ready_epoch(entity, asset.0.id()) {
             commands
                 .entity(entity)

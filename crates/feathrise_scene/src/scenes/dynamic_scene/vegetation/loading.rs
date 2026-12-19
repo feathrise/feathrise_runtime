@@ -464,7 +464,6 @@ mod tests {
         source.publish(super::super::DynamicBladeDraftSnapshot {
             source_revision: 7, // 最新作者修订。
             definition: SceneVegetationAsset {
-                model_surfaces: Vec::new().into(),
                 schema_version: feathrise_scene_content::SCENE_SCHEMA_VERSION,
                 scene_id: map,
                 layers: vec![],

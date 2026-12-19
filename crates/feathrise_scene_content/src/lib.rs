@@ -45,10 +45,6 @@ pub use placement_glb::{read_scene_author_mesh_node, read_scene_placements, rebi
     scene_node_has_valid_author_recipe,
     replace_scene_author_mesh, replace_scene_author_placements, verify_scene_author_geometry_preserved,
     write_scene_placements_glb};
-mod paint_surface; // 模型和地形共用种植目标；稀疏模型密度不依赖编辑器或碰撞。
-pub use paint_surface::{SurfaceTarget, ModelSurfaceAnchor, ModelSurfaceVegetation, ModelSurfaceVegetationSample};
-mod model_vegetation_io; // 模型植被分块与现有场景植被文档共用保存事务。
-pub use model_vegetation_io::{load_model_vegetation_blocks, prepare_model_vegetation_blocks};
 mod scene_instances; // 完整子场景引用、受检刚体变换和后台实例树展开。
 mod placement_transform; // 显式资产变换范围由编辑器、保存和运行时共同采用。
 mod editable_cuboid; // 点边面共用固定拓扑、半毫米坐标和保存前几何校验。
@@ -56,7 +52,6 @@ mod editable_mesh; // 有界共享四边面拓扑、同源三角化与完整闭�
 mod mesh_extrusion; // 单面挤出的世界法线、局部逆算和无副作用完整记录候选。
 mod placement_editor; // 每份摆放的名称、逻辑组及仅供编辑器使用的保护标记。
 mod scene_motion; // 场景对象运动独立于原摆放与清单的公开数据结构。
-mod placement_water; // Blender整网格水体覆盖类型与纯校验保持独立，避免摆放资产定义继续膨胀。
 mod puddles;
 mod terrain_topology; // 静态三维地形和高度面让位共享作者协议与裁切算法。 // 积水潜力描述和受检R8规格独立维护。
 mod terrain_objects; // 空白场景、独立地形身份、变换与各后端的统一作者合同。
@@ -73,8 +68,8 @@ mod surface_presets; // 全局可编辑 PBR 地表预设、稳定引用和原子
 mod systems; // 首次加载、热更新和失败诊断。
 mod startup; // 独立运行和作者保存共用同一个启动场景契约。
 mod types; // 场景ID、地形种类和资产用途。
-mod vegetation_resolve; // 二维页和稀疏模型密度共用唯一作者组规则。
-pub use vegetation_resolve::{VegetationGroupLayer, resolve_vegetation_group, SurfaceVegetationCompiler};
+mod vegetation_resolve; // 地形植被密度的作者组规则。
+pub use vegetation_resolve::{VegetationGroupLayer, resolve_vegetation_group};
 mod vegetation_authoring; // 植被作者图层、图层组和离线编译规则；正式运行时层继续保持固定数量。
 mod vegetation_paint_groups; // 跨网格绘制关联独立于网格内部的容量/竞争图层组。
 pub use vegetation_paint_groups::SceneVegetationPaintGroup;
@@ -114,7 +109,6 @@ pub use scene_motion::{
     SceneMotionPreviewSource, SceneMotionTrack, SCENE_MOTION_MATERIAL_TRACKS_EXTRA,
     SceneMotionKey, SceneMotionMaterialTrack, SceneMotionMaterialTracks, SceneMotionMaterialSample,
 };
-pub use placement_water::*; // F12作者工具与正式运行时共享同一网格水体类别、参数和校验边界。
 pub use resources::*; // 消费者通过注册表查找私有资产句柄。
 pub use sparse_height::*; // 创建器、运行时和未来独立编辑器共享同一高度清单与块格式。
 pub use startup::{MAX_SCENE_STARTUP_BYTES, SCENE_STARTUP_FILE_NAME, SCENE_STARTUP_FORMAT_VERSION, SceneStartup};
@@ -161,8 +155,6 @@ impl Plugin for SceneContentPlugin {
             .init_asset::<SceneSurfaceAsset>()
             .init_asset::<SceneSurfaceSourceAsset>() // 稀疏技能地形只读CPU作者四槽源。
             .init_asset::<SceneVegetationAsset>()
-            .init_asset::<model_vegetation_io::Block>()
-            .init_asset_loader::<loaders::ModelVegetationBlockLoader>()
             .init_asset::<SceneWaterAsset>()
             .init_asset::<SceneBoundariesAsset>()
             .init_asset_loader::<loaders::SceneCatalogLoader>()
