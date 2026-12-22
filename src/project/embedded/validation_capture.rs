@@ -1,9 +1,6 @@
 //! 两种验收共用一个真实窗口截图槽；Bevy会直接丢弃同帧同目标的第二个请求，不能各自无限等待回调。
 use bevy::{prelude::*, render::view::screenshot::Screenshot};
 
-#[path = "validation_capture/readiness.rs"]
-mod readiness;
-pub(super) use readiness::{ReadinessPlugin, poll_readiness};
 #[path = "validation_capture/wire_geometry.rs"]
 pub(super) mod wire_geometry;
 

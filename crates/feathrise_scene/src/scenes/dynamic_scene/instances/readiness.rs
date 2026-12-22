@@ -78,32 +78,41 @@ pub(super) fn check_terrain(world: &World, entity: Entity) -> Result<bool, Strin
 }
 
 /// 只读取当前实例的有限状态；GLB与Clipmap分别报告各自真实等待证据。
-pub(super) fn waiting_detail(world: &World, entity: Entity) -> String {
+pub(super) fn waiting_detail(world: &World, entity: Entity) -> &str {
+    fn detail<'a>(value: &'a str, fallback: &'static str) -> &'a str {
+        if value.is_empty() { fallback } else { value }
+    }
     let runtime = get::<DynamicSceneRuntimeState>(world, entity);
     if runtime.sparse_height_path.is_some() && (!runtime.sparse_clipmap_ready || !runtime.sparse_height_pages_ready) {
         let display = get::<feathrise_scene_content::SceneTerrainDisplayLodStatus>(world, entity);
-        if !display.detail.is_empty() { return display.detail.clone(); }
+        if !display.detail.is_empty() { return &display.detail; }
     }
     if !runtime.collision_ready {
-        return if runtime.glb_path.is_some() {
-            get::<super::super::terrain_derived::DynamicTerrainHeightStatus>(world, entity).detail.clone()
-        } else { get::<DynamicSceneRuntimeStatus>(world, entity).detail.clone() };
+        let reason = if runtime.glb_path.is_some() {
+            &get::<super::super::terrain_derived::DynamicTerrainHeightStatus>(world, entity).detail
+        } else { &get::<DynamicSceneRuntimeStatus>(world, entity).detail };
+        return detail(reason, "正在准备子场景地形碰撞");
     }
-    if !runtime.surface_ready { return "正在准备子场景地表".into(); }
-    if !runtime.boundary_ready { return get::<super::super::boundary::DynamicSceneBoundaryStatus>(world, entity).detail.clone(); }
+    if !runtime.surface_ready { return "正在准备子场景地表"; }
+    if !runtime.boundary_ready {
+        return detail(&get::<super::super::boundary::DynamicSceneBoundaryStatus>(world, entity).detail, "正在准备子场景边界");
+    }
     if runtime.sparse_height_path.is_some() && (!runtime.sparse_clipmap_ready || !runtime.sparse_height_pages_ready) {
-        return "正在准备子场景Clipmap首屏高度页".into();
+        return "正在准备子场景Clipmap首屏高度页";
     }
     let placements = get::<ScenePlacementRuntimeStatus>(world, entity);
-    if placements.phase != ScenePlacementRuntimePhase::Ready { return placements.detail.clone(); }
-    let portals = get::<ScenePortalRuntimeStatus>(world, entity);
-    if portals.phase != ScenePortalRuntimePhase::Ready { return portals.detail.clone(); }
+    if placements.phase != ScenePlacementRuntimePhase::Ready { return detail(&placements.detail, "正在准备子场景摆放"); }
+    // 独立地形不运行传送系统；默认 Waiting 不能遮蔽该地形真正等待的植被、水或积水。
+    if world.get::<feathrise_scene_core::residency::SceneTerrainOwner>(entity).is_none() {
+        let portals = get::<ScenePortalRuntimeStatus>(world, entity);
+        if portals.phase != ScenePortalRuntimePhase::Ready { return detail(&portals.detail, "正在准备子场景传送点"); }
+    }
     let vegetation = get::<DynamicVegetationStatus>(world, entity);
-    if vegetation.phase != DynamicVegetationPhase::Ready { return vegetation.detail.clone(); }
+    if vegetation.phase != DynamicVegetationPhase::Ready { return detail(&vegetation.detail, "正在准备子场景植被"); }
     let water = get::<DynamicWaterStatus>(world, entity);
-    if !matches!(water.phase, DynamicWaterPhase::Ready | DynamicWaterPhase::Disabled) { return water.detail.clone(); }
-    if !get::<crate::shared::surface_weather::PuddleRuntimeState>(world, entity).ready().unwrap_or(false) { return "正在准备子场景积水纹理".into(); }
-    "正在准备子场景应用内容".into()
+    if !matches!(water.phase, DynamicWaterPhase::Ready | DynamicWaterPhase::Disabled) { return detail(&water.detail, "正在准备子场景水域"); }
+    if !get::<crate::shared::surface_weather::PuddleRuntimeState>(world, entity).ready().unwrap_or(false) { return "正在准备子场景积水纹理"; }
+    "正在准备子场景应用内容"
 }
 
 /// 首屏GPU失败必须结束等待；已经有完整显示的热更新失败仍保留原场景。

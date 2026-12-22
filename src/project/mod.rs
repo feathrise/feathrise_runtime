@@ -13,10 +13,13 @@ pub mod embedded;
 #[cfg(feature = "validation")]
 mod smoke;
 #[cfg(feature = "validation")]
+mod validation_readiness;
+#[cfg(feature = "validation")]
 mod validation_height_source;
 #[cfg(feature = "validation")]
 pub use validation_height_source::validation_height_fingerprint;
 mod startup;
+mod startup_color;
 
 pub use app::{ProjectRuntimePlugin, prepare_project, run};
 pub use context::ProjectContext;

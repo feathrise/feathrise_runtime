@@ -218,7 +218,7 @@ fn scope(world: &mut World, batch: &Batch, index: usize) {
     };
 }
 
-fn advance(world: &mut World, batch: &mut Batch, available: usize, status: &mut SubsceneRuntimeStatus) {
+fn advance(world: &mut World, batch: &mut Batch, available: usize, mut progress: Option<&mut SubsceneRuntimeStatus>) {
     // 老活动批次和新候选合计最多两个席位。在途任务未结清时不轮换到第三个实例。
     while batch.leases.len() < available && !batch.contexts.is_empty() {
         let mut selected = None;
@@ -242,16 +242,28 @@ fn advance(world: &mut World, batch: &mut Batch, available: usize, status: &mut 
         match if terrain_only { readiness::check_terrain(world, context.entity) } else { readiness::check(world, context.entity) } {
             Ok(ready) => {
                 context.failed = false;
-                if !ready { status.loading_detail = Some(format!("{}：{}", batch.graph[index + 1].label,
-                    readiness::waiting_detail(world, context.entity))); }
+                if !ready && let Some(status) = progress.as_deref_mut() {
+                    status.loading_detail = Some(format!("{}：{}", batch.graph[index + 1].label,
+                        readiness::waiting_detail(world, context.entity)));
+                }
                 if ready != context.ready {
                     if ready { batch.prepared += 1; } else { batch.prepared = batch.prepared.saturating_sub(1); }
                     context.ready = ready;
                 }
             }
-            Err(error) => { if context.ready { batch.prepared = batch.prepared.saturating_sub(1); context.ready = false; }
-                context.failed = true; status.last_error = Some(format!("{}（{}）：{error}", batch.graph[index + 1].label, context.path)); }
+            Err(error) => {
+                if context.ready { batch.prepared = batch.prepared.saturating_sub(1); context.ready = false; }
+                context.failed = true;
+                if let Some(status) = progress.as_deref_mut() {
+                    status.last_error = Some(format!("{}（{}）：{error}", batch.graph[index + 1].label, context.path));
+                }
+            }
         }
+    }
+    // 分子与分母必须来自同一批次。异步比较期间不能把旧图完成数配到新图总数上。
+    if let Some(status) = progress {
+        status.total = batch.graph.len().saturating_sub(1);
+        status.prepared = batch.prepared;
     }
     batch.leases.retain(|&index| {
         let context = &batch.contexts[index];
@@ -311,6 +323,14 @@ fn retire(world: &mut World, runtime: &mut SubsceneRuntime) {
     runtime.releasing = Some(AsyncComputeTaskPool::get().spawn(async move { drop(batch); }));
 }
 
+/// 已就绪的子图也不能越过本帧尚待扫尾的资产失效，或沿用推进实例前的源代次。
+fn sources_current(world: &World, epoch: u64) -> bool {
+    world.resource::<InstanceAssetJournalEpoch>().0 == epoch
+        && world.get_resource::<ScenePlacementRuntimeState>().is_none_or(|state| {
+            state.world_asset_events_caught_up && state.collision_mesh_events_caught_up
+        })
+}
+
 pub(super) fn drive(world: &mut World) {
     world.resource_scope(|world, mut runtime: Mut<SubsceneRuntime>| {
         world.resource_scope(|world, mut status: Mut<SubsceneRuntimeStatus>| {
@@ -322,7 +342,7 @@ pub(super) fn drive(world: &mut World) {
                 if let Some(hooks) = world.get_resource::<crate::SceneApplicationHooks>().copied() {
                     (hooks.reset_instances)(world, requested.clone());
                 }
-                status.ready = requested.is_none(); status.applied_revision = 0; status.last_error = None; status.loading_detail = None;
+                *status = SubsceneRuntimeStatus { ready: requested.is_none(), ..default() };
             }
             status.root_scene_id = requested.clone();
             retire(world, &mut runtime);
@@ -335,7 +355,6 @@ pub(super) fn drive(world: &mut World) {
             if graph.phase != SceneInstanceGraphPhase::Ready || graph.root_scene_id != requested { return; }
             let revision = graph.revision; let structural_revision = graph.structural_revision; let nodes = graph.instances.clone();
             let epoch = world.resource::<InstanceAssetJournalEpoch>().0;
-            status.total = nodes.len().saturating_sub(1);
             if let Some(task) = runtime.comparison.as_mut() {
                 if let Some(done) = future::block_on(future::poll_once(task)) {
                     runtime.comparison = None;
@@ -372,6 +391,11 @@ pub(super) fn drive(world: &mut World) {
                 }
             }
             retire_stale_candidate(world, &mut runtime, revision, epoch);
+            // 冷启动可能还在回收旧场景，此时没有可沿用的批次，先展示目标图的 0/N。
+            if runtime.active.is_none() && runtime.candidate.is_none() {
+                status.total = nodes.len().saturating_sub(1);
+                status.prepared = 0;
+            }
             if runtime.candidate.is_none() && runtime.retired.is_empty() && runtime.comparison.is_none()
                 && runtime.transform_update.is_none() && (runtime.observed_revision != revision || runtime.journal_epoch != epoch) {
                 if runtime.journal_epoch != epoch || runtime.active.is_none() {
@@ -388,12 +412,23 @@ pub(super) fn drive(world: &mut World) {
             }
             let mut occupied = 0;
             let preparing = runtime.candidate.is_some();
+            let current_epoch = runtime.journal_epoch == epoch;
             let generation = runtime.generation;
             let updating_pose = runtime.transform_update.is_some();
             if let Some(batch) = runtime.active.as_mut() {
                 // 准备新完整候选时活动实例只结清旧席位，暂停新区域申请，画面继续使用旧完整页。
                 occupied = batch.leases.len();
-                if !updating_pose && (!preparing || occupied > 0) { advance(world, batch, if !preparing { PREPARATION_SLOTS } else { occupied }, &mut status); }
+                if !updating_pose && (!preparing || occupied > 0) {
+                    // 准备候选时，旧批只结清自己的席位。它的计数和等待不能覆盖新图的进度。
+                    let current = !preparing && current_epoch && batch.revision == revision;
+                    advance(world, batch, if preparing { occupied } else { PREPARATION_SLOTS }, current.then_some(&mut *status));
+                    // 仅目标批次全部恢复才撤销诊断。候选的错误必须等它正式采用后再清理。
+                    if current && batch.prepared == status.total && (status.loading_detail.is_some() || status.last_error.is_some())
+                        && sources_current(world, epoch) {
+                        status.loading_detail = None;
+                        status.last_error = None;
+                    }
+                }
                 occupied = batch.leases.len();
             }
             let retired_empty = runtime.retired.is_empty();
@@ -401,15 +436,10 @@ pub(super) fn drive(world: &mut World) {
             let runtime_state = &mut *runtime;
             if let Some(batch) = runtime_state.candidate.as_mut() {
                 create_contexts(world, generation, batch, runtime_state.active.as_ref());
-                advance(world, batch, PREPARATION_SLOTS.saturating_sub(occupied), &mut status);
-                status.prepared = batch.prepared;
-                // 已就绪的子图也不能越过本帧尚待扫尾的资产失效，或沿用推进候选前的源代次。
-                let sources_current = world.resource::<InstanceAssetJournalEpoch>().0 == epoch
-                    && world.get_resource::<ScenePlacementRuntimeState>().is_none_or(|state| {
-                        state.world_asset_events_caught_up && state.collision_mesh_events_caught_up
-                    });
-                if batch.revision == revision && batch.next == batch.graph.len() && batch.prepared == batch.contexts.len()
-                    && retired_empty && sources_current
+                let current = current_epoch && batch.revision == revision;
+                advance(world, batch, PREPARATION_SLOTS.saturating_sub(occupied), current.then_some(&mut *status));
+                if current && batch.next == batch.graph.len() && batch.prepared == batch.contexts.len()
+                    && retired_empty && sources_current(world, epoch)
                 {
                     super::authoring_target::transfer_volume_previews(world, &batch.index);
                     if let Some(old) = runtime_state.active.take() { hide(world, &old); runtime_state.retired.push_back(old); }

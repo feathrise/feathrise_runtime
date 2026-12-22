@@ -30,7 +30,8 @@ struct GameSmoke {
     directory: PathBuf,
     started: Instant,
     budget: Duration,
-    stable: u8,
+    render_ticket: u64,
+    render_readiness: serde_json::Value,
     capture_requested: bool,
     snapshot: Option<serde_json::Value>,
     source: serde_json::Value,
@@ -78,11 +79,13 @@ pub(super) fn install(
         .transpose()?
         .unwrap_or(180)
         .clamp(5, 180);
+    app.add_plugins(super::validation_readiness::ReadinessPlugin);
     app.insert_resource(GameSmoke {
         directory,
         started: Instant::now(),
         budget: Duration::from_secs(budget),
-        stable: 0,
+        render_ticket: 1,
+        render_readiness: serde_json::Value::Null,
         capture_requested: false,
         snapshot: None,
         source,
@@ -417,7 +420,8 @@ fn advance(world: &mut World) {
         } else {
             "SceneRuntimePlugin未在验收时限内完成场景/关键内容/截图验收"
         };
-        let report = snapshot(world, false, reason);
+        let mut report = snapshot(world, false, reason);
+        report["render_readiness"] = world.resource_mut::<GameSmoke>().render_readiness.take();
         let directory = world.resource::<GameSmoke>().directory.clone();
         // 失败报告同样后台写，返回Err确保调用方不会把进程正常收口冒称验收通过。
         world.resource_mut::<GameSmoke>().writer = Some(IoTaskPool::get().spawn(async move {
@@ -430,22 +434,27 @@ fn advance(world: &mut World) {
         return;
     }
     if !ready(world) {
-        world.resource_mut::<GameSmoke>().stable = 0;
+        // 失去场景就绪后，下次即使相机没有变化，也不能沿用上一轮的渲染回执。
+        let mut smoke = world.resource_mut::<GameSmoke>();
+        if !smoke.render_readiness.is_null() {
+            smoke.render_ticket = smoke.render_ticket.wrapping_add(1);
+            smoke.render_readiness = serde_json::Value::Null;
+        }
         return;
     }
-    let stable = {
-        let mut smoke = world.resource_mut::<GameSmoke>();
-        smoke.stable = smoke.stable.saturating_add(1);
-        smoke.stable
-    };
-    if stable < 40 {
+    // 深度预通道可能早于颜色管线就绪。只认同一相机在 RenderApp 实际提交后的回执。
+    let ticket = world.resource::<GameSmoke>().render_ticket;
+    let (rendered, evidence) = super::validation_readiness::poll_readiness(world, ticket);
+    if !rendered {
+        world.resource_mut::<GameSmoke>().render_readiness = evidence;
         return;
-    } // 真实启动门后的稳定渲染帧，避免首个已就绪tick还未提交GPU画面。
-    let report = snapshot(
+    }
+    let mut report = snapshot(
         world,
         true,
         "中性主视图与场景各域已就绪，等待真实GPU截图写入",
     );
+    report["render_readiness"] = evidence;
     {
         let mut smoke = world.resource_mut::<GameSmoke>();
         smoke.capture_requested = true;

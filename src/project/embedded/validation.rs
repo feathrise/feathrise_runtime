@@ -13,6 +13,7 @@ use feathrise_editor_protocol::Mode;
 use std::{path::PathBuf, time::{Duration, Instant}};
 
 use super::validation_capture as capture_gate;
+use crate::project::validation_readiness;
 
 #[path = "tool_validation.rs"]
 pub(super) mod tool_validation;
@@ -144,7 +145,7 @@ pub(super) fn install(app: &mut App, project: &crate::project::ProjectContext) -
     }
     super::preview_validation::install(app, directory.clone());
     tool_validation::install(app);
-    app.add_plugins(capture_gate::ReadinessPlugin)
+    app.add_plugins(validation_readiness::ReadinessPlugin)
     .init_resource::<capture_gate::Slot>().insert_resource(Evidence {
         directory,
         observed: None,
@@ -227,7 +228,7 @@ fn capture_ready(world: &mut World) {
     };
     // CPU身份稳定只解决消息交接，不能证明第一次face-wire变体已被GPU创建。
     // 单槽RenderApp真实回执还核对当前相机、附件采样数、物理尺寸和提取后的四球/网格参数。
-    let (render_ready, render_readiness) = capture_gate::poll_readiness(world, evidence.render_ticket);
+    let (render_ready, render_readiness) = validation_readiness::poll_readiness(world, evidence.render_ticket);
     if !render_ready {
         record_capture_wait(&mut evidence, &state, world.non_send::<Runtime>(), "render-readiness", render_readiness);
         world.insert_resource(evidence);

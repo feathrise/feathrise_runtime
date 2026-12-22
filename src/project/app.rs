@@ -49,6 +49,7 @@ impl Plugin for ProjectRuntimePlugin {
             app.add_plugins(crate::app::scene_loading::ProjectSceneAssetsPlugin);
         }
         if app.world().contains_resource::<startup::SavedGameStartup>() {
+            super::startup_color::install(app);
             app.add_systems(Startup, enter_saved_scene);
         }
     }

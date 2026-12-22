@@ -1,4 +1,4 @@
-//! 仅显式验收安装的RenderApp回执；先核对实际提取视图及GPU管线，再允许窗口截图。
+//! 普通工程、保存后试玩与常驻视口的显式验收共用同一个 RenderApp 回执。
 //!
 //! 一次Render之后发布固定小快照，下次Extract交回MainWorld。没有跨线程等待、生产渲染改写或
 //! “多睡几帧就成功”；最多检查2048条缓存，超出预算明确拒绝取证，错误/编译中状态随报告保留。
@@ -84,7 +84,7 @@ impl Observation {
     }
 }
 
-pub(in crate::project::embedded) struct ReadinessPlugin;
+pub(super) struct ReadinessPlugin;
 impl Plugin for ReadinessPlugin {
     fn build(&self, app: &mut App) { app.init_resource::<Observation>(); }
     fn finish(&self, app: &mut App) {
@@ -159,6 +159,7 @@ fn observe(
             })
         });
         main.id() == request.camera && *msaa == request.msaa
+            && !matches!(camera.output_mode, bevy::camera::CameraOutputMode::Skip)
             && camera.physical_viewport_size == Some(request.size)
             && shading.copied() == request.shading && grid.copied() == request.grid
             && view.world_from_view.to_matrix() == request.camera_world
@@ -168,7 +169,7 @@ fn observe(
     observation.advance(request.clone(), inventory(&cache), view_matches);
 }
 
-pub(in crate::project::embedded) fn poll_readiness(world: &mut World, ticket: u64) -> (bool, Value) {
+pub(super) fn poll_readiness(world: &mut World, ticket: u64) -> (bool, Value) {
     let camera = world.query_filtered::<Entity, With<feathrise_scene_core::view::PrimarySceneView>>()
         .single(world).ok();
     let Some(camera) = camera else {
