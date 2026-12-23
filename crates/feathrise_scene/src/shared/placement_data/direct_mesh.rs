@@ -12,6 +12,12 @@ pub(super) struct PendingPlacementPrimitive {
     pub(super) material: Handle<StandardMaterial>,
 }
 
+impl PendingPlacementPrimitive {
+    pub(super) fn source(&self) -> super::components::PlacementPrimitiveSource {
+        super::components::PlacementPrimitiveSource { mesh: self.mesh.id(), material: self.material.id() }
+    }
+}
+
 #[derive(Debug)]
 enum Source {
     Primitive { index: u32, material: Option<u32> },
@@ -66,6 +72,17 @@ impl SceneDirectMeshBuilder {
         &mut self, commands: &mut Commands, asset_server: &AssetServer,
         meshes: &Assets<Mesh>, root: Entity,
     ) -> Result<SceneDirectMeshAdvance, String> {
+        self.advance_with(asset_server, meshes, |_, mesh, primitive, material, asset| {
+            spawn_primitive(commands, root, mesh, primitive, material, &asset);
+            Ok(())
+        })
+    }
+
+    /// 预览、新实例和原地换源共用同一套标签解析、依赖等待与蒙皮检查。
+    pub(super) fn advance_with(
+        &mut self, asset_server: &AssetServer, meshes: &Assets<Mesh>,
+        ready: impl FnOnce(usize, u32, u32, Option<u32>, PendingPlacementPrimitive) -> Result<(), String>,
+    ) -> Result<SceneDirectMeshAdvance, String> {
         let (primitive, material, count) = match &self.source {
             Source::Primitive { index, material } => (*index, *material, 1),
             Source::Mesh(materials) => {
@@ -93,8 +110,7 @@ impl SceneDirectMeshBuilder {
             return Ok(if requested { SceneDirectMeshAdvance::Requested } else { SceneDirectMeshAdvance::Waiting });
         }
         check_primitive(meshes, &self.id, self.mesh, primitive, asset)?;
-        spawn_primitive(commands, root, self.mesh, primitive, material, asset);
-        self.waiting = None;
+        ready(self.next, self.mesh, primitive, material, self.waiting.take().unwrap())?;
         self.next += 1;
         Ok(if self.next == count { SceneDirectMeshAdvance::Finished } else { SceneDirectMeshAdvance::Advanced })
     }
@@ -131,7 +147,7 @@ pub(super) fn check_primitive(
 pub(super) fn spawn_primitive(
     commands: &mut Commands, root: Entity, mesh: u32, primitive: u32,
     material: Option<u32>, asset: &PendingPlacementPrimitive,
-) {
+) -> Entity {
     commands.spawn((
         Name::new(format!("场景子资产_Mesh{mesh}_Primitive{primitive}")),
         ScenePlacementPrimitiveVisual,
@@ -140,5 +156,5 @@ pub(super) fn spawn_primitive(
         },
         Mesh3d(asset.mesh.clone()), MeshMaterial3d(asset.material.clone()),
         Transform::IDENTITY, Visibility::Inherited, ChildOf(root),
-    ));
+    )).id()
 }

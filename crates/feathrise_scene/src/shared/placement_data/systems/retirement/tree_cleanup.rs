@@ -1,5 +1,6 @@
 //! 退役placement实体树的固定预算非递归回收。
 
+use feathrise_scene_core::residency::instance_resource_mut;
 use bevy::prelude::*; // exclusive系统逐个静默、断开父子关系并销毁叶实体。
 
 use super::super::super::resources::ScenePlacementRuntimeState; // 唯一运行时状态持有退役树队列。
@@ -13,7 +14,7 @@ use super::super::super::terrain_collision::{
 /// 每帧以固定操作数静默并回收退役树，绝不对仍有Children的实体调用linked-spawn递归despawn。
 pub(crate) fn cleanup_retired_placement_trees(world: &mut World) {
     let mut retired = {
-        let mut state = feathrise_scene_core::residency::instance_resource_mut::<ScenePlacementRuntimeState>(world);
+        let mut state = instance_resource_mut::<ScenePlacementRuntimeState>(world);
         std::mem::take(&mut state.retired_trees) // 暂时移出队列，避免exclusive World访问与资源借用重叠。
     };
     let mut budget = PLACEMENT_TREE_CLEANUP_BUDGET_PER_FRAME;
@@ -32,7 +33,7 @@ pub(crate) fn cleanup_retired_placement_trees(world: &mut World) {
                     && world.get_entity(parent).is_ok() {
                     world.entity_mut(root).insert(ChildOf(parent))
                         .remove::<(PlacementPendingInstance, PlacementPendingRevision)>();
-                    restore_carried_collision(world, root);
+                    restore_carried_collision(world, root, cleanup.root, parent);
                 }
                 continue;
             }
@@ -44,6 +45,14 @@ pub(crate) fn cleanup_retired_placement_trees(world: &mut World) {
         if cleanup.quiesce_cursor < cleanup.roots.len() {
             retired.push_front(cleanup);
             break; // 本帧预算耗尽，保留精确游标到下一帧。
+        }
+        // 取消大批换源时，逐步归还未发布的强句柄，不在取消帧析构整组。
+        let release = budget.min(cleanup.prepared.len());
+        cleanup.prepared.truncate(cleanup.prepared.len() - release);
+        budget -= release;
+        if !cleanup.prepared.is_empty() {
+            retired.push_front(cleanup);
+            break;
         }
         if let Some((carry, _)) = cleanup.restore_carry.take() {
             // 每个失败候选只新增一个carry；全部根归还后清空壳，重复重试不会累积容器。
@@ -92,20 +101,20 @@ pub(crate) fn cleanup_retired_placement_trees(world: &mut World) {
             break;
         }
     }
-    world
-        .resource_mut::<ScenePlacementRuntimeState>()
-        .retired_trees = retired; // exclusive处理完成后一次归还剩余所有权。
+    // 子场景与父世界共享清理系统，未完游标必须归还借出的同一实例。
+    instance_resource_mut::<ScenePlacementRuntimeState>(world).retired_trees = retired;
 }
 
 /// 热更已原地更新复用根的可视 World。取消候选只归还该根，仍需保留同一源的最新碰撞。
-fn restore_carried_collision(world: &mut World, root: Entity) {
-    if !world.get::<SourceSceneCollision>(root).is_some_and(SourceSceneCollision::is_tracked) {
+fn restore_carried_collision(world: &mut World, root: Entity, cancelled: Entity, parent: Entity) {
+    // 取消后、归还前才到达的回执已经直接记在活动容器上。仅迁移被取消候选登记的根。
+    if world.get::<SourceSceneCollision>(root).and_then(|source| source.owner) != Some(cancelled) {
         return;
     }
-    if let Some(active) = feathrise_scene_core::residency::instance_resource_mut::<ScenePlacementRuntimeState>(world).active.as_mut() {
-        // 先前已跟踪碰撞的根不参加复用，这里只归还其在候选期首次取得的所有权。
-        active.primitive_collision_roots.push(root);
-    }
+    let mut state = instance_resource_mut::<ScenePlacementRuntimeState>(world);
+    let Some(active) = state.active.as_mut().filter(|active| active.root == parent) else { return; };
+    active.primitive_collision_roots.push(root);
+    world.get_mut::<SourceSceneCollision>(root).unwrap().owner = Some(parent);
     if world.get::<TerrainPatchCollisionRequest>(root).is_some_and(|request| {
         world.get::<PartitionColliderReady>(root).is_some_and(|ready| ready.matches(request))
             || world.get::<TerrainPatchColliderReady>(root).is_some_and(|ready| ready.matches(request))

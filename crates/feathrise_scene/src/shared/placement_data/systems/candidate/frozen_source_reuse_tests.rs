@@ -1,30 +1,16 @@
 //! 同一作者记录换用冻结 Scene 版本时，旧根不能冒充新候选。
 
 use super::*;
-use bevy::{asset::AssetApp, world_serialization::{WorldAsset, WorldAssetRoot}};
+use bevy::{asset::AssetApp, world_serialization::WorldAsset};
 
 #[test]
 fn placement_reuse_requires_the_same_world_asset_as_the_candidate() {
     for same in [true, false] {
         let (mut app, roots, active_container) = fixture(1);
         app.init_asset::<WorldAsset>();
-        let (old_asset, new_asset) = {
-            let mut assets = app.world_mut().resource_mut::<Assets<WorldAsset>>();
-            (assets.add(WorldAsset::new(World::new())), assets.add(WorldAsset::new(World::new())))
-        };
         let root = roots[0];
         let child = app.world().get::<Children>(root).unwrap()[0];
-        let mut source = record("kept-0");
-        source.asset_target = feathrise_scene_content::ScenePlacementAssetTarget::Scene0;
-        source.asset_path = "models/source.glb".into();
-        let gate = app.world().resource::<ScenePlacementRuntimeState>().active.as_ref().unwrap().gate.clone();
-        app.world_mut().entity_mut(root).insert((
-            ScenePlacementInstance::new_pending(&SceneId("MAP-reuse".into()), &source, gate),
-            WorldAssetRoot(old_asset.clone()),
-        ));
-        begin(&mut app, vec![source]);
-        app.world_mut().resource_mut::<ScenePlacementRuntimeState>().pending.as_mut().unwrap().plans[0].scene =
-            if same { old_asset } else { new_asset };
+        begin_scene0(&mut app, root, same);
         app.update(); // 真实候选生成和复用代码判断，不能手写采用回执。
         let carried = app.world().get::<ChildOf>(root).unwrap().parent() != active_container;
         assert_eq!(carried, same, "只有实际 WorldAsset 相同的旧根才能复用");

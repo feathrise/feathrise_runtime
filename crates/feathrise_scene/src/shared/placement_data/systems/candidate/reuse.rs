@@ -12,6 +12,7 @@ use std::hash::{Hash, Hasher};
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct PlacementReuseInputs<'w, 's> {
+    pub(super) direct: DirectViews<'w, 's>,
     roots: InstanceQuery<
         'w,
         's,
@@ -81,6 +82,11 @@ pub(super) fn index_active_roots(
     end == active.roots.len()
 }
 
+pub(super) enum Reuse {
+    Carried(Entity, bool),
+    Refresh(Entity, AssetId<bevy::world_serialization::WorldAsset>),
+}
+
 /// 命中ID仅是线索，正式作者记录必须完全一致才有权沿用原Entity。
 pub(super) fn reuse_placement(
     commands: &mut Commands,
@@ -89,7 +95,7 @@ pub(super) fn reuse_placement(
     staging: &mut PlacementStaging,
     active: Option<&PlacementActiveBatch>,
     roots: &PlacementReuseInputs,
-) -> Option<(Entity, bool)> {
+) -> Option<Reuse> {
     let active = active?;
     // 地形根依赖本批次洞口/碰撞发布票据，仍由原完整地形候选处理；普通对象沿用运行状态。
     if plan.record.terrain_patch.is_some()
@@ -112,10 +118,6 @@ pub(super) fn reuse_placement(
     if plan.record.asset_target.is_scene0() && asset.is_none_or(|asset| asset.0.id() != plan.scene.id()) {
         return None;
     }
-    if matches!(&plan.record.asset_target,
-        feathrise_scene_content::ScenePlacementAssetTarget::Mesh { .. }
-            | feathrise_scene_content::ScenePlacementAssetTarget::Primitive { .. })
-        && direct_source.is_none_or(|source| source.0.id() != plan.scene.id()) { return None; }
     if source_grounding || source_collision.is_some_and(|source| source.is_tracked()) {
         return None; // 这两类根的节点结果绑定当前地形或完整源碰撞代次，不能借用旧物理门。
     }
@@ -126,6 +128,17 @@ pub(super) fn reuse_placement(
     }
     if !instance.matches_record(map, &plan.record) {
         return None;
+    }
+    if matches!(&plan.record.asset_target,
+        feathrise_scene_content::ScenePlacementAssetTarget::Mesh { .. }
+            | feathrise_scene_content::ScenePlacementAssetTarget::Primitive { .. })
+    {
+        let source = direct_source?;
+        if source.0.id() != plan.scene.id() {
+            // 换源仍必须逐图元等待新资产。没有原始图元地址或依赖碰撞的对象走完整候选。
+            return (!instance.is_building() && roots.direct.registered(entity))
+                .then_some(Reuse::Refresh(entity, source.0.id()));
+        }
     }
     // Avian 会连同旧刚体销毁仍由它持有的 ColliderOf 实体，即使网格的 ChildOf 已经搬走。
     // 缺网格或碰撞仍属于将退役批次时，走原隐藏候选，在新批次下准备完整网格和碰撞后再交接。
@@ -138,6 +151,33 @@ pub(super) fn reuse_placement(
     {
         return None;
     }
+    carry(commands, entity, instance, staging, active)?;
+    let ready = if let Some(asset) = asset {
+        // 复用不是伪造World Ready。当前真实World epoch重投原联合结算；热更间隙继续等真实observer。
+        if let Some(epoch) = roots.lifecycle.current_ready_epoch(entity, asset.0.id()) {
+            commands
+                .entity(entity)
+                .insert(PlacementWorldInstanceReady(epoch));
+        }
+        false
+    } else if instance.is_building() {
+        collision_generation
+            .zip(collision_ready)
+            .is_some_and(|(generation, ready)| {
+                generation.world_ready > 0 && ready.0 == generation.world_ready
+            })
+    } else {
+        true
+    };
+    Some(Reuse::Carried(entity, ready))
+}
+
+/// 同源复用和完成准备的换源共用一个父节点。未完成的换源不能提前挂到 carry，
+/// 否则取消时根还不在 staging.roots 中，清理游标无法归还它。
+pub(super) fn carry(
+    commands: &mut Commands, entity: Entity, instance: &ScenePlacementInstance,
+    staging: &mut PlacementStaging, active: &PlacementActiveBatch,
+) -> Option<()> {
     let carried = instance.carried_to(staging.gate.clone())?;
     let (carry, _) = *staging.reuse.carry.get_or_insert_with(|| {
         let carry = commands
@@ -159,22 +199,5 @@ pub(super) fn reuse_placement(
             revision: staging.revision,
         },
     ));
-    let ready = if let Some(asset) = asset {
-        // 复用不是伪造World Ready。当前真实World epoch重投原联合结算；热更间隙继续等真实observer。
-        if let Some(epoch) = roots.lifecycle.current_ready_epoch(entity, asset.0.id()) {
-            commands
-                .entity(entity)
-                .insert(PlacementWorldInstanceReady(epoch));
-        }
-        false
-    } else if instance.is_building() {
-        collision_generation
-            .zip(collision_ready)
-            .is_some_and(|(generation, ready)| {
-                generation.world_ready > 0 && ready.0 == generation.world_ready
-            })
-    } else {
-        true
-    };
-    Some((entity, ready))
+    Some(())
 }

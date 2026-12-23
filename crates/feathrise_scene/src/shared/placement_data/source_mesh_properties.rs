@@ -171,6 +171,17 @@ impl GltfExtensionHandler for ReadSourceMeshProperties {
     }
 }
 
+/// 模拟重新载入的 GLB 已在节点上启用碰撞，摘要留在资产端，由正式实例化回执读取。
+#[cfg(test)]
+pub(super) fn scene_with_collision_override() -> WorldAsset {
+    let mut world = World::new();
+    world.spawn(SceneSummary {
+        collision: SourceMeshCollisionSummary { has_overrides: true, any_enabled: true },
+        ..default()
+    });
+    WorldAsset::new(world)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

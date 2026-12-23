@@ -290,7 +290,9 @@ pub(super) fn retire_candidate(commands: &mut Commands, state: &mut ScenePlaceme
     if let Some(staging) = state.staging.take() {
         staging.gate.retire(); // 取消候选永久进入退役态，物理Pending标记残留也不能再冒充保存证明。
         queue_retired_tree(commands, state, staging.root, staging.roots);
-        state.retired_trees.back_mut().expect("刚登记候选树").restore_carry = staging.reuse.carry;
+        let cleanup = state.retired_trees.back_mut().expect("刚登记候选树");
+        cleanup.restore_carry = staging.reuse.carry;
+        cleanup.prepared = staging.reuse.prepared;
     }
     retire_plan_data(state); // 文件换代或切换场景只做O(1)所有权转移，旧游标和Scene身份立即失效。
     state.asset_retry_requested = false;

@@ -12,6 +12,7 @@ mod types;
 mod chunks;
 
 pub use components::{MeshLodAuthoringState, MeshLodAuxiliary, StaticMeshLodOriginal, StaticMeshChunkLodStatus};
+pub(super) use ownership::MeshLodSources;
 pub use resources::{MeshLodRuntimeStatus, MeshChunkLodPreview};
 pub use resources::{MeshLodInspection, MeshLodInspectionRequest, MeshLodInspectionSample};
 

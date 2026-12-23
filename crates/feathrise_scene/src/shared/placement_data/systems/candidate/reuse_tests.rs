@@ -133,6 +133,26 @@ fn begin(app: &mut App, records: Vec<feathrise_scene_content::ScenePlacementReco
     });
 }
 
+/// 绑定真实的 Scene0 句柄，只有同源候选有权借用活动根。
+fn begin_scene0(app: &mut App, root: Entity, same: bool) {
+    use bevy::world_serialization::WorldAsset;
+
+    let old = app.world_mut().resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(World::new()));
+    let mut source = record("kept-0");
+    source.asset_target = feathrise_scene_content::ScenePlacementAssetTarget::Scene0;
+    source.asset_path = "models/source.glb".into();
+    let gate = app.world().resource::<ScenePlacementRuntimeState>().active.as_ref().unwrap().gate.clone();
+    app.world_mut().entity_mut(root).insert((
+        ScenePlacementInstance::new_pending(&SceneId("MAP-reuse".into()), &source, gate),
+        WorldAssetRoot(old.clone()),
+    ));
+    let selected = if same { old } else {
+        app.world_mut().resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(World::new()))
+    };
+    begin(app, vec![source]);
+    app.world_mut().resource_mut::<ScenePlacementRuntimeState>().pending.as_mut().unwrap().plans[0].scene = selected;
+}
+
 fn tick(
     mut commands: Commands,
     server: Res<AssetServer>,
@@ -289,32 +309,59 @@ fn placement_reuse_cancel_returns_roots_and_removes_carry_without_losing_state()
     );
 }
 
-#[test]
-fn cancel_restores_late_source_collision_ownership_to_the_active_batch() {
-    use super::super::super::terrain_collision::{SourceSceneCollision, TerrainPatchCollisionRequest};
+fn cancel_with_late_source_collision(cancel_before_reload: bool) {
+    use super::super::super::terrain_collision::{SourceSceneCollision, TerrainPatchCollisionRequest, sync_source_world_collision};
+    use bevy::world_serialization::{WorldAsset, WorldSerializationPlugin};
 
     let (mut app, roots, container) = fixture(1);
     let root = roots[0];
-    let mut source = record("kept-0");
-    source.asset_target = feathrise_scene_content::ScenePlacementAssetTarget::Scene0;
-    source.asset_path = "models/source-mesh.glb".into();
-    let gate = app.world().resource::<ScenePlacementRuntimeState>().active.as_ref().unwrap().gate.clone();
-    app.world_mut().entity_mut(root).insert((
-        ScenePlacementInstance::new_pending(&SceneId("MAP-reuse".into()), &source, gate),
-        SourceSceneCollision::new(false),
-    ));
-    begin(&mut app, vec![source]);
-    app.update();
-    // 复用之后 World 换代才在候选读到子节点显式碰撞。它的形状仍在后台准备。
-    app.world_mut().entity_mut(root).insert((SourceSceneCollision::new(true), TerrainPatchCollisionRequest::default()));
-    app.world_mut().resource_mut::<ScenePlacementRuntimeState>().staging.as_mut().unwrap()
-        .primitive_collision_roots.push(root);
-    app.world_mut().run_system_once(|mut commands: Commands, mut state: ResMut<ScenePlacementRuntimeState>| {
-        retire_candidate(&mut commands, &mut state);
-    }).unwrap();
-    for _ in 0..2 { cleanup_retired_placement_trees(app.world_mut()); }
+    app.add_plugins(WorldSerializationPlugin);
+    begin_scene0(&mut app, root, true);
+    app.world_mut().entity_mut(root).insert(SourceSceneCollision::default()).observe(sync_source_world_collision);
+    // 初始 Added 会在 Bevy 的 WorldSpawner 中短暂合并紧邻的 Modified，先完成初载与去抖。
+    for _ in 0..5 { app.update(); }
+    let staging = app.world().resource::<ScenePlacementRuntimeState>().staging.as_ref().unwrap();
+    assert_eq!(staging.roots, [root]);
+    assert_eq!(app.world().get::<ChildOf>(root).unwrap().parent(), staging.reuse.carry.unwrap().0);
+    assert!(app.world().get::<TerrainPatchCollisionRequest>(root).is_none());
+
+    let cancel = |app: &mut App| {
+        app.world_mut().run_system_once(|mut commands: Commands, mut state: ResMut<ScenePlacementRuntimeState>| {
+            retire_candidate(&mut commands, &mut state);
+        }).unwrap();
+    };
+    if cancel_before_reload { cancel(&mut app); }
+
+    // 同句柄热更首次开启节点碰撞。用真实 WorldInstanceReady 触发登记，覆盖取消到分帧归还的间隙。
+    let id = app.world().get::<WorldAssetRoot>(root).unwrap().0.id();
+    app.world_mut().resource_mut::<Assets<WorldAsset>>().insert(id,
+        super::super::super::source_mesh_properties::scene_with_collision_override()).unwrap();
+    app.update(); // PostUpdate 发送 Modified。
+    app.update(); // SpawnScene 重新实例化并投递就绪回执。
+    assert!(app.world().get::<TerrainPatchCollisionRequest>(root).is_some());
+    let state = app.world().resource::<ScenePlacementRuntimeState>();
+    if cancel_before_reload {
+        assert_eq!(state.active.as_ref().unwrap().primitive_collision_roots, [root]);
+    } else {
+        assert_eq!(state.staging.as_ref().unwrap().primitive_collision_roots, [root]);
+        assert!(state.active.as_ref().unwrap().primitive_collision_roots.is_empty());
+        cancel(&mut app);
+    }
+
+    cleanup_retired_placement_trees(app.world_mut());
+    assert_eq!(app.world().get::<SourceSceneCollision>(root).unwrap().owner, Some(container));
     assert_eq!(app.world().get::<ChildOf>(root).unwrap().parent(), container);
     assert_eq!(app.world().resource::<ScenePlacementRuntimeState>().active.as_ref().unwrap().primitive_collision_roots, [root]);
+}
+
+#[test]
+fn cancel_restores_late_source_collision_ownership_to_the_active_batch() {
+    cancel_with_late_source_collision(false);
+}
+
+#[test]
+fn collision_arriving_after_cancel_is_not_registered_again_on_restore() {
+    cancel_with_late_source_collision(true);
 }
 
 #[test]

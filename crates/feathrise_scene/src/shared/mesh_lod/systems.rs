@@ -94,10 +94,7 @@ pub(super) fn register(world: &mut World) {
                 continue;
             }
             let original = if let Some(target) = runtime.targets.get(&entity) {
-                let internal = current == target.original || super::chunks::is_current(target, &current)
-                    || runtime.cache.get(&target.key).is_some_and(|cache| {
-                        cache.levels.iter().any(|level| level.mesh == current)
-                    });
+                let internal = runtime.owns_display(target, &current);
                 if internal && target.owner == owner.root {
                     continue;
                 } // 自身LOD换柄不能重新生成或改变来源证据。
@@ -541,10 +538,7 @@ pub(super) fn select(world: &mut World) {
             };
             let source_owner = owner(world, entity)
                 .filter(|owner| owner.root == target.owner && supported_display(world, entity));
-            let current_is_ours = current_mesh == target.original || super::chunks::is_current(&target, &current_mesh)
-                || runtime.cache.get(&target.key).is_some_and(|cache| {
-                    cache.levels.iter().any(|level| level.mesh == current_mesh)
-                });
+            let current_is_ours = runtime.owns_display(&target, &current_mesh);
             if source_owner.is_none() {
                 if target.applied != 0
                     && let Some(cache) = runtime.cache.get_mut(&target.key)

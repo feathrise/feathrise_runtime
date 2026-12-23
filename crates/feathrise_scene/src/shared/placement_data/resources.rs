@@ -312,17 +312,30 @@ pub(crate) struct PlacementPlanRetirement {
     pub(crate) candidate: Option<PlacementPlanItems>, // 完整计划与Scene集合在同一候选终止边界退役。
 }
 
-/// 已建立但仍保持隐藏的候选实体树。
+/// 候选复用的活动根索引、共用转挂节点和未发布的直挂来源。
 #[derive(Debug, Default)]
 pub(crate) struct PlacementReuseState {
     pub(crate) cursor: usize,
     // 只持有标量hash和Entity，释放索引不逐条析构作者字符串；命中后仍精确核对ID。
     pub(crate) index: HashMap<u64, Option<Entity>>,
+    // 只记录本批确实换源的计划下标、旧来源及已就绪图元，取消时不触碰活动画面。
+    pub(super) direct_changes: Vec<(usize, AssetId<WorldAsset>)>,
+    pub(super) prepared: Vec<PreparedDirectVisual>,
     pub(crate) carry: Option<(Entity, Entity)>, // (Identity容器, 旧活动父根)，取消后有界归还。
 }
 
 #[derive(Debug)]
+pub(super) struct PreparedDirectVisual {
+    pub root: Entity,
+    pub entity: Entity,
+    pub primitive: usize,
+    pub asset: super::direct_mesh::PendingPlacementPrimitive,
+}
+
+#[derive(Debug)]
 pub(crate) struct PlacementDirectMeshSpawn {
+    pub(super) previous: Option<AssetId<WorldAsset>>,
+    pub(super) visuals: super::components::PlacementDirectVisuals,
     pub(crate) root: Entity,
     pub(crate) builder: super::SceneDirectMeshBuilder, // 等待句柄和图元游标跨帧归同一公共构建器持有。
 }
@@ -372,6 +385,7 @@ pub(crate) struct PlacementActiveBatch {
 /// 一棵退役树的非递归深度优先回收游标。
 #[derive(Debug)]
 pub(crate) struct PlacementTreeCleanup {
+    pub(super) prepared: Vec<PreparedDirectVisual>, // 失败换源的强句柄与实体树共用释放预算。
     pub(crate) restore_carry: Option<(Entity, Entity)>, // 失败候选不得拥有复用根；静默阶段把它们归还旧活动容器。
     pub(crate) root: Entity,
     /// 先分帧移除这些直接根的`WorldAssetRoot`，阻止回收期间继续热重载长出后代。
@@ -384,6 +398,7 @@ pub(crate) struct PlacementTreeCleanup {
 impl PlacementTreeCleanup {
     pub(crate) fn new(root: Entity, roots: Vec<Entity>) -> Self {
         Self {
+            prepared: Vec::new(),
             restore_carry: None,
             root,
             roots,

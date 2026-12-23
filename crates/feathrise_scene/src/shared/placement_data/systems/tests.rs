@@ -441,6 +441,7 @@ fn finish_once(
     mut status: InstanceResMut<ScenePlacementRuntimeStatus>,
     mut building_clearances: InstanceResMut<BuildingVegetationClearanceState>,
     mut visibilities: feathrise_scene_core::residency::InstanceQuery<&mut Visibility, With<PlacementStagingRoot>>,
+    direct: candidate::DirectViews,
 ) {
     finish_placement_candidate(
         &mut commands,
@@ -448,6 +449,7 @@ fn finish_once(
         &mut status,
         &mut building_clearances,
         &mut visibilities,
+        &direct,
     );
 }
 
@@ -562,6 +564,7 @@ fn spawn_and_finish_zero_candidate(
     mut status: InstanceResMut<ScenePlacementRuntimeStatus>,
     mut building_clearances: InstanceResMut<BuildingVegetationClearanceState>,
     mut visibilities: feathrise_scene_core::residency::InstanceQuery<&mut Visibility, With<PlacementStagingRoot>>,
+    direct: candidate::DirectViews,
 ) {
     if state.staging.is_none() && state.active.is_none() {
         let scene_id = SceneId::parse("MAP-empty-placement").expect("测试场景ID合法");
@@ -611,6 +614,7 @@ fn spawn_and_finish_zero_candidate(
         &mut status,
         &mut building_clearances,
         &mut visibilities,
+        &direct,
     );
 }
 

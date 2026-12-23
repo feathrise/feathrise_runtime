@@ -22,6 +22,8 @@ use super::super::resources::{
 use super::fail_revision; // 候选身份或容器失效时沿用整份修订失败语义。
 use super::retirement::{queue_retired_tree, retire_plan_data}; // 原子采用后旧活动树与大计划分别O(1)转移到固定预算回收器。
 
+mod direct_handoff;
+pub(super) use direct_handoff::DirectViews;
 mod reuse; // 未变对象保留真实实体及玩法子树，只增量转移容器归属。
 pub(super) use reuse::PlacementReuseInputs;
 
@@ -103,6 +105,7 @@ pub(super) fn advance_placement_candidate(
         status,
         building_clearances,
         container_visibilities,
+        &reusable_roots.direct,
     );
 }
 
@@ -187,7 +190,7 @@ fn spawn_ready_placement(
         {
             // 正式普通 GLB 首载和换代都能从自己的 World 读取源子网格碰撞。未保存预览不创建物理代理。
             let tracked = plan.record.asset_target.has_scene_collision();
-            root_commands.insert(super::super::terrain_collision::SourceSceneCollision::new(tracked));
+            root_commands.insert(super::super::terrain_collision::SourceSceneCollision::new(tracked.then_some(staging_root)));
             root_commands.observe(super::super::terrain_collision::sync_source_world_collision);
             if !tracked {
                 root_commands.insert(PlacementBuildingCollisionGeneration::default())
@@ -232,28 +235,39 @@ fn spawn_placement_batch(
     let mut budget = PLACEMENT_SPAWN_BUDGET_PER_FRAME;
     while staging.next_plan < pending.plans.len() && budget > 0 {
         let plan = &pending.plans[staging.next_plan];
+        let mut refresh = None;
         if staging.direct_mesh.is_none()
-            && let Some((entity, ready)) = reuse::reuse_placement(commands, &pending.scene_id, plan, staging, active, reusable_roots) {
-            if ready { staging.ready_roots.insert(entity); }
-            staging.roots.push(entity);
-            staging.next_plan += 1;
-            budget -= 1;
-            status.advance_progress();
-            continue;
+            && let Some(found) = reuse::reuse_placement(commands, &pending.scene_id, plan, staging, active, reusable_roots) {
+            match found {
+                reuse::Reuse::Carried(entity, ready) => {
+                    if ready { staging.ready_roots.insert(entity); }
+                    staging.roots.push(entity);
+                    staging.next_plan += 1;
+                    budget -= 1;
+                    status.advance_progress();
+                    continue;
+                }
+                reuse::Reuse::Refresh(root, source) => refresh = Some((root, source)),
+            }
         }
         let (entity, immediately_ready) = if matches!(&plan.record.asset_target,
             feathrise_scene_content::ScenePlacementAssetTarget::Mesh { .. }
                 | feathrise_scene_content::ScenePlacementAssetTarget::Primitive { .. }) {
             if staging.direct_mesh.is_none() {
-                let root = spawn_direct_root(commands, &pending.scene_id, plan, staging.root, &staging.gate,
-                    staging.generation, staging.revision);
+                let (root, previous) = match refresh {
+                    Some((root, source)) => (root, Some(source)),
+                    None => (spawn_direct_root(commands, &pending.scene_id, plan, staging.root, &staging.gate,
+                        staging.generation, staging.revision), None),
+                };
                 let builder = SceneDirectMeshBuilder::for_scene_asset(&plan.record, &plan.scene).ok_or("GLB 图元来源无效")?;
-                staging.direct_mesh = Some(PlacementDirectMeshSpawn { root, builder });
+                staging.direct_mesh = Some(PlacementDirectMeshSpawn {
+                    root, builder, previous, visuals: default(),
+                });
                 staging.direct_built = true;
                 status.advance_progress();
             }
             let direct = staging.direct_mesh.as_mut().expect("刚建立或延续的完整网格候选");
-            match direct.builder.advance(commands, asset_server, primitive_meshes, direct.root)? {
+            match reusable_roots.direct.advance(commands, asset_server, primitive_meshes, direct, &mut staging.reuse)? {
                 SceneDirectMeshAdvance::Waiting => break,
                 SceneDirectMeshAdvance::Requested => { status.advance_progress(); break; }
                 SceneDirectMeshAdvance::Advanced => {
@@ -266,9 +280,15 @@ fn spawn_placement_batch(
                     status.advance_progress();
                 }
             }
+            let direct = staging.direct_mesh.take().unwrap();
             let root = direct.root;
-            staging.direct_mesh = None;
-            (root, finish_direct_root(commands, root, plan))
+            if let Some(previous) = direct.previous {
+                reusable_roots.direct.carry(commands, staging, active, root, previous)?;
+                (root, true)
+            } else {
+                commands.entity(root).insert(direct.visuals);
+                (root, finish_direct_root(commands, root, plan))
+            }
         } else {
             budget -= 1;
             spawn_ready_placement(commands, &pending.scene_id, plan, staging.root,
@@ -296,6 +316,7 @@ pub(super) fn finish_placement_candidate(
     status: &mut ScenePlacementRuntimeStatus,
     building_clearances: &mut BuildingVegetationClearanceState,
     container_visibilities: &mut InstanceQuery<&mut Visibility, With<PlacementStagingRoot>>,
+    direct: &DirectViews,
 ) {
     let asset_events_caught_up = state.world_asset_events_caught_up && state.collision_mesh_events_caught_up;
     let Some(staging) = state.staging.as_mut() else {
@@ -386,12 +407,12 @@ pub(super) fn finish_placement_candidate(
         );
         return; // 容器被外部删除时保留旧完整活动批次并发布可见失败。
     }
-    let adopted_scene_id = state
-        .pending
-        .as_ref()
-        .expect("候选根必须对应完整计划")
-        .scene_id
-        .clone(); // 先保留有界场景身份，计划与Scene集合随后整体移入退役槽。
+    let pending = state.pending.as_ref().expect("候选根必须对应完整计划");
+    if let Err(detail) = direct.adopt(commands, staging, pending) {
+        fail_revision(state, status, detail);
+        return;
+    }
+    let adopted_scene_id = pending.scene_id.clone();
     let staging = state.staging.take().expect("候选已经满足完整采用门");
     state.terrain_patch_active = state
         .pending

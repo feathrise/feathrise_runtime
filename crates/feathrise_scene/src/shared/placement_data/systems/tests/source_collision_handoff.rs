@@ -27,8 +27,9 @@ fn finish(
     mut status: InstanceResMut<ScenePlacementRuntimeStatus>,
     mut clearance: InstanceResMut<BuildingVegetationClearanceState>,
     mut visible: InstanceQuery<&mut Visibility, With<PlacementStagingRoot>>,
+    direct: candidate::DirectViews,
 ) {
-    finish_placement_candidate(&mut commands, &mut state, &mut status, &mut clearance, &mut visible);
+    finish_placement_candidate(&mut commands, &mut state, &mut status, &mut clearance, &mut visible, &direct);
 }
 
 fn cancel(mut commands: Commands, mut state: InstanceResMut<ScenePlacementRuntimeState>) {

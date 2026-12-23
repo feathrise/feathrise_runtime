@@ -269,10 +269,19 @@ fn external_mesh_replacement_and_owner_removal_never_adopt_previous_lod_source()
             .get::<Mesh3d>(entity)
             .is_some_and(|mesh| mesh.0 != source)
     });
+    // 正在显示的真实减面网格可以换源。外部接管后即使 LOD 尚未更新，也必须立即拒绝。
+    let source_id = source.id();
+    let matches_source = |world: &mut World| {
+        use bevy::ecs::system::RunSystemOnce;
+        let mesh = world.get::<Mesh3d>(entity).unwrap().0.clone();
+        world.run_system_once(move |sources: MeshLodSources| sources.matches(entity, root, source_id, &mesh)).unwrap()
+    };
+    assert!(matches_source(app.world_mut()));
     let replacement = app.world_mut().resource_mut::<Assets<Mesh>>().add(grid());
     app.world_mut()
         .entity_mut(entity)
         .insert(Mesh3d(replacement.clone()));
+    assert!(!matches_source(app.world_mut()));
     until(&mut app, |world| {
         world
             .get::<StaticMeshLodOriginal>(entity)

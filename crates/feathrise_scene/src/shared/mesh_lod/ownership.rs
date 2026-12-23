@@ -5,6 +5,32 @@ use bevy::{mesh::skinning::SkinnedMesh, prelude::*};
 use feathrise_environment::vegetation::{VegetationMeshBatchNode, VegetationMeshLodNode};
 use feathrise_scene_content::SceneTerrainKind;
 
+impl MeshLodRuntime {
+    /// 登记、显示切换和摆放换源必须认同一套原件、分块组合和减面网格。
+    pub(super) fn owns_display(&self, target: &super::types::VisualTarget, mesh: &Handle<Mesh>) -> bool {
+        *mesh == target.original || super::chunks::is_current(target, mesh)
+            || self.cache.get(&target.key).is_some_and(|cache| cache.levels.iter().any(|level| level.mesh == *mesh))
+    }
+}
+
+/// 只读核对真实显示归属。外部换柄后，原件组件可能要到下一次分帧登记才更新。
+#[derive(bevy::ecs::system::SystemParam)]
+pub(in crate::shared) struct MeshLodSources<'w> {
+    runtime: Option<Res<'w, MeshLodRuntime>>,
+}
+
+impl MeshLodSources<'_> {
+    pub(in crate::shared) fn matches(
+        &self, entity: Entity, root: Entity, original: AssetId<Mesh>, mesh: &Handle<Mesh>,
+    ) -> bool {
+        if mesh.id() == original { return true; }
+        let Some(runtime) = &self.runtime else { return false; };
+        runtime.targets.get(&entity).is_some_and(|target| {
+            target.owner == root && target.original.id() == original && runtime.owns_display(target, mesh)
+        })
+    }
+}
+
 pub(super) fn owner(world: &World, entity: Entity) -> Option<Owner> {
     // GLB primitive 的直属父节点保存策略；父网格的策略不传给另一个节点的 primitive。
     let display = world.get::<Mesh3d>(entity)

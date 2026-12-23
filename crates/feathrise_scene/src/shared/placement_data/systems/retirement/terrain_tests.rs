@@ -60,7 +60,8 @@ fn check_retired_physics(replacement: bool) {
               mut state: ResMut<ScenePlacementRuntimeState>,
               mut status: ResMut<ScenePlacementRuntimeStatus>,
               mut clearance: ResMut<crate::BuildingVegetationClearanceState>,
-              mut visibility: feathrise_scene_core::residency::InstanceQuery<&mut Visibility, With<PlacementStagingRoot>>| {
+              mut visibility: feathrise_scene_core::residency::InstanceQuery<&mut Visibility, With<PlacementStagingRoot>>,
+              direct: super::super::candidate::DirectViews| {
             if replacement {
                 super::super::candidate::finish_placement_candidate(
                     &mut commands,
@@ -68,6 +69,7 @@ fn check_retired_physics(replacement: bool) {
                     &mut status,
                     &mut clearance,
                     &mut visibility,
+                    &direct,
                 );
             } else {
                 retire_active_batch(&mut commands, &mut state);
@@ -112,4 +114,34 @@ fn deleting_last_cave_removes_old_collider_before_tree_cleanup() {
 #[test]
 fn leaving_scene_removes_old_collider_before_tree_cleanup() {
     check_retired_physics(false);
+}
+
+#[test]
+fn subscene_retirement_keeps_parent_queue_and_continues_its_own_cursor() {
+    use feathrise_scene_core::residency::{InstanceResourceTable, SceneRuntimeScope, instance_resource};
+
+    let mut world = World::new();
+    let parent = world.spawn_empty().id();
+    let instance = world.spawn_empty().id();
+    let child = world.spawn_empty().id();
+    let roots = (0..=PLACEMENT_TREE_CLEANUP_BUDGET_PER_FRAME)
+        .map(|_| world.spawn(ChildOf(child)).id()).collect();
+    let mut state = ScenePlacementRuntimeState::default();
+    state.retired_trees.push_back(PlacementTreeCleanup::new(parent, Vec::new()));
+    world.insert_resource(state);
+    let mut table = InstanceResourceTable::<ScenePlacementRuntimeState>::default();
+    table.values.entry(instance).or_default().retired_trees.push_back(PlacementTreeCleanup::new(child, roots));
+    world.insert_resource(table);
+    world.insert_resource(SceneRuntimeScope { instance: Some(instance), ..default() });
+
+    cleanup_retired_placement_trees(&mut world);
+    assert_eq!(world.resource::<ScenePlacementRuntimeState>().retired_trees[0].root, parent);
+    let pending = &instance_resource::<ScenePlacementRuntimeState>(&world).retired_trees[0];
+    assert_eq!((pending.root, pending.quiesce_cursor), (child, PLACEMENT_TREE_CLEANUP_BUDGET_PER_FRAME));
+    for _ in 0..4 { cleanup_retired_placement_trees(&mut world); }
+    assert!(world.get_entity(child).is_err());
+    assert!(world.get_entity(parent).is_ok());
+    world.resource_mut::<SceneRuntimeScope>().instance = None;
+    cleanup_retired_placement_trees(&mut world);
+    assert!(world.get_entity(parent).is_err());
 }

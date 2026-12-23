@@ -96,6 +96,7 @@ fn seed_assets() -> Dir {
     ] {
         write_json(&files, path, &json!({"schema_version":schema_version,"presets":[]}));
     }
+    write_json(&files, content::COLLISION_CATALOG_PATH, &content::CollisionCatalog::default());
     write_json(&files, content::WORLD_ENVIRONMENT_ASSET_PATH, &content::WorldEnvironmentAsset::default());
     write_json(&files, content::SURFACE_PRESET_CATALOG_ASSET_PATH, &json!({
         "schema_version":content::SURFACE_PRESET_SCHEMA_VERSION,"texture_resolution":[1,1],

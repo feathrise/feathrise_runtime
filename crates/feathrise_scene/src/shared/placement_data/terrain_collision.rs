@@ -349,17 +349,17 @@ pub(super) fn sync_source_world_collision(
         }
         return;
     }
-    if !source.tracked
+    if !source.is_tracked()
         && let Some(state) = state.for_instance_mut(scope)
     {
         if let Some(staging) = state.staging.as_mut().filter(|staging| {
             pending.is_some_and(|pending| pending.generation == staging.generation && pending.revision == staging.revision)
         }) {
             staging.primitive_collision_roots.push(root);
-            source.tracked = true;
+            source.owner = Some(staging.root);
         } else if let Some(active) = state.active.as_mut().filter(|_| placement.is_active()) {
             active.primitive_collision_roots.push(root);
-            source.tracked = true;
+            source.owner = Some(active.root);
         }
     }
     commands.queue(move |world: &mut World| {

@@ -67,17 +67,18 @@ pub(crate) struct PlacementColliderOwner {
 pub(in crate::shared::placement_data) struct SourceSceneCollision {
     pub(super) partitioned: bool,
     pub(super) generation: u64,
-    pub(super) tracked: bool,
+    // 记录实际登记碰撞的批次容器，候选采用后容器不变，取消时可精确归还。
+    pub(in crate::shared::placement_data) owner: Option<Entity>,
     pub(super) superseded: bool, // 已采用子场景保留上一完整代理，等外层新批次重做来源。
 }
 
 impl SourceSceneCollision {
-    pub(in crate::shared::placement_data) fn new(tracked: bool) -> Self {
-        Self { tracked, ..Self::default() }
+    pub(in crate::shared::placement_data) fn new(owner: Option<Entity>) -> Self {
+        Self { owner, ..Self::default() }
     }
 
     pub(in crate::shared::placement_data) fn is_tracked(&self) -> bool {
-        self.tracked
+        self.owner.is_some()
     }
 }
 

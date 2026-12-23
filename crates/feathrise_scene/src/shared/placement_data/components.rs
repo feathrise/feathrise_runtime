@@ -548,6 +548,17 @@ pub struct PlacementPendingInstance;
 #[derive(Component, Clone, Debug)]
 pub(super) struct PlacementDirectSource(pub Handle<bevy::world_serialization::WorldAsset>);
 
+/// 正式直挂网格按构建顺序保存图元地址，外部挂件和子节点排序不参与换源。
+#[derive(Component, Default, Debug)]
+pub(super) struct PlacementDirectVisuals(pub Vec<Entity>);
+
+/// 对比实际安装的源句柄，区分显示 LOD、外部网格接管和独立的玩法材质覆盖。
+#[derive(Component, Clone, Copy)]
+pub(super) struct PlacementPrimitiveSource {
+    pub mesh: AssetId<Mesh>,
+    pub material: AssetId<StandardMaterial>,
+}
+
 /// 标记根在整个隐藏候选生命期中所属的代次/修订。
 ///
 /// 根暂时Ready后仍保留身份，因此GLB热更再次发出`WorldInstanceReady`时
