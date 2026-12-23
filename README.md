@@ -2,56 +2,78 @@
 
 **简体中文** · [English](README.en.md)
 
-Feathrise（羽立）编辑器与 Rust 工程共用的 Bevy 运行库，提供场景、资源、渲染、地形、水域、植被、物理和公共数据格式。工程通过自己的插件提供玩法、角色、内容预设、界面和存档策略。
+**Feathrise 编辑器与 Rust 工程共用的 Bevy 运行时 SDK。** 它读取编辑器保存的场景，加载地形、植被、水域和模型，处理渲染、碰撞、触发规则与剧情演出。工程通过 Bevy 插件提供角色控制、玩法、界面和存档策略。
 
-自有源码采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)，由使用者任选其一。第三方组件继续遵循 [各自原许可](THIRD_PARTY_NOTICES.md)。
+[运行示例](#使用与入口) · [接入工程](#接入自己的工程) · [触发一段演出](#用按键触发一段演出) · [场景格式](#场景工程格式) · [Cargo 特性](#功能特性) · [构建要求](#构建与运行前提)
 
 ## 使用与入口
 
-工程可以通过 `cinematic.play` 播放四轨实时演出，工程的真实主相机也能使用同一时间轴供编辑器定帧摄影。[演出资产与工程接入](docs/cinematics.md)
+从 SDK 根目录进入下列任一示例目录，执行 `cargo run --locked`。两个示例共用[同一个演示插件](examples/support/mod.rs)，显示地面和旋转方块。按空格暂停或继续旋转，按 `Esc` 退出。[快速开始与截图](docs/quickstart.md)
 
-独立游戏可通过工程变量保存玩家选择、配置地点和事件触发，并把规则动作交给自己的玩法插件。[工程变量与触发规则](docs/project-rules.md)
+| 示例 | 适合的工程 | 接入顺序 |
+| --- | --- | --- |
+| [`examples/minimal_project`](examples/minimal_project/src/main.rs) | 新建工程，或需要编辑器管理试玩的工程 | 调用 `feathrise_runtime::run(project, game)`。SDK 创建 Bevy 应用并处理启动参数和预览窗口。 |
+| [`examples/minimal_project_plugin`](examples/minimal_project_plugin/src/main.rs) | 已有 Bevy `App`，需要自己配置窗口、渲染或任务池 | 安装资产插件前调用 `prepare_project`，将其返回值传给 `DefaultPlugins.set(assets)`，再添加 `ProjectRuntimePlugin` 和工程插件。 |
 
-场景版源码沿用 Cargo 包版本 `0.2.0`，使用 Bevy 0.20.1、wgpu 30.0.1 和 Rust 1.97.1 或更新版本。 [快速开始](docs/quickstart.md) · [已发布版本接入](docs/crates-io.md)
+### 接入自己的工程
 
-作者插件开发见[独立插件接口与示例](docs/native-plugins.md)。`feathrise_plugin_api` 是本仓的独立发布包，默认只提供协议，不依赖编辑器或 Bevy；开发插件不需要编辑器源码。
+从工程目录启动时，调用 `ProjectContext::load(&directory, env!("CARGO_PKG_NAME"))` 读取 `feathrise.toml` 并校验包名和资产根。两个入口使用相同的场景加载流程。自建 `App` 的工程负责调用 `app.run()`。[完整入口代码](docs/quickstart.md#在自己的工程使用)
 
-进入 `examples/minimal_project/` 可查看 `run()` 接入，进入 `examples/minimal_project_plugin/` 可查看自建 Bevy App 的插件接入。每个目录都是一个 Cargo 工程，执行 `cargo run --locked` 即可启动。[示例用法](docs/quickstart.md)
+- **角色与相机。** 加载已保存场景后，给 `project::PrimarySceneView` 标记的主相机挂接控制器。`project::ProjectViewOrigin` 提供初始视点参考，`project::SceneRuntimeObserver` 定位附近物理和资源流送的观察点。`GameView` 只描述初始 3D 视角，玩家和移动逻辑由工程创建。
+- **常驻预览。** 使用 `run` 接入「工程 3D」时，把 `Update` 和 `FixedUpdate` 中的移动、AI 等系统加入 `project::embedded::ProjectGameplay`，或使用 `project_simulation_active` 条件。编辑和窗口交接期间暂停这些系统，进入试玩后恢复。编辑器工作台与工程各有自己的 `World`，预览和返回复用同一个工程 `World`。
+- **画面与设置。** `RenderSettings`、`SceneDisplaySettings` 和 `EnvironmentPreviewSettings` 提供运行时设置。工程管理配置的读取和保存，可接入公共 FPS 面板和 LOD 统计。
 
-本地开发可以通过路径依赖使用 SDK：
+要为编辑器添加工具，可以单独使用 `feathrise_plugin_api` 提供的原生插件接口，无需依赖 Bevy 或编辑器源码。[插件开发说明](docs/native-plugins.md) · [计数器示例](examples/native_plugin/README.md)
 
-```toml
-[dependencies]
-feathrise_runtime = { version = "0.2.0", path = "../feathrise_runtime" }
+### 用按键触发一段演出
+
+`minimal_project` 自带一段 3 秒的[工作室镜头](examples/minimal_project/assets/cinematics/studio.cinematic.json)。要用 `C` 键播放它，在 `examples/minimal_project/assets/project_rules.json` 中添加以下配置。已有规则时，将新条目加入原有的 `rules` 数组。
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "play_studio",
+      "when": { "event": "demo.camera", "target": "studio" },
+      "actions": [{ "request": "cinematic.play", "target": "minimal.studio" }]
+    }
+  ]
+}
 ```
 
-外部工程按 SDK 版本配置配套补丁。本仓内部子库同时声明 `version` 与 `path`。本地使用源码，发布归档中的依赖转为 registry 版本。
+在 [`examples/support/mod.rs`](examples/support/mod.rs) 中加入下列系统。文件已导入 `bevy::prelude::*`。在 `MinimalProjectPlugin::build` 中用 `app.add_systems(Update, play_studio.in_set(ProjectGameplay));` 注册它。
 
-渲染补丁必须在消费工程的根 `Cargo.toml` 或显式 Cargo 配置中提供，库包自己的 `[patch]` 不会向上传递。0.20.1 源码的补丁包括 `avian3d`、`bevy_anti_alias`、`bevy_render`、`bevy_core_pipeline`、`bevy_extract`、`wgpu-hal`、`dlss_wgpu` 和 `wgpu-ffx`。当前源码统一使用独立补丁仓的 `tag = "0.3.0"`，实际提交由 `Cargo.lock` 固定；使用 crates.io SDK 时选择与其发布版本配套的补丁。
+```rust
+use feathrise_runtime::{project::embedded::ProjectGameplay, project_rules::ProjectVariables};
 
-Feathrise 的 `sdk-source.toml` 为场景工程选择配套源码。历史工程使用 registry 时，`version` 指定已发布的 SDK 版本，`git` 和 `rev` 指定配套补丁的仓库和修订。
+fn play_studio(keys: Res<ButtonInput<KeyCode>>, vars: Res<ProjectVariables>) {
+    if keys.just_pressed(KeyCode::KeyC) {
+        vars.event("demo.camera", "studio");
+    }
+}
+```
 
-编辑器的源码联调配置见 [SDK 本地开发](docs/crates-io.md#本地修改)。
+重新运行 `minimal_project`，按 `C`。工程发出事件，规则根据事件和目标选择演出，SDK 通过主相机播放。要改成进入某个地点时播放，可以把触发条件换成 `location.entered` 和地点 ID。工程可按场景覆盖变量和规则，用 `cinematic.finished` 衔接下一段。任务、背包和 Yarn 对白由工程接入。
 
-工程可用 `prepare_project` 和 `ProjectRuntimePlugin` 接入自己创建的 Bevy `App`。先准备工程资产源，再安装返回的 `AssetPlugin` 和运行时插件。窗口、渲染设备、任务池和 `App::run` 由工程入口决定。`run(project, project_plugin)` 提供含编辑器预览支持的默认启动。见[最小工程](docs/quickstart.md)。
-
-根入口也提供 `ProjectContext`、`GameView`、`validate_saved_scene` 和可取消的 `validate_saved_scene_with_check`。`game_plugins::SceneRuntimePlugin` 装配场景、环境与渲染，场景生命周期使用 `ScenePhase`。
-
-- `project::ProjectViewOrigin`：本次已保存场景的出生参考点。
-- `project::SceneRuntimeObserver`：附近物理与流送使用的观察锚点。
-- `project::PrimarySceneView`：场景生命周期创建、供环境和画质系统使用的主相机标记。
-
-这些契约不创建玩家或提供移动、跳跃和跟随相机。当前空工程加载已保存场景、呈现场景视图；第三人称和固定俯视的 `GameView` 都是 3D 元数据。具体控制方式由工程插件实现。编辑器与工程运行在各自的 World 中。
-
-公共设置库通过 `RenderSettings`、`SceneDisplaySettings` 和 `EnvironmentPreviewSettings` 接收运行输入；工程管理自己的配置和持久化。FPS/F3 面板和 LOD 状态可共用，工程可通过报告接入自有统计。
+[工程变量与触发规则](docs/project-rules.md) · [镜头、角色、物件与对白](docs/cinematics.md)
 
 ## 场景工程格式
 
-在主资产根的 `scenes/catalog.scene_catalog.json` 中按 `id` 查找 `scenes` 条目。条目的 `folder` 是相对资产根的路径，清单在 `<folder>/scene.scene_manifest.json`。清单的 `subscenes` 通过 `source_scene_id` 引用同一目录表里的场景。
+| 文件 | 运行时如何使用 |
+| --- | --- |
+| 工程根的 `startup.scene.json` | 格式 2。`startup_scene_id` 选择启动场景。未指定时采用首个已发布场景，空目录可启动空世界。 |
+| 主资产根的 `scenes/catalog.scene_catalog.json` | 按 `id` 从 `scenes` 中找到场景。`folder` 是相对于主资产根的目录。 |
+| `<folder>/scene.scene_manifest.json` | 描述该场景的内容。`subscenes` 中的 `source_scene_id` 引用同一目录表中的场景。 |
+| `<folder>/scene.glb` | 新场景在目录条目设置 `placements_glb: true`，保存内置网格、外部模型引用和场景动画。字段缺省或为 `false` 时，摆放从 `<folder>/placements.scene_placements.json` 读取。 |
 
-新场景设置 `placements_glb: true`，摆放保存在 `<folder>/scene.glb`。该字段缺省或为 `false` 时，摆放保存在 `<folder>/placements.scene_placements.json`。场景目录、清单、旧摆放 JSON、传送、植被、水域和边界 JSON 使用格式 2，地表 JSON 使用格式 3。
+场景目录、清单、旧摆放 JSON、传送、植被、水域和边界 JSON 使用格式 2，地表 JSON 使用格式 3。启动前可用 `validate_saved_scene` 校验指定场景。需要支持取消时，使用 `validate_saved_scene_with_check` 或 `validate_saved_startup_with_check`。
 
-工程根的 `startup.scene.json` 用格式 2 保存工程身份、修订和可选 `startup_scene_id`。未指定启动项时采用首个已发布场景，空目录可以启动空世界。
+**地形与环境。** 高度地形按相机距离选择细节层级，局部体素地形支持洞穴和悬挑。场景可组合 GPU 植被、静水、河流、天气和昼夜变化。
+
+**模型复用与热更新。** 多个摆放可以引用同一个 GLB，分别设置变换、显示和碰撞 LOD。对于可以复用的直挂网格和图元，如果只是来源版本变化，SDK 会保留原实体、附属节点和工程自定义的材质。新网格与材质就绪后整批切换，取消或发现网格已被其他系统接管时保留当前状态。完整场景换源和静态碰撞重建会先准备新批次，再一起切换。
+
+**场景加载。** `game_plugins::SceneRuntimePlugin` 装配场景、环境和渲染。普通运行和保存后试玩会等待主相机的不透明和透明度裁剪材质完成颜色管线编译，再显示场景。等待期间继续加载资源。
 
 ## 功能特性
 
@@ -62,38 +84,57 @@ Feathrise 的 `sdk-source.toml` 为场景工程选择配套源码。历史工程
 | `asset_pak` | 读取编辑器导出的 PAK 基础包及增量资产快照 |
 | `embedded_assets` | 通过 `bevy_embedded_assets` 将本次导出资产编入程序，同时启用 `asset_pak` |
 | `dlss`、`dlss_frame_generation`、`rtx_rendering` | DLSS、Vulkan 与光追集成组合，[构建前提](crates/feathrise_frame_generation/README.md)分别覆盖 NGX 与 Streamline |
-| `fsr`、`fsr3_upscaling`、`fsr3_frame_generation` | FSR 超分和帧生成组合；帧生成需显式提供原生 ZIP，或用包内脚本显式源码准备 |
-| `test_panel` | 供工程启用的调试特性 |
+| `fsr`、`fsr3_upscaling`、`fsr3_frame_generation` | FSR 超分和帧生成组合。帧生成需显式提供原生 ZIP，或用包内脚本显式源码准备 |
+| `function_hotpatch` | 接入 DX 的函数体热更新。支持兼容 Debug 工程在编辑态更新已登记的无参纯数值函数 |
+| `dynamic_linking` | 启用 Bevy 开发动态链接 |
+| `test_panel` | 为工程调试面板引入光追相关依赖，具体界面由工程提供 |
 | `physics_debug`、`initial_items` | 兼容旧特性名 |
 | `validation` | 启用工程验收及报告 |
 
 需要验收报告的工程构建启用 `feathrise_runtime/validation`。工程启动和公共运行装配分别位于根包的 `project`、`app` 模块，沿用同一功能开关。
 
-编辑器按导出选择启用 `feathrise_runtime/asset_pak` 或 `feathrise_runtime/embedded_assets`，普通外置资产无需额外特性。两者在 Bevy 启动前将完整快照校验并展开到系统临时目录，之后仍使用同一文件资产源；首次启动需要可写缓存和快照对应的磁盘空间。固定旧 Git 修订的工程需要同时更新 SDK 提交与工程锁文件，不能仅增加构建参数。
+编辑器按导出选择启用 `feathrise_runtime/asset_pak` 或 `feathrise_runtime/embedded_assets`，普通外置资产无需额外特性。两者在 Bevy 启动前将完整快照校验并展开到系统临时目录，之后仍使用同一文件资产源。首次启动需要可写缓存和快照对应的磁盘空间。固定旧 Git 修订的工程需要同时更新 SDK 提交与工程锁文件，不能仅增加构建参数。
 
 启用 `default_font` 时，运行库通过 crates.io 依赖 `feathrise_font` 总包。总包在编译期拼回原件并校验 SHA-256。OFL 原文随字体包及运行库提供。`DefaultFontPlugin` 在 Bevy `DefaultPlugins` 后安装，只替换 Bevy 自带默认字体，保留工程已提供的默认字体与控件显式字体。字体编入程序，运行时不读取源码目录。需要自定字体的工程可设置 `default-features = false`，再按需开启 `raytracing` 等特性。
 
 ## 构建与运行前提
 
-在 SDK 根目录检查默认组合：
+当前源码使用 Bevy 0.20.1、wgpu 30.0.1 和 Rust 1.97.1 或更新版本。Windows 使用 MSVC。当前 `Cargo.toml` 中的包版本为 `0.2.0`。选用 SDK 时应核对工程实际依赖的源码修订和配套补丁。[已发布版本接入](docs/crates-io.md) · [Windows CI](docs/ci.md)
 
-```powershell
-cargo check --locked -p feathrise_runtime
+### 使用本地源码
+
+在编辑器生成的工程中，直接使用工程根目录的 `Cargo.toml` 和锁文件。手动接入同级 SDK 源码时，在工程中加入路径依赖。
+
+```toml
+[dependencies]
+feathrise_runtime = { path = "../feathrise_runtime" }
 ```
 
-Windows 构建使用 Rust 1.97.1 或更新版本及 MSVC。SDK 单独检出即可开发，Cargo 会按锁文件取得公开补丁。需要一起修改补丁时，按[本地修改](docs/crates-io.md#本地修改)同时指定补丁配置和联调锁。默认和验收特性的编译工作流见 [CI 说明](docs/ci.md)。测试素材使用库内中性输入。
+Cargo 只采用工作区根清单或显式配置提供的补丁。使用路径依赖的工程还需在自己的工作区配置配套的 `avian3d`、`bevy_anti_alias`、`bevy_core_pipeline`、`bevy_extract`、`bevy_render`、`dlss_wgpu`、`wgpu-ffx` 和 `wgpu-hal`。
 
-FSR 帧生成使用 `FEATHRISE_FSR3_PACKAGE` 指定已有本地 ZIP 时，只校验、解包并链接修订 DLL 与桥接静态库，无需 AMD/Vulkan SDK、CMake 或为 FSR 编译 C++。没有原生包时，可按 [FSR 准备说明](crates/feathrise_fsr3_frame_generation/prebuilt/README.md)用公开包内脚本显式源码构建；这条路径需要对应 SDK 与原生构建工具。运行机器需要适用的 Vulkan 显卡驱动和 Microsoft Visual C++ 2015–2022 x64 运行库。当前 FSR 仍为候选能力，编译检查不代表完整 GPU 和画面验收。可选 DLSS 的 DLSS SDK、LLVM／Clang、Vulkan、MSVC 以及帧生成所需的 Streamline 前提见 [DLSS 构建说明](crates/feathrise_frame_generation/README.md)。
+单独开发 SDK 与同级 `feathrise_patches` 时，在 `feathrise_runtime/` 中使用本地补丁配置和独立锁，保留仓库根目录的 `Cargo.lock`。
+
+```powershell
+$localCargo = @('--config', '../feathrise_patches/.cargo/config.toml', '--config', "resolver.lockfile-path='.local/sdk/Cargo.lock'")
+cargo @localCargo fetch
+cargo @localCargo check --locked -p feathrise_runtime
+```
+
+与编辑器一起开发时，在 `feathrise/` 配置 `.cargo/local-dev.toml`，让编辑器使用同级的 `feathrise_runtime/` 和 `feathrise_patches/`。[本地修改](docs/crates-io.md#本地修改) · [编辑器本地源码联调](https://github.com/feathrise/feathrise#本地源码联调)
+
+### 可选的图形组件
+
+FSR 帧生成使用 `FEATHRISE_FSR3_PACKAGE` 指定已有本地 ZIP 时，只校验、解包并链接修订 DLL 与桥接静态库，无需 AMD/Vulkan SDK、CMake 或为 FSR 编译 C++。没有原生包时，可按 [FSR 准备说明](crates/feathrise_fsr3_frame_generation/prebuilt/README.md)用公开包内脚本显式源码构建。这条路径需要对应 SDK 与原生构建工具。运行机器需要适用的 Vulkan 显卡驱动和 Microsoft Visual C++ 2015–2022 x64 运行库。当前 FSR 仍为实验功能，编译检查不代表完整 GPU 和画面验收。可选 DLSS 的 DLSS SDK、LLVM／Clang、Vulkan、MSVC 以及帧生成所需的 Streamline 前提见 [DLSS 构建说明](crates/feathrise_frame_generation/README.md)。
 
 ## 单包与仓库集成测试
 
-发布包自己的测试只读取包内文件。完整仓库中的跨包生产 Shader 契约集中在不发布的 `tests/workspace` 测试包，不为测试增加生产公开接口。从仓库根执行集成测试：
+各包的测试只读取包内文件。跨包着色器测试集中在 `tests/workspace`。在 SDK 根目录沿用[本地源码配置](#使用本地源码)，在同一个 PowerShell 会话中执行以下命令。
 
 ```powershell
-cargo test --locked -p feathrise_sdk_workspace_tests --lib
+cargo @localCargo test --locked -p feathrise_sdk_workspace_tests --lib
 ```
 
-该命令默认执行无 GPU 的 Shader 集成契约，真实 GPU 专项仍显式忽略；范围与执行前提见 [仓库集成测试](tests/workspace/README.md)。SDK 作者视图窗口测试默认把截图写到本 SDK 的 `target/validation/author-view-window-msaa/`，`FEATHRISE_AUTHOR_VIEW_GPU_DIR` 可显式覆盖。
+默认测试无需 GPU，真实 GPU 专项需另行运行。范围与执行前提见 [仓库集成测试](tests/workspace/README.md)。SDK 作者视图窗口测试默认把截图写到本 SDK 的 `target/validation/author-view-window-msaa/`，`FEATHRISE_AUTHOR_VIEW_GPU_DIR` 可显式覆盖。
 
 ## 目录
 
@@ -108,8 +149,14 @@ feathrise_runtime/
     minimal_project_plugin/    自建 App 并加入运行时插件的工程
     support/                   共用演示代码与发布包验收素材
     native_plugin/             编辑器原生插件示例
-  crates/                     22 个独立子库
-    feathrise_scene_core/      constants、view、state、input、residency 场景基础模块
+  crates/
+    feathrise_scene_core/      场景状态、视图、输入与实例驻留
+    feathrise_scene_content/   场景文件格式、GLB 摆放与资源定义
+    feathrise_scene/           实例加载、子场景、碰撞、LOD 与热更新
+    feathrise_project_rules/   工程变量、地点事件与触发规则
+    feathrise_cinematic/       演出时间轴、播放与定帧摄影协议
+    feathrise_editor_protocol/ 工程预览与编辑器进程通信
+    feathrise_plugin_api/      原生作者插件接口
     feathrise_fsr3_frame_generation/
       build.rs                Cargo 构建入口
       scripts/                显式源码重建辅助脚本
@@ -120,4 +167,8 @@ feathrise_runtime/
 
 ## 升级兼容
 
-升级 SDK 后，仍使用已移除 `PlayerInitData`、`controls`、`player` 等旧接口的工程需要显式迁移自己的源码与依赖；公共入口不再读取旧 `player_start.player_start.json` 来创建角色。固定原生包的 C ABI、文件名和身份协议按对应包说明保持兼容。
+升级 SDK 后，仍使用已移除 `PlayerInitData`、`controls`、`player` 等旧接口的工程需要显式迁移自己的源码与依赖。公共入口不再读取旧 `player_start.player_start.json` 来创建角色。固定原生包的 C ABI、文件名和身份协议按对应包说明保持兼容。
+
+## 许可
+
+自有源码采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)，由使用者任选其一。第三方组件继续遵循 [各自原许可](THIRD_PARTY_NOTICES.md)。

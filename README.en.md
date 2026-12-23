@@ -2,52 +2,78 @@
 
 [简体中文](README.md) · **English**
 
-The Bevy runtime library shared by the Feathrise (羽立) editor and Rust projects. It provides scenes, assets, rendering, terrain, water, vegetation, physics, and shared data formats. Each project supplies its own gameplay, characters, content presets, UI, and save policies through plugins.
+**The Bevy runtime SDK shared by the Feathrise editor and Rust projects.** It loads saved scenes, terrain, vegetation, water, and models, and handles rendering, collision, project rules, and cinematics. Project plugins supply character controls, gameplay, UI, and save policies.
 
-Feathrise source code is available under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Third-party components retain their original licenses. [Third-party notices](THIRD_PARTY_NOTICES.md)
+[Run an example](#getting-started-and-public-api) · [Integrate the SDK](#integrate-the-sdk-into-your-project) · [Trigger a cinematic](#trigger-a-cinematic-with-a-keypress) · [Scene format](#scene-project-format) · [Cargo features](#cargo-features) · [Build requirements](#build-and-runtime-requirements)
 
 ## Getting Started and Public API
 
-The scene-based SDK uses Cargo package version `0.2.0`, Bevy 0.20.1, wgpu 30.0.1, and Rust 1.97.1 or later. [Quick Start](docs/quickstart.md) · [Using a Published Release](docs/crates-io.md)
+From the SDK root, enter either example directory below and run `cargo run --locked`. Both use the [same demo plugin](examples/support/mod.rs) to show a ground plane and a rotating cube. Press Space to pause or resume rotation and `Esc` to exit. [Quick start and screenshots](docs/quickstart.md)
 
-`feathrise_plugin_api` is published separately from this repository. Its default feature set provides just the protocol and works independently of the editor and Bevy. You can develop plugins with the API package alone. [Standalone Plugin API and Examples](docs/native-plugins.md)
+| Example | When to use it | Startup sequence |
+| --- | --- | --- |
+| [`examples/minimal_project`](examples/minimal_project/src/main.rs) | A new project or an editor-managed preview | Call `feathrise_runtime::run(project, game)`. The SDK creates the Bevy app and handles launch arguments and preview windows. |
+| [`examples/minimal_project_plugin`](examples/minimal_project_plugin/src/main.rs) | An existing Bevy `App` with its own window, renderer, or task pools | Call `prepare_project` before installing the asset plugin. Pass its return value to `DefaultPlugins.set(assets)`, then add `ProjectRuntimePlugin` and your game plugin. |
 
-Open `examples/minimal_project/` for SDK-managed startup or `examples/minimal_project_plugin/` for a Bevy app that adds the runtime plugin. Each directory is a Cargo project. Run `cargo run --locked` from its directory. [Example Guide](docs/quickstart.md)
+### Integrate the SDK into Your Project
 
-For local development, add the SDK as a path dependency.
+When starting from the project directory, use `ProjectContext::load(&directory, env!("CARGO_PKG_NAME"))` to read `feathrise.toml` and validate the package name and asset roots. Both entry points use the same scene loader. If you create the `App`, call `app.run()` yourself. [Complete startup code](docs/quickstart.md#在自己的工程使用)
 
-```toml
-[dependencies]
-feathrise_runtime = { version = "0.2.0", path = "../feathrise_runtime" }
+- **Characters and camera.** When loading a saved scene, attach controls to its existing `project::PrimarySceneView` camera. `project::ProjectViewOrigin` provides the initial view reference. `project::SceneRuntimeObserver` anchors nearby physics and streaming. `GameView` describes the initial 3D perspective. Your project creates the player and handles movement.
+- **Project 3D preview.** When using `run`, put movement and AI systems in the `project::embedded::ProjectGameplay` set in `Update` and `FixedUpdate`, or use the `project_simulation_active` condition. These systems pause during editing and window transitions and resume during play. The editor and project have separate Bevy worlds. Preview and Return reuse the running project's world.
+- **Display settings.** Configure rendering through `RenderSettings`, `SceneDisplaySettings`, and `EnvironmentPreviewSettings`. Your project owns configuration and persistence and can use the shared FPS panel and LOD statistics.
+
+To extend the editor, use the standalone `feathrise_plugin_api` package. Its native authoring plugin interface works independently of Bevy and the editor source. [Plugin development](docs/native-plugins.md) · [Counter example](examples/native_plugin/README.md)
+
+### Trigger a Cinematic with a Keypress
+
+The `minimal_project` example includes a three-second [studio camera shot](examples/minimal_project/assets/cinematics/studio.cinematic.json). To play it with `C`, create `examples/minimal_project/assets/project_rules.json` with the following contents. If the file exists, append the rule to its `rules` array.
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "play_studio",
+      "when": { "event": "demo.camera", "target": "studio" },
+      "actions": [{ "request": "cinematic.play", "target": "minimal.studio" }]
+    }
+  ]
+}
 ```
 
-External projects configure patches that match their SDK version. The crates in this repository declare both `version` and `path`. Local builds use the source checkout, and published archives use the corresponding registry versions.
+Add this system to [`examples/support/mod.rs`](examples/support/mod.rs), which already imports `bevy::prelude::*`. In `MinimalProjectPlugin::build`, register it with `app.add_systems(Update, play_studio.in_set(ProjectGameplay));`.
 
-Configure rendering patches in the consuming project's root `Cargo.toml` or in an explicit Cargo configuration. A library's `[patch]` section applies only within its own workspace. The Bevy 0.20.1 source uses patches for `avian3d`, `bevy_anti_alias`, `bevy_render`, `bevy_core_pipeline`, `bevy_extract`, `wgpu-hal`, `dlss_wgpu`, and `wgpu-ffx`. The current source uses `tag = "0.3.0"` from the standalone patches repository, with the exact commit pinned in `Cargo.lock`. With the crates.io SDK, select the patches matching that release.
+```rust
+use feathrise_runtime::{project::embedded::ProjectGameplay, project_rules::ProjectVariables};
 
-Feathrise uses `sdk-source.toml` to select the source for scene projects. For older projects that use the registry, `version` selects the published SDK version, and `git` and `rev` select the matching patches repository and revision.
+fn play_studio(keys: Res<ButtonInput<KeyCode>>, vars: Res<ProjectVariables>) {
+    if keys.just_pressed(KeyCode::KeyC) {
+        vars.event("demo.camera", "studio");
+    }
+}
+```
 
-The editor can use a local SDK source checkout. [Local SDK Development](docs/crates-io.md#本地修改)
+Restart `minimal_project` and press `C`. The project emits an event, the rule matches the event and target, and the SDK plays the shot through the main camera. To play it when entering a location, change the trigger to `location.entered` and the location ID. Scenes can override project variables and rules. Use `cinematic.finished` to start the next sequence. Your project integrates quests, inventory, and Yarn dialogue.
 
-Use `prepare_project` and `ProjectRuntimePlugin` to integrate the SDK into your own Bevy `App`. Register the project's asset sources first, then add the returned `AssetPlugin` and the runtime plugin. Your entry point configures the window, renderer, and task pools and calls `App::run`. `run(project, project_plugin)` provides the default launcher with editor preview support. See the [minimal project](docs/quickstart.md).
-
-The crate root also exposes `ProjectContext`, `GameView`, `validate_saved_scene`, and the cancellable `validate_saved_scene_with_check`. `game_plugins::SceneRuntimePlugin` sets up scenes, environment, and rendering. The scene lifecycle uses `ScenePhase`.
-
-- `project::ProjectViewOrigin` marks the spawn reference point in the saved scene being loaded.
-- `project::SceneRuntimeObserver` is the anchor for nearby physics and streaming.
-- `project::PrimarySceneView` marks the main camera created by the scene lifecycle for the environment and graphics quality systems.
-
-Project plugins implement player creation and controls such as movement, jumping, and follow cameras. The current empty project loads a saved scene and presents its scene view. Third-person and fixed top-down `GameView` values carry 3D metadata. The editor and the project runtime each use their own Bevy `World`.
-
-The shared settings library takes runtime inputs through `RenderSettings`, `SceneDisplaySettings`, and `EnvironmentPreviewSettings`. Projects manage their own configuration and persistence. They can reuse the FPS/F3 panel and LOD status and use reports to collect their own metrics.
+[Project variables and triggers](docs/project-rules.md) · [Camera, character, object, and dialogue tracks](docs/cinematics.md)
 
 ## Scene Project Format
 
-Look up the scene by `id` in the `scenes` array of `scenes/catalog.scene_catalog.json` under the primary asset root. Each entry's `folder` is relative to that root. Read the manifest at `<folder>/scene.scene_manifest.json`. A manifest's `subscenes` entries refer to scenes in the same catalog by `source_scene_id`.
+| File | How the runtime uses it |
+| --- | --- |
+| `startup.scene.json` at the project root | Format 2. `startup_scene_id` selects the startup scene. With no selection, the first published scene loads. An empty catalog can start an empty world. |
+| `scenes/catalog.scene_catalog.json` under the primary asset root | Look up the scene by `id` in `scenes`. Its `folder` is relative to the primary asset root. |
+| `<folder>/scene.scene_manifest.json` | Describes scene content. Each `source_scene_id` in `subscenes` references a scene in the same catalog. |
+| `<folder>/scene.glb` | New scenes set `placements_glb: true` in the catalog and store built-in meshes, model references, and scene animations here. If the field is missing or `false`, placements load from `<folder>/placements.scene_placements.json`. |
 
-New scenes set `placements_glb` to `true` and store placements in `<folder>/scene.glb`. If the field is absent or `false`, use `<folder>/placements.scene_placements.json`. The catalog, manifests, legacy placement JSON, and portal, vegetation, water and boundary JSON files use format version 2. Terrain surface JSON uses format version 3.
+The catalog, manifests, legacy placements, portals, vegetation, water, and boundaries use JSON format 2. Terrain surface JSON uses format 3. Call `validate_saved_scene` to check a specific scene before launch. For cancellable checks, use `validate_saved_scene_with_check` or `validate_saved_startup_with_check`.
 
-At the project root, `startup.scene.json` uses format version 2 to store the project identity, revision, and optional `startup_scene_id`. When no startup scene is specified, the runtime uses the first published scene. An empty catalog can start an empty world.
+**Terrain and environment.** Height terrain adjusts detail with camera distance. Local voxel terrain supports caves and overhangs. Scenes can combine GPU vegetation, still water, rivers, weather, and a day/night cycle.
+
+**Model instances and hot reload.** Instances can share a GLB while using different transforms, display LOD, and collision LOD. When an unchanged placement qualifies for reuse, switching the source of a directly attached mesh or primitive preserves its entities, attached children, and project material overrides. The new meshes and materials take effect together once ready. Cancellation or an external mesh replacement leaves the current state intact. Replacing a full GLB scene or rebuilding static collision prepares a new batch before switching.
+
+**Scene loading.** `game_plugins::SceneRuntimePlugin` sets up the scene, environment, and renderer. During normal startup and saved-scene playtests, the runtime waits for the main camera's opaque and alpha-masked color pipelines before presenting the scene. Loading and asynchronous compilation continue in the meantime.
 
 ## Cargo Features
 
@@ -56,37 +82,56 @@ At the project root, `startup.scene.json` uses format version 2 to store the pro
 | `raytracing` (default) | Compiles in ray tracing support. Activation depends on project settings and device support. |
 | `default_font` (default) | Embeds the default Noto Sans CJK font and its OFL license text. |
 | `asset_pak` | Loads base PAK archives and incremental asset snapshots exported by the editor. |
-| `embedded_assets` | Embeds the current export's assets through `bevy_embedded_assets`; also enables `asset_pak`. |
+| `embedded_assets` | Embeds the current export's assets through `bevy_embedded_assets` and enables `asset_pak`. |
 | `dlss`, `dlss_frame_generation`, `rtx_rendering` | Integrate DLSS with Vulkan and ray tracing. [NGX and Streamline build requirements](crates/feathrise_frame_generation/README.md) |
 | `fsr`, `fsr3_upscaling`, `fsr3_frame_generation` | Enable FSR upscaling and frame generation. Frame generation requires an explicitly supplied native ZIP or a native package explicitly built from source with the bundled scripts. |
-| `test_panel` | Provides debugging tools that projects can enable. |
+| `function_hotpatch` | Enables DX function body updates for registered pure, zero-argument numeric functions in compatible debug projects while editing. |
+| `dynamic_linking` | Enables Bevy dynamic linking for development. |
+| `test_panel` | Includes ray tracing dependencies for project diagnostics. Your project supplies the panel. |
 | `physics_debug`, `initial_items` | Retain compatibility with older feature names. |
 | `validation` | Enables project validation and reporting. |
 
 Enable `feathrise_runtime/validation` in project builds that need validation reports. The root crate's `project` and `app` modules share this flag for project startup and shared runtime setup, respectively.
 
-The editor enables `feathrise_runtime/asset_pak` or `feathrise_runtime/embedded_assets` for the selected export mode. External assets need neither feature. Both modes verify and extract a complete snapshot into the system temporary directory before Bevy starts, then reuse the existing file asset source. First launch requires writable cache space for that snapshot. Projects pinned to an older Git revision must update both the SDK revision and their Cargo lockfile; adding a build flag alone is insufficient.
+The editor enables `feathrise_runtime/asset_pak` or `feathrise_runtime/embedded_assets` for the selected export mode. External assets need neither feature. Both modes verify and extract a complete snapshot into the system temporary directory before Bevy starts, then reuse the existing file asset source. First launch requires writable cache space for that snapshot. Projects pinned to an older Git revision must update both the SDK revision and their Cargo lockfile. Adding a build flag alone is insufficient.
 
 With `default_font` enabled, the runtime depends on the `feathrise_font` package from crates.io. That package reconstructs the original font at compile time and verifies its SHA-256 hash. The original OFL text ships with the font package and the runtime. Install `DefaultFontPlugin` after Bevy's `DefaultPlugins`. It replaces only Bevy's built-in default font and respects project-provided defaults and fonts set explicitly on widgets. The font is embedded in the executable and available independently of the source directory. Projects that supply their own font can set `default-features = false` and then enable features such as `raytracing` as needed.
 
 ## Build and Runtime Requirements
 
-Check the default feature set from the SDK root.
+This source tree uses Bevy 0.20.1, wgpu 30.0.1, and Rust 1.97.1 or later. Windows builds use MSVC. The package version in `Cargo.toml` is `0.2.0`. Check the actual source revision and matching patches selected by your project. [Published releases](docs/crates-io.md) · [Windows CI](docs/ci.md)
 
-```powershell
-cargo check --locked -p feathrise_runtime
+### Using Local Sources
+
+Projects created in the editor already include a root `Cargo.toml` and lockfile. To add a sibling SDK checkout to an existing project by hand, use a path dependency.
+
+```toml
+[dependencies]
+feathrise_runtime = { path = "../feathrise_runtime" }
 ```
 
-Windows builds use Rust 1.97.1 or later and MSVC. The SDK can be developed from a standalone checkout. Cargo fetches the public patches pinned in the lockfile. To work on the patches alongside the SDK, configure both the local patches and a separate development lockfile. Tests use project-independent fixtures included in the repository. [Local Development](docs/crates-io.md#本地修改) · [CI for Default and Validation Builds](docs/ci.md)
+Cargo reads patches from the consuming workspace's root manifest or an explicit configuration. For a path dependency, configure the matching patches for `avian3d`, `bevy_anti_alias`, `bevy_core_pipeline`, `bevy_extract`, `bevy_render`, `dlss_wgpu`, `wgpu-ffx`, and `wgpu-hal` in your workspace.
+
+When working on the SDK and a sibling `feathrise_patches` checkout, run the following in `feathrise_runtime/` to use local patches and a separate lockfile. The repository's root `Cargo.lock` stays unchanged.
+
+```powershell
+$localCargo = @('--config', '../feathrise_patches/.cargo/config.toml', '--config', "resolver.lockfile-path='.local/sdk/Cargo.lock'")
+cargo @localCargo fetch
+cargo @localCargo check --locked -p feathrise_runtime
+```
+
+When also developing the editor, configure `.cargo/local-dev.toml` in `feathrise/` to use the sibling `feathrise_runtime/` and `feathrise_patches/` trees. [Local SDK development](docs/crates-io.md#本地修改) · [Editor configuration](https://github.com/feathrise/feathrise#本地源码联调)
+
+### Optional Graphics Components
 
 For FSR Frame Generation, set `FEATHRISE_FSR3_PACKAGE` to an existing local ZIP. The build verifies and extracts it, then links the patched DLL and static bridge library. This path works without the AMD or Vulkan SDKs, CMake, or compiling C++ for FSR. If you lack a prebuilt native package, use the scripts in the public package to build it from source with the required SDKs and native build tools. The machine running it needs a suitable Vulkan graphics driver and the Microsoft Visual C++ 2015–2022 x64 Redistributable. FSR remains experimental. Full GPU and visual validation goes beyond compilation checks. Optional DLSS builds require the DLSS SDK, LLVM/Clang, Vulkan, and MSVC, with Streamline also required for frame generation. [FSR Package Setup](crates/feathrise_fsr3_frame_generation/prebuilt/README.md) · [DLSS Build Requirements](crates/feathrise_frame_generation/README.md)
 
 ## Package and Workspace Integration Tests
 
-Tests in each published package use only files shipped with that package. The unpublished `tests/workspace` package tests cross-crate production shader contracts through existing interfaces. Run the integration tests from the repository root.
+Each package tests its own files. Cross-crate shader tests live in `tests/workspace`. From the SDK root, run the following in the same PowerShell session as the [local setup](#using-local-sources).
 
 ```powershell
-cargo test --locked -p feathrise_sdk_workspace_tests --lib
+cargo @localCargo test --locked -p feathrise_sdk_workspace_tests --lib
 ```
 
 This command runs GPU-free shader integration tests by default. Specialized tests that use a real GPU are marked as ignored and can be run explicitly. The SDK authoring viewport tests write screenshots to `target/validation/author-view-window-msaa/` by default. Set `FEATHRISE_AUTHOR_VIEW_GPU_DIR` to override that path. [Workspace Integration Tests](tests/workspace/README.md)
@@ -104,8 +149,14 @@ feathrise_runtime/
     minimal_project_plugin/    Hosted App with the runtime plugin
     support/                   Shared demo code and package validation assets
     native_plugin/             Editor native plugin example
-  crates/                     22 library crates
-    feathrise_scene_core/      Core scene modules for constants, view, state, input, and residency
+  crates/
+    feathrise_scene_core/      Scene state, views, input, and instance residency
+    feathrise_scene_content/   Scene formats, GLB placements, and asset definitions
+    feathrise_scene/           Instances, subscenes, collision, LOD, and hot reload
+    feathrise_project_rules/   Variables, location events, and triggers
+    feathrise_cinematic/       Timelines, playback, and frame capture contracts
+    feathrise_editor_protocol/ Communication between project and editor
+    feathrise_plugin_api/      Native authoring plugin API
     feathrise_fsr3_frame_generation/
       build.rs                Cargo build entry point
       scripts/                Helpers for explicit source rebuilds
@@ -117,3 +168,7 @@ feathrise_runtime/
 ## Upgrade Compatibility
 
 Projects upgrading from removed APIs such as `PlayerInitData`, `controls`, or `player` must migrate their source and dependencies. Projects that used `player_start.player_start.json` must now implement character creation in their own plugins. Pinned native packages retain the C ABI, filenames, and identity protocol documented for each package.
+
+## License
+
+Feathrise source code is available under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Third-party components retain their original licenses. [Third-party notices](THIRD_PARTY_NOTICES.md)
