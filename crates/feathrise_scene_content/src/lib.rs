@@ -50,6 +50,7 @@ mod placement_transform; // 显式资产变换范围由编辑器、保存和运�
 mod editable_cuboid; // 点边面共用固定拓扑、半毫米坐标和保存前几何校验。
 mod editable_mesh; // 有界共享四边面拓扑、同源三角化与完整闭壳验证。
 mod mesh_extrusion; // 单面挤出的世界法线、局部逆算和无副作用完整记录候选。
+pub mod editor_components; // 工程声明的字段、实例数据及编辑和运行共用的校验。
 mod placement_editor; // 每份摆放的名称、逻辑组及仅供编辑器使用的保护标记。
 mod scene_motion; // 场景对象运动独立于原摆放与清单的公开数据结构。
 mod puddles;

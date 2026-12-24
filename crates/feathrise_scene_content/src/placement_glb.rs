@@ -963,6 +963,28 @@ mod tests {
     }
 
     #[test]
+    fn editor_components_round_trip_independent_references_and_unknown_fields() {
+        let mut draft = dock();
+        let first = &mut draft.placements[0];
+        first.asset_path = "scenes/SCENE-glb/models/chest.glb".into();
+        first.asset_target = ScenePlacementAssetTarget::Scene0;
+        let mut second = first.clone();
+        second.id = "second-chest".into();
+        for (record, coins) in [(first, 7), (&mut second, 12)] {
+            let fields = &mut std::sync::Arc::make_mut(&mut record.editor).components;
+            fields.insert("example.chest".into(), json!({"coins": coins, "future": ["keep"]}));
+            fields.insert("unregistered".into(), json!({"data":true}));
+        }
+        draft.placements.push(second);
+        let mut expected = draft.clone();
+        for _ in 0..2 {
+            let bytes = write_scene_placements_glb(&expected, PATH, None).unwrap();
+            expected = read_scene_placements(&bytes, PATH).unwrap();
+            assert_eq!(expected.placements, draft.placements);
+        }
+    }
+
+    #[test]
     fn referenced_scene0_saves_collision_and_animation_per_instance() {
         let mut draft = dock();
         draft.placements[0].asset_path = "scenes/SCENE-glb/models/floor.glb".to_owned();

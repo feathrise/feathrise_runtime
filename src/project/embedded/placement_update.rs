@@ -29,6 +29,8 @@ pub(super) fn prepare(path: String, old: &[u8], document: ScenePlacementsAsset,
     for record in &document.placements {
         if !ids.insert(&record.id) { return None; }
         let old = *before.get(&record.id)?;
+        // 组件增删与值变化由正式候选重新挂载，不得被纯变换/备注增量吞掉。
+        if old.editor.components != record.editor.components { return None; }
         let mut expected = old.clone();
         expected.translation = record.translation;
         expected.yaw_degrees = record.yaw_degrees;
@@ -147,6 +149,19 @@ mod tests {
         update.apply(&mut world, &mut super::super::preview::State::default()).unwrap().unwrap();
         assert!(world.get::<Transform>(root).unwrap().rotation.dot(expected).abs() > 0.999999);
         assert!(world.get::<SpotLight>(root).is_some());
+    }
+
+    #[test]
+    fn editor_components_bypass_transform_only_updates() {
+        let before = document();
+        let mut changed = before.clone();
+        std::sync::Arc::make_mut(&mut changed.placements[0].editor).components
+            .insert("example.chest".into(), serde_json::json!({"coins": 5}));
+        let check = |a: &ScenePlacementsAsset, b: ScenePlacementsAsset| {
+            assert!(prepare("x".into(), &serde_json::to_vec(a).unwrap(), b, bounds()).is_none());
+        };
+        check(&before, changed.clone());
+        check(&changed, before);
     }
 
     #[test]

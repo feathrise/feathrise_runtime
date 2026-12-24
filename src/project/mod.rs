@@ -6,6 +6,7 @@ pub mod author_visuals;
 mod assets;
 mod config;
 mod context;
+pub mod editor_component;
 #[cfg(feature = "asset_pak")]
 mod delivery;
 pub mod embedded;

@@ -176,6 +176,7 @@ fn drive_inner(world: &mut World, runtime: &mut Runtime) -> Result<(), String> {
         runtime.window_return_requested = false;
         super::window::suspend_input(world, runtime);
     }
+    publish_component_catalog(world, runtime)?;
     if runtime.ready && runtime.last_status.elapsed() >= Duration::from_millis(250) {
         let state = *world.resource::<EmbeddedProjectState>();
         runtime.transport.send(Message::Status {
@@ -196,13 +197,37 @@ fn drive_inner(world: &mut World, runtime: &mut Runtime) -> Result<(), String> {
     Ok(())
 }
 
+fn publish_component_catalog(world: &World, runtime: &mut Runtime) -> Result<(), String> {
+    if runtime.ready && let Some(payload) = &runtime.component_catalog {
+        let message = Message::Preview {
+            kind: feathrise_editor_protocol::PreviewKind::AuthorDomain,
+            sequence: world.resource::<EmbeddedProjectState>().world_id,
+            scene_id: runtime.config.identity.project_id.clone(),
+            format: feathrise_scene_content::editor_components::CATALOG_FORMAT.into(),
+        };
+        if runtime.transport.try_send(message, Some(payload.clone()))? {
+            runtime.component_catalog = None; // 邮箱忙时留待下一帧，不阻塞工程。
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "component_catalog_tests.rs"]
+mod component_catalog_tests;
+
 fn receive_control(
     world: &mut World,
     runtime: &mut Runtime,
     message: Message,
 ) -> Result<(), String> {
     match message {
-        Message::Hello { .. } if !runtime.hello => runtime.hello = true,
+        Message::Hello { capabilities, .. } if !runtime.hello => {
+            runtime.hello = true;
+            if !capabilities.iter().any(|c| c == feathrise_scene_content::editor_components::CATALOG_FORMAT) {
+                runtime.component_catalog = None;
+            }
+        }
         #[cfg(feature = "function_hotpatch")]
         Message::ApplyCodePatch { patch_id, source_generation, base_build, artifact, sha256 } => {
             super::hotpatch::receive(world, runtime, patch_id, source_generation, base_build, artifact, sha256);

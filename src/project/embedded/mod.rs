@@ -88,6 +88,18 @@ pub(super) fn install(app: &mut App) {
     }
     #[cfg(feature = "function_hotpatch")]
     hotpatch::install(app);
+    // 插件已完成注册。启动阶段一次性编码，工程帧只向握手成功的宿主投递共享字节。
+    {
+        use feathrise_scene_content::editor_components::ComponentCatalog;
+        app.init_resource::<ComponentCatalog>();
+        match serde_json::to_vec(app.world().resource::<ComponentCatalog>()) {
+            Ok(bytes) if bytes.len() <= feathrise_editor_protocol::MAX_PREVIEW_BYTES => {
+                app.world_mut().non_send_mut::<resources::Runtime>().component_catalog = Some(std::sync::Arc::new(bytes));
+            }
+            Ok(_) => error!("工程组件字段说明超出工程视口单帧通信容量"),
+            Err(e) => error!("工程组件字段说明编码失败 · {e}"),
+        }
+    }
     overlay::install(app);
     tools::install(app);
     tool_brush::install(app);

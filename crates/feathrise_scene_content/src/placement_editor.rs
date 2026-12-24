@@ -56,6 +56,9 @@ pub struct ScenePlacementEditorMetadata {
     /// 旧摆放默认参与场景。关闭参与仍保留完整摆放，以便作者重新启用。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// 实例独有的工程组件。即使编辑器没有连接工程或暂时缺少类型，也要原样保存。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub components: crate::editor_components::ComponentValues,
 }
 
 impl ScenePlacementEditorMetadata {
@@ -66,6 +69,7 @@ impl ScenePlacementEditorMetadata {
             && !self.hidden
             && !self.locked
             && !self.disabled
+            && self.components.is_empty()
     }
 
     pub fn selectable(&self) -> bool {

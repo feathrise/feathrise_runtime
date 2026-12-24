@@ -87,6 +87,8 @@ impl PlacementInstanceGate {
 pub struct ScenePlacementInstance {
     scene_id: SceneId,      // 同一稳定placement ID只在所属场景内有效，切换场景残留根不能串图证明。
     id: String,         // 私有字段阻止实例生命期中被属性面板意外改名。
+    // 与作者记录共享不可变快照。运行时只读取已注册的工程字段，不从 GLB 子节点推断类型。
+    editor: Arc<feathrise_scene_content::ScenePlacementEditorMetadata>,
     asset_path: String, // 冻结创建该可视根的GLB/GLTF作者来源。
     asset_target: ScenePlacementAssetTarget, // Scene0或Mesh/Primitive/Material数字组合必须参与保存证明。
     building_preset_id: Option<String>,    // 建筑身份变化必须重建或重施根证据，普通资产保持None。
@@ -107,6 +109,7 @@ impl ScenePlacementInstance {
         Self {
             scene_id: scene_id.clone(),                // 预览根只证明创建它的当前草稿场景。
             id: record.id.clone(),                 // 稳定记录ID与其余结构字段来自同一不可变快照。
+            editor: record.editor.clone(),
             asset_path: record.asset_path.clone(), // 后续换资产必须重建预览，不能原地漂移证据。
             asset_target: record.asset_target.clone(), // 作者网格只共享不可变来源；保存和恢复保持同一子资产。
             building_preset_id: record.building_preset_id.clone(), // 预览根冻结创建时的规范建筑身份。
@@ -131,6 +134,7 @@ impl ScenePlacementInstance {
         Self {
             scene_id: scene_id.clone(), // 正式候选的场景身份来自同一完整JSON修订。
             id: record.id.clone(),  // 根ID与场景句柄、变换和覆盖共享同一计划快照。
+            editor: record.editor.clone(),
             asset_path: record.asset_path.clone(), // 保存门拒绝同ID但不同GLB来源的旧根。
             asset_target: record.asset_target.clone(), // 直接primitive不能借用同文件Scene0旧根的Ready信用。
             building_preset_id: record.building_preset_id.clone(), // 正式候选保留同修订建筑语义。
@@ -150,6 +154,10 @@ impl ScenePlacementInstance {
     pub fn id(&self) -> &str {
         &self.id // 借用读取避免F12枚举实例时为每项分配新字符串。
     } // 完成摆放ID读取。
+
+    pub fn editor_components(&self) -> &feathrise_scene_content::editor_components::ComponentValues {
+        &self.editor.components
+    }
 
     /// 返回创建该Scene0根时冻结的场景身份。
     pub fn scene_id(&self) -> &SceneId {
@@ -204,6 +212,7 @@ impl ScenePlacementInstance {
     /// 仅变换热改复用真实运行根；资产、碰撞与LOD结构变化仍走正式候选。
     pub fn with_updated_transform_record(&self, record: &ScenePlacementRecord) -> Option<Self> {
         if self.id != record.id || self.asset_path != record.asset_path
+            || self.editor.components != record.editor.components
             || self.asset_target != record.asset_target || self.building_preset_id != record.building_preset_id
             || self.terrain_patch != record.terrain_patch || self.mesh_lod != record.mesh_lod || self.collision_layer != record.collision_layer {
             return None;

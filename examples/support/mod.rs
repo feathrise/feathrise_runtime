@@ -1,6 +1,7 @@
 //! 两个 SDK 示例共用工程数据、演示场景和交互，方便单独比较启动方式。
 
 mod capture;
+mod treasure_chest;
 
 use bevy::prelude::*;
 use feathrise_runtime::{
@@ -28,6 +29,7 @@ struct RotatingCube;
 
 impl Plugin for MinimalProjectPlugin {
     fn build(&self, app: &mut App) {
+        treasure_chest::install(app);
         app.add_systems(Startup, setup)
             .add_systems(Update, rotate_and_handle_input);
         if let Some(path) = &self.capture {

@@ -182,6 +182,28 @@ fn tick(
 }
 
 #[test]
+fn editor_components_rebuild_only_the_placement_with_new_configuration() {
+    let (mut app, old, _) = fixture(2);
+    let mut changed = record("kept-1");
+    std::sync::Arc::make_mut(&mut changed.editor).components
+        .insert("example.chest".into(), serde_json::json!({"coins": 42}));
+    begin(&mut app, vec![record("kept-0"), changed.clone()]);
+    for _ in 0..8 {
+        app.update();
+        if app.world().resource::<ScenePlacementRuntimeStatus>().phase == ScenePlacementRuntimePhase::Ready {
+            break;
+        }
+    }
+    let active = app.world().resource::<ScenePlacementRuntimeState>().active.as_ref().unwrap();
+    assert_eq!(active.roots[0], old[0]);
+    assert_ne!(active.roots[1], old[1]);
+    let root = app.world().get::<ScenePlacementInstance>(active.roots[1]).unwrap();
+    assert!(root.is_active());
+    assert_eq!(root.editor_components(), &changed.editor.components);
+    assert!(!app.world().get::<ScenePlacementInstance>(old[1]).unwrap().is_active());
+}
+
+#[test]
 fn placement_reuse_create_delete_preserves_unmodified_gameplay_entity_and_children() {
     let (mut app, old, container) = fixture(2);
     let child = app.world().get::<Children>(old[0]).unwrap()[0];

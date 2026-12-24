@@ -126,7 +126,8 @@ pub(super) fn reuse_placement(
         (Some(platform), Some(track)) if platform.motion.shares_definition(track) => {}
         _ => return None, // 同批动画更新一起更换相位。未更新的动画根保留当前相位。
     }
-    if !instance.matches_record(map, &plan.record) {
+    // 组件值属于工程运行态。仅组件变化也要经候选采用，不能让旧玩法状态覆盖新的配置。
+    if instance.editor_components() != &plan.record.editor.components || !instance.matches_record(map, &plan.record) {
         return None;
     }
     if matches!(&plan.record.asset_target,
