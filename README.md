@@ -25,6 +25,10 @@
 
 要为编辑器添加工具，可以单独使用 `feathrise_plugin_api` 提供的原生插件接口，无需依赖 Bevy 或编辑器源码。[插件开发说明](docs/native-plugins.md) · [计数器示例](examples/native_plugin/README.md)
 
+### 给场景对象添加工程组件
+
+在工程插件的 `build` 中引入 `feathrise_runtime::EditorComponentAppExt`，调用 `app.register_editor_component_as::<TreasureChest>("example.TreasureChest")`。工程通过 `run` 连接「工程 3D」后，选中场景中的一个摆放，在属性栏「自定义组件」中添加、编辑并保存。每个摆放有自己的字段，运行时可用 Bevy 查询读取。[宝箱示例](examples/support/treasure_chest.rs) · [注册、支持的字段和运行时行为](docs/editor-components.md)
+
 ### 用按键触发一段演出
 
 `minimal_project` 自带一段 3 秒的[工作室镜头](examples/minimal_project/assets/cinematics/studio.cinematic.json)。要用 `C` 键播放它，在 `examples/minimal_project/assets/project_rules.json` 中添加以下配置。已有规则时，将新条目加入原有的 `rules` 数组。

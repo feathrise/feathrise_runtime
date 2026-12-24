@@ -25,6 +25,10 @@ When starting from the project directory, use `ProjectContext::load(&directory, 
 
 To extend the editor, use the standalone `feathrise_plugin_api` package. Its native authoring plugin interface works independently of Bevy and the editor source. [Plugin development](docs/native-plugins.md) · [Counter example](examples/native_plugin/README.md)
 
+### Add Project Components to Scene Objects
+
+Import `feathrise_runtime::EditorComponentAppExt` and call `app.register_editor_component_as::<TreasureChest>("example.TreasureChest")` in your plugin’s `build` method. Connect Project 3D through `run`, select a placement, and use **Inspector → Custom Components** (自定义组件). Apply the fields and save the scene. Each placement stores its own values. Query the registered component on active placement roots at runtime. [Treasure chest example](examples/support/treasure_chest.rs)
+
 ### Trigger a Cinematic with a Keypress
 
 The `minimal_project` example includes a three-second [studio camera shot](examples/minimal_project/assets/cinematics/studio.cinematic.json). To play it with `C`, create `examples/minimal_project/assets/project_rules.json` with the following contents. If the file exists, append the rule to its `rules` array.
