@@ -110,6 +110,32 @@ match app.run() {
 
 运行时插件复用宿主已安装的 Avian 物理和 Hanabi 粒子插件，需要时安装 SDK 的默认组合。自定义物理组合用于场景热重载时，应保留对 `ColliderCachePlugin` 的禁用，避免用旧碰撞形状替代重新加载的模型。此入口的主窗口呈现模式由宿主管理。编辑器管理的预览进程继续使用 `run(project, plugin)`，由它处理启动参数和窗口交接。
 
+#### 独立接入角色动画
+
+使用包含 `feathrise_character` 的 SDK 源码时，独立角色预览工具可以直接依赖角色库，无需装配 `ProjectRuntimePlugin` 或地图插件。工具的 `Cargo.toml` 沿用上文的本地补丁配置，并声明以下依赖。
+
+```toml
+[dependencies]
+bevy = "=0.20.1"
+feathrise_character = { path = "../feathrise_runtime/crates/feathrise_character" }
+```
+
+先用 `DefaultPlugins` 启用资产、glTF 和动画支持，在首次加载模型前安装所需插件。
+
+```rust
+use bevy::prelude::*;
+use feathrise_character::{character_animation, wearables};
+
+let mut app = App::new();
+app.add_plugins(DefaultPlugins);
+character_animation::AnimationControllerPlugin::install(&mut app);
+wearables::WearablesPlugin::install(&mut app); // 需要换装时安装。
+```
+
+收到当前模型的 `WorldInstanceReady` 后，用 `character_animation::resolve_controller_player(world, root)` 取得播放器。将 `*.animation_controller.json` 加载为 `Handle<character_animation::ControllerAsset>`，再把 `character_animation::ControllerBinding::new(handle, player)` 挂到模型根实体。换装时在同一根实体上设置 `wearables::Wearables`，按顺序传入装备 GLB 的资产路径。
+
+使用 `feathrise_scene::GameScenePlugin` 的工程已自动安装控制器，并为配置了控制器的场景摆放绑定播放器。`feathrise_scene` 和 `feathrise_runtime` 下原有的 `character_animation`、`wearables` 模块仍导出相同类型。在同一个 `App` 上重复调用 `install` 会复用已安装的插件。
+
 ### 生成网格和检查蒙皮属性
 
 当前源码可用 `use feathrise_runtime::mesh;` 导入网格工具，无需注册场景插件。直接接入子包时，几何校验、面角展开和蒙皮检查只需 `feathrise_mesh_core`。需要生成 Bevy `Mesh` 时使用 `feathrise_mesh`，它也导出同一套基础接口。使用发行版时，请先确认所用版本提供相应模块或子包。处理 GLB 时，工程需自行加载文件，从 `Assets<Mesh>` 取得网格，并按需装配材质、骨架和场景实例。

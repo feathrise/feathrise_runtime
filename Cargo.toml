@@ -9,6 +9,7 @@ description = "Shared Bevy runtime and project entry for Feathrise"
 
 # 工程启动与公共装配直接归 SDK 的 project/app 模块，具体能力仍由子库提供。
 [dependencies]
+feathrise_character = { workspace = true }
 feathrise_cinematic = { version = "0.2.0", path = "crates/feathrise_cinematic" }
 feathrise_project_rules = { version = "0.2.0", path = "crates/feathrise_project_rules" }
 feathrise_scene_core = { version = "0.2.0", path = "crates/feathrise_scene_core" } # 统一场景视图、状态、活动门和驻留契约。
@@ -86,6 +87,7 @@ members = [
 default-members = ["."]
 
 [workspace.dependencies]
+feathrise_character = { version = "0.2.0", path = "crates/feathrise_character" } # 角色播放与装配可脱离地图插件使用。
 feathrise_scene_core = { version = "0.2.0", path = "crates/feathrise_scene_core" } # 场景基础契约和活动门；不依赖内容或高层运行入口。
 feathrise_plugin_api = { version = "=0.2.0", path = "crates/feathrise_plugin_api" } # 插件开发只消费协议，不依赖编辑器实现。
 # 同仓联调使用 path；发布时按 version 获取子库，不将 path 缺失当作自动回退。

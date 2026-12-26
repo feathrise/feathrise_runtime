@@ -7,15 +7,12 @@ pub mod app;
 pub mod project;
 pub use project::editor_component::{EditorComponentAppExt, EditorAssetPath, EditorPlacementId};
 pub use feathrise_scene::ScenePlacementInstance;
-/// 工程通过已有角色控制器提交混合参数、读取实际权重，并指定通知系统的执行顺序。
-pub use feathrise_scene::character_animation;
-/// 工程只需依赖 SDK 即可读取角色关节、绑定服装和对齐武器。
-pub use feathrise_scene::wearables;
-pub use feathrise_scene_content::{humanoid, sockets, two_bone};
+/// 工程和无地图角色宿主共享控制器、骨架、服装与挂点接口。
+pub use feathrise_character::{character_animation, humanoid, sockets, two_bone, wearables};
 /// 工具可以直接操作作者几何与网格布局，无需注册场景插件。
 pub use feathrise_mesh as mesh;
 /// 角色控制器的真实播放通知，工程可直接用 MessageReader 读取。
-pub use feathrise_scene::character_animation::{AnimationEventMarker, AnimationEventNotification, AnimationEventPhase};
+pub use character_animation::{AnimationEventMarker, AnimationEventNotification, AnimationEventPhase};
 /// 实时玩法、作者时间轴和宣传片固定帧导出共享的场景演出契约。
 pub use feathrise_cinematic as cinematic;
 /// 工程变量与触发规则可以在没有任务系统或对白运行器的宿主中使用。

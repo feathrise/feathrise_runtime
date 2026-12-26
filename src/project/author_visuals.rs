@@ -2,13 +2,15 @@
 use bevy::{
     camera::visibility::{NoFrustumCulling, RenderLayers},
     prelude::*,
-    world_serialization::WorldInstanceReady,
+    world_serialization::{WorldInstance, WorldInstanceReady},
 };
 use feathrise_scene_content::author_visuals::*;
 use feathrise_scene_content::gltf_source::{EmbeddedNodeIndex, install_gltf_source_identity};
-use feathrise_scene_content::humanoid::{Bindings, JointRole};
-use feathrise_scene_content::sockets::{self, AlignGrip, WeaponSocketError};
-use feathrise_scene::wearables::{WearablesPlugin, Wearables, WearablesStatus};
+use feathrise_character::{
+    humanoid::{Bindings, JointRole},
+    sockets::{self, AlignGrip, WeaponSocketError},
+    wearables::{WearablesPlugin, Wearables, WearablesStatus},
+};
 use std::{
     collections::{HashSet, VecDeque},
     sync::Arc,
@@ -43,7 +45,7 @@ pub struct AuthorVisualsPlugin;
 impl Plugin for AuthorVisualsPlugin {
     fn build(&self, app: &mut App) {
         install_gltf_source_identity(app);
-        if !app.is_plugin_added::<WearablesPlugin>() { app.add_plugins(WearablesPlugin); }
+        WearablesPlugin::install(app);
         app.init_resource::<animation::Jobs>()
             .add_observer(ready)
             .add_systems(Update, (animation::invalidate, retry_garments, advance).chain());
@@ -186,7 +188,12 @@ fn ready(event: On<WorldInstanceReady>, owners: Query<&ModelOwner>, mut commands
     };
     let owner = owner.0;
     let entity = event.entity;
+    let instance = event.instance_id;
     commands.queue(move |world: &mut World| {
+        // 排队期间身体或武器可能已换根。旧回执不能隐藏新预览或撤下新挂件。
+        if world.get::<WorldInstance>(entity).is_none_or(|current| **current != instance) {
+            return;
+        }
         model_ready(world, owner, entity);
     });
 }
@@ -372,6 +379,37 @@ fn step(world: &mut World, root: Entity, state: &mut Preparing) -> Result<bool, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_exports_and_author_preview_share_character_plugins_in_either_order() {
+        use bevy::gltf::extensions::GltfExtensionHandlers;
+        use feathrise_character::character_animation::AnimationControllerPlugin;
+
+        for legacy_first in [false, true] {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+            if legacy_first {
+                // 旧工程可以直接装插件，作者预览和工作台随后复用它们。
+                app.add_plugins((
+                    feathrise_scene::character_animation::AnimationControllerPlugin,
+                    feathrise_scene::wearables::WearablesPlugin,
+                    AuthorVisualsPlugin,
+                ));
+                AnimationControllerPlugin::install(&mut app);
+            } else {
+                app.add_plugins((AuthorVisualsPlugin, AnimationControllerPlugin));
+                feathrise_scene::character_animation::AnimationControllerPlugin::install(&mut app);
+                feathrise_scene::wearables::WearablesPlugin::install(&mut app);
+            }
+            assert_eq!(app.get_added_plugins::<crate::character_animation::AnimationControllerPlugin>().len(), 1);
+            assert_eq!(app.get_added_plugins::<crate::wearables::WearablesPlugin>().len(), 1);
+            assert!(app.world().contains_resource::<Assets<crate::character_animation::ControllerAsset>>());
+            // 这里只装来源身份和服装索引。两个宿主不能重复登记 glTF 加载回调。
+            let handlers = app.world().resource::<GltfExtensionHandlers>();
+            assert_eq!(handlers.0.try_read().unwrap().len(), 2);
+        }
+    }
+
     #[test]
     fn legacy_payload_does_not_request_parts_and_new_paths_are_checked() {
         let mut prefab: AuthorPrefab = serde_json::from_value(serde_json::json!({
@@ -390,9 +428,20 @@ mod tests {
 
     #[test]
     fn body_hot_reload_reisolates_new_nodes_and_recreates_attachment_before_ready() {
+        use bevy::world_serialization::{WorldAsset, WorldSerializationPlugin};
         let mut app = App::new();
-        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
-            .init_asset::<bevy::world_serialization::WorldAsset>();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default(), WorldSerializationPlugin))
+            .add_observer(ready);
+        let [first, second] = [(); 2].map(|_| {
+            app.world_mut().resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(World::new()))
+        });
+        let body = app.world_mut().spawn(WorldAssetRoot(first)).id();
+        app.update();
+        let old = **app.world().get::<WorldInstance>(body).unwrap();
+        app.world_mut().entity_mut(body).insert(WorldAssetRoot(second));
+        app.update();
+        let current = **app.world().get::<WorldInstance>(body).unwrap();
+        assert_ne!(old, current);
         let world = app.world_mut();
         let root = world
             .spawn((
@@ -401,9 +450,7 @@ mod tests {
                 AuthorPrefabReady,
             ))
             .id();
-        let body = world
-            .spawn((Name::new("body"), Transform::default(), ChildOf(root)))
-            .id();
+        world.entity_mut(body).insert((ModelOwner(root), Name::new("body"), Transform::default(), ChildOf(root)));
         let old_bone = world
             .spawn((Name::new("old_socket"), Transform::default(), ChildOf(body)))
             .id();
@@ -450,7 +497,14 @@ mod tests {
             animation: None,
             animation_work: Default::default(),
         });
-        model_ready(world, root, body);
+        // 新一代已经可见时，迟到通知不能提前撤下武器，当前实例的热重载仍须重新装配。
+        world.trigger(WorldInstanceReady { entity: body, instance_id: old });
+        world.flush();
+        assert!(world.get::<AuthorPrefabReady>(root).is_some());
+        assert_eq!(*world.get::<Visibility>(root).unwrap(), Visibility::Inherited);
+        assert!(world.get_entity(old_weapon).is_ok());
+        world.trigger(WorldInstanceReady { entity: body, instance_id: current });
+        world.flush();
         assert!(world.get::<AuthorPrefabReady>(root).is_none());
         assert_eq!(*world.get::<Visibility>(root).unwrap(), Visibility::Hidden);
         assert!(world.get_entity(old_weapon).is_err());

@@ -32,7 +32,9 @@ pub use authoring_stop::{controller_playback_stopped, start_controller_playback,
 
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
+// 迁出场景库后仍沿用既有资产和加载器的 Bevy 类型路径，兼容旧工程的加载元数据。
 #[derive(Asset, TypePath)]
+#[type_path = "feathrise_scene::character_animation::runtime"]
 pub struct ControllerAsset {
     compiled: Arc<Compiled>,
     references: std::collections::HashSet<ClipRef>,
@@ -70,6 +72,7 @@ impl ControllerAsset {
 }
 
 #[derive(Default, TypePath)]
+#[type_path = "feathrise_scene::character_animation::runtime"]
 struct Loader;
 impl AssetLoader for Loader {
     type Asset = ControllerAsset;
@@ -251,6 +254,16 @@ pub struct ControllerSet;
 pub struct ControllerSamplingSet;
 
 pub struct AnimationControllerPlugin;
+
+impl AnimationControllerPlugin {
+    /// 场景、角色工作台和游戏能按任意顺序接入，同一 App 只推进一次播放器。
+    pub fn install(app: &mut App) {
+        if !app.is_plugin_added::<Self>() {
+            app.add_plugins(Self);
+        }
+    }
+}
+
 impl Plugin for AnimationControllerPlugin {
     fn build(&self, app: &mut App) {
         feathrise_scene_content::gltf_source::install_gltf_source_identity(app);
@@ -262,19 +275,18 @@ impl Plugin for AnimationControllerPlugin {
             .add_systems(
                 PostUpdate,
                 (
-                    poll_preparation.before(AssetEventSystems),
-                    release_players,
-                    (prepare_actors, play_controllers)
+                    (release_players, (prepare_actors, play_controllers).chain().in_set(ControllerSamplingSet))
                         .chain()
-                        .in_set(ControllerSamplingSet),
+                        .in_set(ControllerSet)
+                        .before(AssetEventSystems)
+                        .before(bevy::animation::advance_animations),
+                    // 先收齐本帧同句柄的修改，再决定后台副本能否登记。派生图仍等 Bevy 建好索引后才采用。
+                    poll_preparation.after(AssetEventSystems),
                 )
-                    .chain()
-                    .in_set(ControllerSet)
                     // 编辑器和游戏可以并列安装；纯资产或场景夹具尚未装 Bevy 动画时保持可用。
                     .run_if(resource_exists::<Assets<Gltf>>)
                     .run_if(resource_exists::<Assets<AnimationGraph>>)
-                    .run_if(resource_exists::<Assets<AnimationClip>>)
-                    .before(bevy::animation::advance_animations),
+                    .run_if(resource_exists::<Assets<AnimationClip>>),
             );
     }
 }
@@ -294,7 +306,7 @@ fn wake_rig(event: On<Add<bevy::animation::AnimationTargetId>>, mut commands: Co
 struct GraphKey {
     revision: u64,
     rig: Arc<Rig>,
-    base: Option<AssetId<AnimationGraph>>,
+    base: Option<(AssetId<AnimationGraph>, u64)>,
     sources: Vec<(AssetId<Gltf>, u64)>,
 }
 
@@ -315,6 +327,7 @@ struct Preparation {
     completed: Option<(GraphKey, Result<Arc<Prepared>, String>)>,
     load_errors: HashMap<AssetId<ControllerAsset>, String>,
     source_changes: HashMap<AssetId<Gltf>, (u64, Option<String>)>,
+    base_revisions: HashMap<AssetId<AnimationGraph>, u64>,
     unthreaded: HashSet<AssetId<AnimationGraph>>,
 }
 
@@ -368,12 +381,17 @@ fn poll_preparation(
     mut source_errors: MessageReader<AssetLoadFailedEvent<Gltf>>,
     controllers: Res<Assets<ControllerAsset>>,
     requests: Query<(&ControllerBinding, &Pending)>,
+    players: Query<(), With<AnimationPlayer>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
     mut clips: ResMut<Assets<AnimationClip>>,
 ) {
     for event in graph_events.read() {
         if let AssetEvent::Added { id } | AssetEvent::Removed { id } = *event {
             state.unthreaded.remove(&id);
+        }
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = *event {
+            // 只撤销绑定明确引用过的基图版本。派生图的登记与回收不能触发下一轮重建。
+            state.base_revisions.remove(&id);
         }
     }
     for event in gltf_events.read() {
@@ -407,14 +425,14 @@ fn poll_preparation(
     if let Some(result) = state.task.as_mut().and_then(|(_, task)| check_ready(task)) {
         let (key, _) = state.task.take().unwrap();
         // 图在本次换代中才有效。迟到结果不登记 Bevy 资产，也不覆盖已采用的模型。
-        if key
-            .sources
-            .iter()
-            .any(|&(id, revision)| state.source_revision(id) != revision)
+        if key.base.is_some_and(|(id, version)| {
+            state.base_revisions.get(&id) != Some(&version) || !graphs.contains(id)
+        }) || key.sources.iter().any(|&(id, revision)| state.source_revision(id) != revision)
             || !requests.iter().any(|(binding, pending)| {
                 pending.key.as_ref() == Some(&key)
                     && pending.player == Some(binding.player)
-                    && binding.base_graph.as_ref().map(Handle::id) == key.base
+                    && players.contains(binding.player)
+                    && binding.base_graph.as_ref().map(Handle::id) == key.base.map(|(id, _)| id)
                     && controllers
                         .get(&binding.controller)
                         .is_some_and(|asset| asset.revision == key.revision)
@@ -532,7 +550,15 @@ fn prepare_actors(
             }
             continue;
         };
-        let base = binding.base_graph.as_ref().map(Handle::id);
+        let (base, base_graph) = if let Some(handle) = &binding.base_graph {
+            let Some(graph) = sources.graphs.get(handle) else { continue; };
+            let id = handle.id();
+            let version = preparation.base_revisions.entry(id)
+                .or_insert_with(|| NEXT_REVISION.fetch_add(1, Ordering::Relaxed));
+            (Some((id, *version)), Some(graph))
+        } else {
+            (None, None)
+        };
         if active.is_some_and(|active| {
             active.player == binding.player
                 && active.key.revision == asset.revision
@@ -625,13 +651,6 @@ fn prepare_actors(
             pending.invalid = Some(error.clone());
             continue;
         } else if preparation.task.is_none() {
-            let base_graph = binding
-                .base_graph
-                .as_ref()
-                .and_then(|graph| sources.graphs.get(graph));
-            if binding.base_graph.is_some() && base_graph.is_none() {
-                continue;
-            }
             match prepare::capture_sources(
                 &asset.references,
                 &pending.sources,
@@ -1331,6 +1350,7 @@ mod tests {
     mod humanoid;
     mod members;
     mod notifications;
+    mod revisions;
     use std::time::{Duration, Instant};
 
     use bevy::{
@@ -1340,6 +1360,12 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn controller_asset_and_loader_keep_their_original_type_paths() {
+        assert_eq!(ControllerAsset::type_path(), "feathrise_scene::character_animation::runtime::ControllerAsset");
+        assert_eq!(Loader::type_path(), "feathrise_scene::character_animation::runtime::Loader");
+    }
 
     fn composition_fixture() -> (App, Entity, [Entity; 2]) {
         composition_fixture_with(|_| {})

@@ -29,6 +29,12 @@
 
 在工程插件的 `build` 中引入 `feathrise_runtime::EditorComponentAppExt`，调用 `app.register_editor_component_as::<TreasureChest>("example.TreasureChest")`。工程通过 `run` 连接「工程 3D」后，选中场景中的一个摆放，在属性栏「自定义组件」中添加、编辑并保存。每个摆放有自己的字段，运行时可用 Bevy 查询读取。[宝箱示例](examples/support/treasure_chest.rs) · [注册、支持的字段和运行时行为](docs/editor-components.md)
 
+### 独立使用角色动画
+
+只需要角色预览或播放时，可直接依赖 [`feathrise_character`](crates/feathrise_character/src/lib.rs)。在 Bevy 资产与动画插件就绪、首次加载模型之前，安装 `character_animation::AnimationControllerPlugin`，需要换装时再安装 `wearables::WearablesPlugin`。两者共用 glTF 来源标识，独立宿主无需安装地图插件。
+
+完整场景已经安装控制器。组合宿主可调用 `AnimationControllerPlugin::install(app)` 和 `WearablesPlugin::install(app)`，已安装的插件会直接复用。SDK 根入口和原 `feathrise_scene` 路径导出同一组类型。模型实例就绪后，用 `character_animation::resolve_controller_player` 定位该模型的播放器，再用 `ControllerBinding::new` 绑定控制器资产。场景摆放会自动完成这一步。
+
 ### 读取角色动画事件和设置一维混合
 
 编辑器将单点和区间事件写入 GLB 的 `animations[i].extras.feathriseEvents`。安装角色动画控制器插件的工程可在控制器更新后读取实际有姿势贡献的状态通知。
@@ -197,6 +203,7 @@ feathrise_runtime/
   crates/
     feathrise_scene_core/      场景状态、视图、输入与实例驻留
     feathrise_scene_content/   场景文件格式、GLB 摆放与资源定义
+    feathrise_character/       动画控制器、重定向、服装与骨骼挂点
     feathrise_scene/           实例加载、子场景、碰撞、LOD 与热更新
     feathrise_project_rules/   工程变量、地点事件与触发规则
     feathrise_cinematic/       演出时间轴、播放与定帧摄影协议

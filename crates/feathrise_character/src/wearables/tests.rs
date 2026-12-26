@@ -7,11 +7,16 @@ use bevy::{
         extensions::{GltfExtensionHandler, ErasedGltfExtensionHandler, GltfExtensionHandlers}},
     mesh::{MeshPlugin, skinning::{SkinnedMesh, SkinnedMeshInverseBindposes}},
     transform::TransformPlugin,
-    world_serialization::{WorldInstance, WorldInstanceSpawner, WorldSerializationPlugin},
+    world_serialization::{WorldInstanceSpawner, WorldSerializationPlugin},
 };
 use feathrise_scene_content::gltf_source::EmbeddedNodeIndex;
 use serde_json::{json, Value};
 use std::{path::Path, time::{Duration, Instant}};
+
+#[test]
+fn wearable_instances_keep_the_original_reflection_path() {
+    assert_eq!(catalog::InstanceNodes::type_path(), "feathrise_scene::wearables::catalog::InstanceNodes");
+}
 
 /// 无 GPU 单元宿主没有 PbrPlugin。仍使用 Bevy 的 glTF 材质转换，只补齐测试宿主的组件登记。
 #[derive(Default)]
@@ -187,6 +192,32 @@ fn wearables_failed_group_preserves_previous_then_reloads_and_clears() {
 }
 
 #[test]
+fn stale_body_ready_preserves_replacement_outfit_after_rejected_request() {
+    let (mut app, source, body) = fixture();
+    let owner = spawn(&mut app, &body, 1);
+    until(&mut app, owner, |s| s.ready);
+    let old = **app.world().get::<WorldInstance>(owner).unwrap();
+    let old_part = part(app.world(), owner);
+    source.insert_asset(Path::new("replacement.glb"), model(None, 1.));
+    let replacement = app.world().resource::<AssetServer>().load(GltfAssetLabel::Scene(0).from_asset("replacement.glb"));
+    app.world_mut().entity_mut(owner).insert(WorldAssetRoot(replacement));
+    until(&mut app, owner, |s| s.ready && s.parts != [old_part]);
+    assert_ne!(old, **app.world().get::<WorldInstance>(owner).unwrap());
+
+    // 非法路径不会排队重装，迟到的旧回执若误拆当前衣物，身体会永久露出。
+    app.world_mut().get_mut::<Wearables>(owner).unwrap().0 = vec!["../invalid.glb".into()];
+    until(&mut app, owner, |s| s.error.is_some());
+    let world = app.world_mut();
+    let current = world.get::<WearablesStatus>(owner).unwrap().clone();
+    let piece = part(world, owner);
+    world.trigger(WorldInstanceReady { entity: owner, instance_id: old });
+    world.flush();
+    assert_eq!(world.get::<WearablesStatus>(owner), Some(&current));
+    assert_eq!(world.get::<SkinnedMesh>(piece).unwrap().joints[0], node(world, owner, 2));
+    assert_eq!(world.get::<Visibility>(node(world, owner, 3)), Some(&Visibility::Hidden));
+}
+
+#[test]
 fn wearables_body_reload_rebinds_and_queued_requests_do_not_starve() {
     let (mut app, _, body) = fixture();
     // 数量跨过一帧的装配调度预算。撤回一项不能影响其他实例取得同一份配对结果。
@@ -196,11 +227,13 @@ fn wearables_body_reload_rebinds_and_queued_requests_do_not_starve() {
     for &owner in &owners { until(&mut app, owner, |s| s.ready); }
     assert!(app.world().get::<WearablesStatus>(owners[0]).unwrap().parts.is_empty());
     let owner = owners[5];
+    let instance = **app.world().get::<WorldInstance>(owner).unwrap();
     let old_part = part(app.world(), owner);
     let old_joint = node(app.world(), owner, 2);
     app.world().resource::<AssetServer>().reload("body.glb");
     until(&mut app, owner, |s| s.ready && s.parts != [old_part]);
     let world = app.world();
+    assert_eq!(**world.get::<WorldInstance>(owner).unwrap(), instance);
     assert!(world.get_entity(old_joint).is_err() && world.get_entity(old_part).is_err());
     let skin = world.get::<SkinnedMesh>(part(world, owner)).unwrap();
     assert_eq!(skin.joints[0], node(world, owner, 2));

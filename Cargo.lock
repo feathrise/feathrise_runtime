@@ -3315,6 +3315,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "feathrise_character"
+version = "0.2.0"
+dependencies = [
+ "bevy",
+ "feathrise_scene_content",
+ "feathrise_scene_core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "feathrise_cinematic"
 version = "0.2.0"
 dependencies = [
@@ -3539,6 +3550,7 @@ dependencies = [
  "bevy_hanabi",
  "feathrise_atmosphere",
  "feathrise_billboard_text",
+ "feathrise_character",
  "feathrise_cinematic",
  "feathrise_editor_protocol",
  "feathrise_font",
@@ -3581,6 +3593,7 @@ dependencies = [
  "feathrise_atmosphere",
  "feathrise_author_tools",
  "feathrise_billboard_text",
+ "feathrise_character",
  "feathrise_environment",
  "feathrise_grounding",
  "feathrise_mesh",

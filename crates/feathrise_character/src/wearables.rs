@@ -12,9 +12,11 @@ use bevy::{
     ecs::entity::EntityHashSet,
     gltf::GltfAssetLabel,
     prelude::*,
-    world_serialization::{WorldAsset, WorldAssetRoot, WorldInstanceReady},
+    world_serialization::{WorldAsset, WorldAssetRoot, WorldInstance, WorldInstanceReady},
 };
 use feathrise_scene_content::gltf_source::install_gltf_source_identity;
+// 装配与作者检查使用 GLB 加载器读取的同一套服装标记和静置空间校验。
+pub use feathrise_scene_content::wearables::{Garment, InvalidGarment, KEY, read, rest_matches};
 
 /// 挂在身体的 WorldAssetRoot 上。按装备顺序列出资产根下的 GLB 路径，清空或移除即脱下。
 #[derive(Component, Default, Clone, Debug, PartialEq, Eq)]
@@ -39,6 +41,15 @@ pub struct WearablePart {
 }
 
 pub struct WearablesPlugin;
+
+impl WearablesPlugin {
+    /// 作者预览和游戏可共用一个 App，穿戴索引必须在首个模型加载前注册且只注册一次。
+    pub fn install(app: &mut App) {
+        if !app.is_plugin_added::<Self>() {
+            app.add_plugins(Self);
+        }
+    }
+}
 
 impl Plugin for WearablesPlugin {
     fn build(&self, app: &mut App) {
@@ -132,9 +143,10 @@ fn changed(
 }
 
 fn body_ready(event: On<WorldInstanceReady>, mut work: ResMut<Requests>, mut commands: Commands,
-    mut owners: Query<(&mut WearablesStatus, &mut Dressing), With<Wearables>>) {
-    let Ok((mut status, mut state)) = owners.get_mut(event.entity) else { return; };
-    // 热重载可保留 InstanceId，但旧关节实体已经无效，必须按新实例重新取映射。
+    mut owners: Query<(&WorldInstance, &mut WearablesStatus, &mut Dressing), With<Wearables>>) {
+    let Ok((instance, mut status, mut state)) = owners.get_mut(event.entity) else { return; };
+    // 换根后旧通知不能拆掉新衣物。同一实例热重载会替换关节，仍需重新取映射。
+    if **instance != event.instance_id { return; }
     state.clear(&mut status, &mut commands);
     if !state.requested.is_empty() {
         work.enqueue(event.entity);
