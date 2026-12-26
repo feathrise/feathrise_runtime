@@ -2,6 +2,7 @@
 
 use super::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
+use feathrise_scene_content::mesh::{author_position, editable_mesh_mesh};
 
 // 延用旧作者容量内的固定小几何路径；超出该预算只在后台生成完整结果。
 const INLINE_TRIANGLES: usize = 124;
@@ -180,13 +181,10 @@ fn prepare(
                 let [x, y, z] = size.map(|mm| mm as f32 / 1_000.0);
                 Collider::cuboid(x, y, z)
             }
-            BuiltinGeometryKey::Editable(points) => Collider::try_trimesh(
-                points.map(author_position).to_vec(),
-                EDITABLE_CUBOID_TRIANGLES.map(|triangle| triangle.map(|index| index as u32)).to_vec(),
-            ).map_err(trimesh_error)?,
-            BuiltinGeometryKey::Mesh(geometry) => Collider::try_trimesh(
-                geometry.vertices().iter().copied().map(author_position).collect(),
-                geometry.triangles().iter().map(|triangle| triangle.map(|index| index as u32)).collect(),
+            // 旧八点与普通网格均消费显示使用的受检三角，不再另选碰撞切面。
+            BuiltinGeometryKey::Editable(_) | BuiltinGeometryKey::Mesh(_) => Collider::try_trimesh(
+                author.vertices().iter().copied().map(author_position).collect(),
+                author.triangles().iter().map(|triangle| triangle.map(|index| index as u32)).collect(),
             ).map_err(trimesh_error)?,
         };
         collider.set_scale(scale, 10);
@@ -196,10 +194,6 @@ fn prepare(
     if let Some(uv) = cube_uv { mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv); }
     let bounds = mesh.get_aabb().ok_or("内置网格没有有效包围盒")?;
     Ok(Prepared { mesh, bounds, collider: source_collider })
-}
-
-fn author_position(point: [i32; 3]) -> Vec3 {
-    Vec3::from_array(point.map(|value| value as f32 * 0.0005))
 }
 
 fn finish(world: &mut World, root: Entity, request: Request, result: Result<Prepared, String>) {

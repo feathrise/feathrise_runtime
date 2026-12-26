@@ -58,10 +58,7 @@ pub fn supports_selection_outline(mesh: &Mesh, material: &StandardMaterial) -> b
             mesh.try_attribute(Mesh::ATTRIBUTE_POSITION),
             Ok(VertexAttributeValues::Float32x3(_))
         )
-        && !mesh
-            .try_contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
-            .unwrap_or(true)
-        && !mesh.try_has_morph_targets().unwrap_or(true)
+        && !feathrise_scene_content::mesh::has_skin_or_morph_targets(mesh).unwrap_or(true)
 }
 
 #[derive(Component)]
@@ -401,4 +398,18 @@ fn prepare_outline(
         &BindGroupEntries::sequential((&mask.default_view, color_uniform)),
     );
     prepared.0 = Some((entity, composite, outline, color_index.index()));
+}
+
+#[test]
+fn static_outline_falls_back_for_partial_skin_morph_or_extracted_vertices() {
+    let material = StandardMaterial::default();
+    let mut mesh = Mesh::from(Cuboid::default());
+    assert!(supports_selection_outline(&mesh, &material));
+    mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1., 0., 0., 0.]; mesh.count_vertices()]);
+    assert!(!supports_selection_outline(&mesh, &material));
+    mesh.remove_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT);
+    mesh.set_morph_targets(Vec::new());
+    assert!(!supports_selection_outline(&mesh, &material));
+    mesh.take_gpu_data().unwrap();
+    assert!(!supports_selection_outline(&mesh, &material));
 }

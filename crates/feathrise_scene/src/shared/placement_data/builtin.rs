@@ -3,8 +3,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use avian3d::prelude::{Collider, ColliderDisabled, RigidBodyDisabled};
-use bevy::{asset::{AssetId, RenderAssetUsages}, camera::primitives::{Aabb, MeshAabb}, mesh::{Indices, MeshVertexAttribute, PrimitiveTopology}, prelude::*, render::render_resource::VertexFormat};
-use feathrise_scene_content::{EditableMeshGeometry, LocalWindZone, ScenePlacementAssetTarget, EDITABLE_CUBOID_TRIANGLES};
+use bevy::{asset::AssetId, camera::primitives::{Aabb, MeshAabb}, prelude::*};
+use feathrise_scene_content::{EditableMeshGeometry, LocalWindZone, ScenePlacementAssetTarget};
 
 use super::{ScenePlacementInstance, ScenePlacementPrimitiveVisual};
 use super::components::{BuiltinPlacementVisual, BuiltinPlacementVisualRoot};
@@ -14,12 +14,6 @@ mod preparation;
 mod preparation_tests;
 pub use preparation::BuiltinVisualPrepared;
 pub(super) use preparation::install_preparation;
-
-/// 声明UV1承载作者真实边编码；私有固定ID排在标准属性之后，不改变原属性偏移或正式Shader输入。
-/// 额外Float32使完整顶点步长增加4字节，避免与普通UV1网格共用源管线/多重绘制批次；无需逐实体提取标记。
-pub const ATTRIBUTE_AUTHORING_WIRE: MeshVertexAttribute = MeshVertexAttribute::new(
-    "AuthoringWire", 0x4155_5448_5749_5245, VertexFormat::Float32,
-);
 
 const BUILTIN_CACHE_ENTRIES: usize = 256; // 缓存只保留资产ID；尺寸连续拖动不会无限强持有旧网格或材质。
 
@@ -36,56 +30,6 @@ struct BuiltinPrimitiveCache {
     mesh_order: VecDeque<BuiltinGeometryKey>,
     materials: HashMap<([u8; 3], u16, bool), AssetId<StandardMaterial>>,
     material_order: VecDeque<([u8; 3], u16, bool)>,
-}
-
-/// 正式显示与编辑幽灵共用十二三角及逐三角法线，非平面四边面不会假装成单一平面。
-/// 输入必须先通过目标validate；固定36顶点和36索引的构造预算与场景规模无关。
-pub fn editable_cuboid_mesh(vertices_half_mm: [[i32; 3]; 8]) -> Mesh {
-    editable_mesh_mesh(EditableMeshGeometry::from_cuboid_vertices(vertices_half_mm))
-}
-
-/// 显示与碰撞消费同一份已经验证并缓存的作者三角。大网格调用方在后台构造。
-pub fn editable_mesh_mesh(geometry: EditableMeshGeometry) -> Mesh {
-    let vertices = geometry.vertices().iter().map(|point| Vec3::from_array(point.map(|value| value as f32 * 0.0005))).collect::<Vec<_>>();
-    let triangles = geometry.triangles_with_faces();
-    let mut positions = Vec::with_capacity(triangles.len() * 3);
-    let mut normals = Vec::with_capacity(triangles.len() * 3);
-    let mut uv = Vec::with_capacity(triangles.len() * 3);
-    let mut authoring_wire = Vec::with_capacity(triangles.len() * 3);
-    for (face_index, triangle) in triangles {
-        let [a, b, c] = triangle.map(|index| vertices[index]);
-        let normal = (b - a).cross(c - a).normalize_or_zero().to_array();
-        positions.extend([a.to_array(), b.to_array(), c.to_array()]);
-        normals.extend([normal; 3]);
-        uv.extend([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]);
-        // UV1只供作者线框使用：bit i对应顶点i的对边；必须查所属面的边界，不能把三角化对角线当真边。
-        // 同一三角三点保存相同mask*4偏移，余下xy是重心坐标，z由1-x-y还原；原UV0保持不变。
-        let face = geometry.faces()[*face_index].indices();
-        let mut mask = 0_u8;
-        for corner in 0..3 {
-            let edge = [triangle[(corner + 1) % 3], triangle[(corner + 2) % 3]];
-            if (0..face.len()).any(|side| {
-                let boundary = [face[side] as usize, face[(side + 1) % face.len()] as usize];
-                boundary == edge || boundary == [edge[1], edge[0]]
-            }) {
-                mask |= 1 << corner;
-            }
-        }
-        let packed_mask = f32::from(mask) * 4.0;
-        authoring_wire.extend([[packed_mask + 1.0, 0.0], [packed_mask, 1.0], [packed_mask, 0.0]]);
-    }
-    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, authoring_wire);
-    mesh.insert_attribute(ATTRIBUTE_AUTHORING_WIRE, vec![0.0_f32; triangles.len() * 3]); // 只占布局身份；实际边界数据仍在UV1。
-    mesh.insert_indices(Indices::U32((0..(triangles.len() * 3) as u32).collect()));
-    // 使用共享作者顶点预计算范围，避免Bevy新旧显示句柄交接时再扫描每个重复三角顶点。
-    let (min, max) = geometry.bounds_half_mm();
-    let [min, max] = [min, max].map(|point| Vec3::from_array(point.map(|value| value as f32 * 0.0005)));
-    mesh.final_aabb = Some(Aabb::from_min_max(min, max).into());
-    mesh
 }
 
 /// 参数立方体改用作者三角源后，仍保留Bevy Cuboid六个面的原UV0朝向；不改变已编辑网格的历史UV0。
@@ -283,7 +227,8 @@ mod tests {
     use avian3d::prelude::*;
     use bevy::ecs::system::RunSystemOnce;
     use bevy::mesh::VertexAttributeValues;
-    use feathrise_scene_content::{SceneId, ScenePlacementRecord, MeshFace};
+    use feathrise_scene_content::{EDITABLE_CUBOID_TRIANGLES, SceneId, ScenePlacementRecord, MeshFace};
+    use feathrise_scene_content::mesh::{ATTRIBUTE_AUTHORING_WIRE, editable_mesh_mesh};
 
     fn record(target: ScenePlacementAssetTarget) -> ScenePlacementRecord {
         serde_json::from_value(serde_json::json!({
@@ -517,36 +462,6 @@ mod tests {
         assert_eq!(assert_only_face_boundary_edges(split, split_mesh).len(), 18, "显式拆为作者三角面后，对角线才成为真边");
         assert_eq!(world.resource::<BuiltinPrimitiveCache>().meshes.len(), 2);
         assert_eq!(world.resource::<BuiltinPrimitiveCache>().materials.len(), 1);
-    }
-
-    #[test]
-    fn authoring_wire_layout_stays_distinct_from_plain_uv1_meshes_with_or_without_colors() {
-        let geometry = ScenePlacementAssetTarget::DEFAULT_CUBOID.editable_geometry().unwrap();
-        for with_colors in [false, true] {
-            let mut authoring = editable_mesh_mesh(geometry.clone());
-            if with_colors {
-                authoring.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0_f32; 4]; 36]);
-            } // 幽灵可额外带原顶点颜色，仍需与相同标准属性集合的普通网格隔离。
-            let VertexAttributeValues::Float32(marker) = authoring.attribute(ATTRIBUTE_AUTHORING_WIRE).unwrap() else { panic!("布局标记必须是单精度标量") };
-            assert_eq!(marker.as_slice(), &[0.0; 36]);
-            let mut plain = authoring.clone();
-            plain.remove_attribute(ATTRIBUTE_AUTHORING_WIRE).unwrap();
-            let mut layouts = bevy::mesh::MeshVertexBufferLayouts::default();
-            let authoring_layout = authoring.get_mesh_vertex_buffer_layout(&mut layouts);
-            let plain_layout = plain.get_mesh_vertex_buffer_layout(&mut layouts);
-            assert!(authoring_layout.0.contains(ATTRIBUTE_AUTHORING_WIRE));
-            assert!(!plain_layout.0.contains(ATTRIBUTE_AUTHORING_WIRE));
-            let mut inputs = vec![Mesh::ATTRIBUTE_POSITION.at_shader_location(0), Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
-                Mesh::ATTRIBUTE_UV_0.at_shader_location(2), Mesh::ATTRIBUTE_UV_1.at_shader_location(3)];
-            if with_colors { inputs.push(Mesh::ATTRIBUTE_COLOR.at_shader_location(4)); }
-            let authoring_pipeline_layout = authoring_layout.0.get_layout(&inputs).unwrap();
-            let plain_pipeline_layout = plain_layout.0.get_layout(&inputs).unwrap();
-            assert_eq!(authoring_pipeline_layout.attributes, plain_pipeline_layout.attributes, "原属性偏移和Shader输入必须保留");
-            assert_eq!(authoring_pipeline_layout.array_stride, plain_pipeline_layout.array_stride + 4);
-            assert_eq!(authoring_pipeline_layout.array_stride, if with_colors { 60 } else { 44 });
-            assert_ne!(authoring_pipeline_layout, plain_pipeline_layout,
-                "Bevy会按最终VertexBufferLayout去重，不能仅靠未被Shader读取的属性ID隔离多重绘制批次");
-        }
     }
 
     #[test]

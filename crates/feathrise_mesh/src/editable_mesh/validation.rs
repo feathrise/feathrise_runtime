@@ -1,7 +1,7 @@
 //! 构造或解码时验证拓扑、坐标和实际三角。相交的表面仍按原索引独立编辑。
 
-use super::{EDITABLE_CUBOID_EDGES, MeshFace, spatial::TriangleIndex, triangulation::visit_face_triangles};
-use bevy::math::{DVec3, Vec3};
+use super::{EDITABLE_CUBOID_EDGES, MeshFace, author_position, spatial::TriangleIndex, triangulation::visit_face_triangles};
+use bevy_math::{DVec3, Vec3};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
@@ -42,7 +42,7 @@ fn point_coordinates(point: [i32; 3]) -> Result<(DVec3, Vec3), String> {
     if point.iter().any(|value| !(-20_000_000..=20_000_000).contains(value)) {
         return Err("可编辑网格顶点必须位于本地各轴±10000米范围内".into());
     }
-    Ok((DVec3::from_array(point.map(f64::from)), Vec3::from_array(point.map(|v| v as f32 * 0.0005))))
+    Ok((DVec3::from_array(point.map(f64::from)), author_position(point)))
 }
 
 fn validate_triangle(triangle: [usize; 3], points: &[DVec3], render_points: &[Vec3]) -> Result<(), String> {
@@ -62,7 +62,7 @@ fn validate_triangle(triangle: [usize; 3], points: &[DVec3], render_points: &[Ve
 const DUPLICATE_POINT: &str = "可编辑网格顶点重合或在当前坐标精度下塌缩";
 
 /// 固定八点配方在场景校验时直接使用栈数组，无需为每个对象重建邻接和拾取索引。
-pub(crate) fn validate_cuboid(vertices: &[[i32; 3]; 8]) -> Result<(), String> {
+pub fn validate_cuboid(vertices: &[[i32; 3]; 8]) -> Result<(), String> {
     let mut points = [DVec3::ZERO; 8];
     let mut render_points = [Vec3::ZERO; 8];
     for (i, &point) in vertices.iter().enumerate() {

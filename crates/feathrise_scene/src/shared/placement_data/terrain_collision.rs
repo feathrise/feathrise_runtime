@@ -452,6 +452,20 @@ enum CaptureStep {
     Invalidated,
 }
 
+// 首次登记和后续每个分帧切片都要复验。原句柄可能在两帧之间换成变形网格或交给渲染世界。
+fn collision_source(mesh: &Mesh) -> Result<(&[[f32; 3]], &Indices), String> {
+    if mesh.primitive_topology() != PrimitiveTopology::TriangleList
+        || feathrise_scene_content::mesh::has_skin_or_morph_targets(mesh)
+            .map_err(|_| "三维地形网格顶点属性无法读取")?
+    {
+        return Err("三维地形只接受静态三角网格".into());
+    }
+    let positions = mesh.try_attribute(Mesh::ATTRIBUTE_POSITION).ok()
+        .and_then(VertexAttributeValues::as_float3).ok_or("三维地形位置属性无效")?;
+    let indices = mesh.try_indices().map_err(|_| "三维地形缺少索引")?;
+    Ok((positions, indices))
+}
+
 fn capture_step(
     capture: &mut Capture,
     meshes: &Assets<Mesh>,
@@ -467,12 +481,7 @@ fn capture_step(
             let mesh = meshes
                 .get(&current.handle)
                 .ok_or("三维地形网格在捕获期间被移除")?;
-            let Some(VertexAttributeValues::Float32x3(positions)) =
-                mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-            else {
-                return Err("三维地形缺少三维位置属性".into());
-            };
-            let indices = mesh.indices().ok_or("三维地形必须包含三角索引")?;
+            let (positions, indices) = collision_source(mesh)?;
             if positions.len() != current.vertex_count || indices.len() != current.index_count {
                 return Err("三维地形网格在捕获期间换代".into());
             }
@@ -542,18 +551,8 @@ fn capture_step(
                 capture.nodes -= 1;
                 return Ok(CaptureStep::Pending);
             };
-            if mesh.primitive_topology() != PrimitiveTopology::TriangleList
-                || mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
-                || mesh.has_morph_targets()
-            {
-                return Err("三维地形只接受静态三角网格".into());
-            }
-            let Some(VertexAttributeValues::Float32x3(positions)) =
-                mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-            else {
-                return Err("三维地形位置属性无效".into());
-            };
-            let count = mesh.indices().ok_or("三维地形缺少索引")?.len();
+            let (positions, indices) = collision_source(mesh)?;
+            let count = indices.len();
             if count == 0 || !count.is_multiple_of(3) {
                 return Err("三维地形索引不是非空三角列表".into());
             }

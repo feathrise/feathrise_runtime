@@ -66,7 +66,7 @@ fn append_meshes<'a>(
             return Err("三维地形Mesh与已采用碰撞不属于同一代".into());
         }
         let mesh = meshes.get(handle).ok_or("三维地形源Mesh尚未加载")?;
-        if mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX) || mesh.has_morph_targets() {
+        if feathrise_mesh::has_skin_or_morph_targets(mesh).map_err(|_| "三维地形光追源网格属性无法读取")? {
             return Err("三维地形光追只接受静态网格".into());
         }
         let (vertices, triangles) = super::validate_source_mesh(mesh, false)?;
@@ -202,6 +202,23 @@ mod tests {
         assert_eq!(candidates[1].entity, near);
         assert_eq!(candidates[2].entity, far);
         assert_eq!(candidates[3].entity, glb);
+
+        // 已登记的同一句柄换代后，不能仅凭之前的碰撞来源继续加入静态光追。
+        candidates.truncate(1);
+        for (extracted, reason) in [(false, "只接受静态网格"), (true, "属性无法读取")] {
+            let mut source = meshes.get_mut(&sources[2].1).unwrap();
+            if extracted {
+                source.take_gpu_data().unwrap();
+            } else {
+                let count = source.count_vertices();
+                source.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1., 0., 0., 0.]; count]);
+            }
+            drop(source);
+            let error = append_meshes(&mut candidates, sources[2..].iter(), &query, &meshes,
+                &mut MeshRevisionRegistry::default()).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(candidates.len(), 1);
+        }
     }
 
     #[test]

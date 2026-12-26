@@ -11,9 +11,7 @@ pub fn build_static_mesh_lods(source: Mesh) -> Result<Vec<StaticMeshLod>, String
 /// 分块共边必须显式锁定全部边点；meshopt的LockBorder本身仍允许某些属性接缝共线点合并。
 pub(super) fn build_with_locks(source: Mesh, locked: Option<&[bool]>) -> Result<Vec<StaticMeshLod>, String> {
     if source.primitive_topology() != PrimitiveTopology::TriangleList
-        || source.try_contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX).unwrap_or(true)
-        || source.try_contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT).unwrap_or(true)
-        || source.try_has_morph_targets().unwrap_or(true)
+        || feathrise_mesh::has_skin_or_morph_targets(&source).unwrap_or(true)
     {
         return Err("普通网格LOD仅支持无骨骼、无形态目标的静态三角网格".to_owned());
     }

@@ -109,3 +109,11 @@ match app.run() {
 ```
 
 运行时插件复用宿主已安装的 Avian 物理和 Hanabi 粒子插件，需要时安装 SDK 的默认组合。自定义物理组合用于场景热重载时，应保留对 `ColliderCachePlugin` 的禁用，避免用旧碰撞形状替代重新加载的模型。此入口的主窗口呈现模式由宿主管理。编辑器管理的预览进程继续使用 `run(project, plugin)`，由它处理启动参数和窗口交接。
+
+### 生成网格和检查蒙皮属性
+
+当前源码可用 `use feathrise_runtime::mesh;` 导入网格工具，无需注册场景插件。使用发行版时，请先确认所用版本提供这个模块。处理 GLB 时，工程需自行加载文件，从 `Assets<Mesh>` 取得网格，并按需装配材质、骨架和场景实例。
+
+- 用 `mesh::EditableMeshGeometry::from_plane_size_mm([2000, 1000])?` 创建 2 米 × 1 米的平面。将返回值传给 `mesh::editable_mesh_mesh(geometry)` 可生成 Bevy `Mesh`。只需三角形数据时，`mesh::expand_triangles(&geometry)` 返回米制位置、法线和包围盒，可调用结果的 `indices()` 取得顺序索引。
+- `mesh::has_complete_skinning_attributes(&mesh)` 检查关节索引和权重是否同时存在，骨架绑定需另行核对。`mesh::has_any_skinning_attribute(&mesh)` 在任一属性存在时即返回 `Ok(true)`。
+- 静态 LOD 和三维地形碰撞还要排除形态目标。仅在 `mesh::has_skin_or_morph_targets(&mesh)` 返回 `Ok(false)` 时继续检查三角形拓扑等条件。三个属性检查都返回 `Result<bool, MeshAccessError>`。CPU 数据已移交渲染端时，读取错误不能当作属性缺失。

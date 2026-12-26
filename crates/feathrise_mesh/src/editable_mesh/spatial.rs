@@ -1,6 +1,6 @@
 //! 作者网格的局部三角包围层级。面拾取与遮挡使用同一组实际三角，允许表面相交。
 
-use bevy::math::DVec3;
+use bevy_math::DVec3;
 use std::ops::Range;
 
 const LEAF_TRIANGLES: usize = 8;

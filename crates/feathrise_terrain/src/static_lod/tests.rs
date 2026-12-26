@@ -63,13 +63,24 @@ fn static_lods_reduce_triangles_and_vertices_without_losing_attributes_or_windin
 
 #[test]
 fn skin_morph_and_nontriangle_geometry_keep_their_original_backend() {
-    let mut skin = grid();
-    skin.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1.0, 0.0, 0.0, 0.0]; 289]);
-    assert!(build_static_mesh_lods(skin).is_err());
-    let mut morph = grid();
-    morph.set_morph_targets(Vec::new());
-    assert!(build_static_mesh_lods(morph).is_err());
-    assert!(build_static_mesh_lods(Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default())).is_err());
+    // 已经开始的捕获、重新捕获和直接减面都必须拒绝已失效的静态源。
+    let check_change = |change: fn(&mut Mesh)| {
+        let mut mesh = grid();
+        let mut capture = StaticMeshCapture::new(&mesh).unwrap();
+        assert!(!capture.step(&mesh, 256).unwrap());
+        change(&mut mesh);
+        assert!(capture.step(&mesh, 256).is_err());
+        assert!(StaticMeshCapture::new(&mesh).is_err());
+        assert!(build_static_mesh_lods(mesh).is_err());
+    };
+    check_change(|mesh| {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1., 0., 0., 0.]; mesh.count_vertices()]);
+    });
+    check_change(|mesh| { mesh.set_morph_targets(Vec::new()); });
+    check_change(|mesh| { mesh.take_gpu_data().unwrap(); });
+    let lines = Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default());
+    assert!(StaticMeshCapture::new(&lines).is_err());
+    assert!(build_static_mesh_lods(lines).is_err());
 }
 
 #[test]

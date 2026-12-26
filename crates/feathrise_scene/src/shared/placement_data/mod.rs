@@ -16,7 +16,7 @@ pub use motion::{
     CinematicMotionMaterialOwner, ScenePlacementMotionSample, active_scene_motion_clips,
     sample_placement_clip, sample_scene_placement_clip,
 };
-pub use builtin::{ATTRIBUTE_AUTHORING_WIRE, BuiltinVisualPrepared, builtin_placement_visual_ready, editable_cuboid_mesh, editable_mesh_mesh, spawn_builtin_placement_visual, set_builtin_collision_layer, set_builtin_placement_collision_enabled, set_builtin_placement_collision_enabled_world, set_builtin_placement_batch_enabled, set_builtin_placement_batch_enabled_world};
+pub use builtin::{BuiltinVisualPrepared, builtin_placement_visual_ready, spawn_builtin_placement_visual, set_builtin_collision_layer, set_builtin_placement_collision_enabled, set_builtin_placement_collision_enabled_world, set_builtin_placement_batch_enabled, set_builtin_placement_batch_enabled_world};
 mod resources; // 热更新脏状态、候选事务与公开诊断。
 #[cfg(feature = "runtime_test_support")]
 pub(crate) mod runtime_test_support; // 下游回归只构造真实共享门，不放宽生产候选生命周期入口。
@@ -104,13 +104,6 @@ pub fn building_placement_collision(
         )), // 每个真实可见网格独立生成Trimesh，模型门洞和空腔按拓扑保留。
     ))
 }
-
-/// 判断一个直接primitive网格是否声明了Bevy蒙皮管线所需的联合索引和权重属性。
-pub fn direct_primitive_requires_skinning(mesh: &Mesh) -> bool {
-    // 预览与正式摆放必须复用同一判定，避免渲染布局分歧。
-    mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX) // 关节索引会使PBR管线选择蒙皮顶点输入。
-        && mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT) // 两项齐全时还必须有SkinnedMesh骨骼绑定，不能裸生成Mesh3d。
-} // 常数次属性表查询，不读取或复制任意规模的顶点数组。
 
 /// 为所有玩法场景安装显式实例JSON热更新。
 #[derive(Default)]

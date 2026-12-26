@@ -9,6 +9,7 @@ use bevy::{
     world_serialization::{WorldInstance, WorldInstanceSpawner},
 };
 use feathrise_scene_content::gltf_source::EmbeddedNodeIndex;
+use feathrise_scene_content::mesh::has_complete_skinning_attributes;
 use std::sync::Weak;
 
 type ResultPlan = Result<Arc<Plan>, String>;
@@ -72,8 +73,7 @@ impl AssetsAndNodes<'_, '_> {
             let joints = targets.iter().map(resolve).collect::<Result<Vec<_>, _>>()?;
             let mesh = self.meshes.get(&piece.mesh.0).ok_or("防具网格未就绪")?;
             let poses = self.poses.get(&piece.bindposes).ok_or("防具逆绑定矩阵未就绪")?;
-            if poses.len() != joints.len() || !mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
-                || !mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT) {
+            if poses.len() != joints.len() || !has_complete_skinning_attributes(mesh).unwrap_or(false) {
                 return Err(format!("防具 {} 的蒙皮属性或逆绑定矩阵不完整", piece.name));
             }
             // Bevy 动态蒙皮包围盒已在加载线程按非零权重收集槽位，无需在帧内遍历顶点。

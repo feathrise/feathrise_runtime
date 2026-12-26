@@ -2,9 +2,11 @@
 
 use bevy::asset::{DependencyLoadState, LoadState, RecursiveDependencyLoadState};
 use bevy::prelude::*;
-use feathrise_scene_content::{SceneMeshMaterials, ScenePlacementAssetTarget, ScenePlacementRecord};
+use feathrise_scene_content::{
+    SceneMeshMaterials, ScenePlacementAssetTarget, ScenePlacementRecord, mesh::has_complete_skinning_attributes,
+};
 
-use super::{ScenePlacementPrimitiveVisual, direct_primitive_requires_skinning};
+use super::ScenePlacementPrimitiveVisual;
 
 #[derive(Debug)]
 pub(super) struct PendingPlacementPrimitive {
@@ -138,7 +140,8 @@ pub(super) fn check_primitive(
     meshes: &Assets<Mesh>, id: &str, mesh: u32, primitive: u32, asset: &PendingPlacementPrimitive,
 ) -> Result<(), String> {
     let primitive_mesh = meshes.get(&asset.mesh).ok_or("显式摆放的primitive网格尚未进入主世界Assets")?;
-    if direct_primitive_requires_skinning(primitive_mesh) {
+    if has_complete_skinning_attributes(primitive_mesh)
+        .map_err(|_| format!("显式摆放记录{id}的Mesh{mesh}/Primitive{primitive}顶点属性无法读取"))? {
         return Err(format!("显式摆放记录{id}的Mesh{mesh}/Primitive{primitive}是蒙皮网格；请改用完整Scene0"));
     }
     Ok(())

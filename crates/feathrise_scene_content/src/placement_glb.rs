@@ -545,30 +545,17 @@ fn append_builtin(
     target: &ScenePlacementAssetTarget,
 ) -> Result<usize, String> {
     let geometry = target.editable_geometry().ok_or("内置几何无效")?;
-    let positions: Vec<_> = geometry.vertices().iter()
-        .map(|point| Vec3::from_array(point.map(|value| value as f32 * 0.0005))).collect();
-    let mut triangles = Vec::new();
-    let mut normals = Vec::new();
-    let mut min = Vec3::splat(f32::INFINITY);
-    let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for triangle in geometry.triangles() {
-        let [a, b, c] = triangle.map(|i| positions[i]);
-        let normal = (b - a).cross(c - a).normalize_or_zero();
-        for position in [a, b, c] {
-            triangles.push(position.to_array());
-            normals.push(normal.to_array());
-            min = min.min(position);
-            max = max.max(position);
-        }
-    }
-    let position = append_accessor(document, bin, triangles.len(), "VEC3", 5126, 34962,
-        triangles.iter().flatten().flat_map(|value| value.to_le_bytes()))?;
-    document["accessors"][position]["min"] = json!(min.to_array());
-    document["accessors"][position]["max"] = json!(max.to_array());
-    let normal = append_accessor(document, bin, normals.len(), "VEC3", 5126, 34962,
-        normals.iter().flatten().flat_map(|value| value.to_le_bytes()))?;
-    let indices = append_accessor(document, bin, triangles.len(), "SCALAR", 5125, 34963,
-        (0..triangles.len() as u32).flat_map(u32::to_le_bytes))?;
+    // 与显示网格共用面角顺序和逐三角法线。作者线框和预览 UV 只在构造 Bevy 网格时生成。
+    let surface = crate::mesh::expand_triangles(&geometry);
+    let count = surface.positions.len();
+    let position = append_accessor(document, bin, count, "VEC3", 5126, 34962,
+        surface.positions.iter().flatten().flat_map(|value| value.to_le_bytes()))?;
+    document["accessors"][position]["min"] = json!(surface.min);
+    document["accessors"][position]["max"] = json!(surface.max);
+    let normal = append_accessor(document, bin, count, "VEC3", 5126, 34962,
+        surface.normals.iter().flatten().flat_map(|value| value.to_le_bytes()))?;
+    let indices = append_accessor(document, bin, count, "SCALAR", 5125, 34963,
+        surface.indices().flat_map(u32::to_le_bytes))?;
     let material = append_builtin_material(document, target)?;
     push(document, "meshes", json!({"primitives": [{
         "attributes": {"POSITION": position, "NORMAL": normal}, "indices": indices,
@@ -732,10 +719,33 @@ mod tests {
         })).unwrap()
     }
 
+    // 直接解码保存的 BIN，避免仅验证 extras 配方而漏掉实际可见网格的错误。
+    fn assert_saved_mesh_matches_preview(bytes: &[u8], target: &ScenePlacementAssetTarget) {
+        use bevy::{camera::primitives::{Aabb, MeshAabb}, gltf::gltf, mesh::{Indices, Mesh}};
+
+        let preview = crate::mesh::editable_mesh_mesh(target.editable_geometry().unwrap());
+        let file = gltf::Gltf::from_slice(bytes).unwrap();
+        let mesh = file.nodes().find_map(|node| node.mesh()).unwrap();
+        let primitive = mesh.primitives().next().unwrap();
+        assert_eq!(primitive.mode(), gltf::mesh::Mode::Triangles);
+        assert_eq!(primitive.attributes().count(), 2, "只保存位置和法线，排除预览 UV 和线框");
+        let reader = primitive.reader(|_| file.blob.as_deref());
+        let positions = preview.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
+        let normals = preview.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap().as_float3().unwrap();
+        assert_eq!(reader.read_positions().unwrap().collect::<Vec<_>>(), positions);
+        assert_eq!(reader.read_normals().unwrap().collect::<Vec<_>>(), normals);
+        assert_eq!(primitive.indices().unwrap().data_type(), gltf::accessor::DataType::U32);
+        let indices = reader.read_indices().unwrap().into_u32().collect();
+        assert_eq!(preview.indices(), Some(&Indices::U32(indices)));
+        let bounds = primitive.bounding_box();
+        assert_eq!(preview.get_aabb(), Some(Aabb::from_min_max(bounds.min.into(), bounds.max.into())));
+    }
+
     #[test]
     fn native_glb_bakes_mesh_and_restores_editable_cuboid_after_save() {
         let draft = dock();
         let bytes = write_scene_placements_glb(&draft, PATH, None).unwrap();
+        assert_saved_mesh_matches_preview(&bytes, &draft.placements[0].asset_target);
         let (gltf, bin) = read_chunks(&bytes).unwrap();
         assert_eq!(gltf["nodes"][1]["extras"][PLACEMENT_ID], "bank-floor");
         assert_eq!(gltf["nodes"][1]["extras"][COLLISION], true);
@@ -765,6 +775,7 @@ mod tests {
         ] {
             draft.placements[0].asset_target = target;
             let bytes = write_scene_placements_glb(&draft, PATH, None).unwrap();
+            assert_saved_mesh_matches_preview(&bytes, &draft.placements[0].asset_target);
             let reopened = read_scene_placements(&bytes, PATH).unwrap();
             assert_eq!(reopened.placements, draft.placements);
             assert_eq!(reopened.placements[0].asset_target.editable_geometry().unwrap(), geometry);
@@ -1167,6 +1178,7 @@ mod tests {
             color_srgb: [100, 150, 200], roughness_milli: 250, collision: true,
         };
         let bytes = write_scene_placements_glb(&draft, PATH, None).unwrap();
+        assert_saved_mesh_matches_preview(&bytes, &draft.placements[0].asset_target);
         let (document, _) = read_chunks(&bytes).unwrap();
         assert_eq!(document["materials"][0]["doubleSided"], true);
         assert_eq!(document["nodes"][1]["extras"][COLLISION], true);

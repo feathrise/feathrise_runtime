@@ -339,6 +339,48 @@ fn source_collision_batch_uses_only_the_proxies_its_lod_policy_requires() {
 }
 
 #[test]
+fn terrain_collision_rechecks_same_handle_between_capture_slices() {
+    let record: ScenePlacementRecord = serde_json::from_str(
+        r#"{"id":"patch","asset_path":"scenes/patch.glb","translation":[0,0,0],"yaw_degrees":0,"scale":[1,1,1],"terrain_patch":{}}"#,
+    ).unwrap();
+    for (extracted, expected) in [(false, "静态三角网格"), (true, "顶点属性无法读取")] {
+        let mut app = source_collision_app();
+        let world = app.world_mut();
+        let root = world.spawn((
+            ScenePlacementInstance::new(&SceneId("MAP-patch".into()), &record),
+            terrain_placement_collision(&record).unwrap(),
+            Transform::IDENTITY,
+        )).id();
+        // 位置和索引共约 150 KiB，首帧已复制部分索引，下一帧才会读完。
+        let plane = Plane3d::default().mesh().subdivisions(64).build();
+        let handle = world.resource_mut::<Assets<Mesh>>().add(plane);
+        world.spawn((Mesh3d(handle.clone()), Transform::IDENTITY, ChildOf(root)));
+        app.update();
+        let runtime = app.world().resource::<TerrainCollisionRuntime>();
+        let current = runtime.capture.as_ref().unwrap().current.as_ref().unwrap();
+        assert_eq!(current.handle, handle);
+        assert!((1..current.index_count).contains(&current.mesh.indices.len()));
+
+        // 模拟变更事件抵达前的窗口，必须由原捕获的下一片自行发现，不能靠重启捕获兜底。
+        let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+        let mesh = meshes.get_mut_untracked(&handle).unwrap();
+        if extracted {
+            mesh.take_gpu_data().unwrap();
+        } else {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1., 0., 0., 0.]; mesh.count_vertices()]);
+        }
+        app.update();
+        let world = app.world();
+        let failure = world.get::<TerrainPatchColliderFailure>(root).unwrap();
+        assert!(failure.detail().contains(expected), "{}", failure.detail());
+        let runtime = world.resource::<TerrainCollisionRuntime>();
+        assert!(runtime.capture.is_none() && runtime.task.is_none());
+        assert!(world.get::<TerrainPatchColliderReady>(root).is_none());
+        assert!(world.get::<TerrainColliderProxy>(root).is_none());
+    }
+}
+
+#[test]
 fn dense_scene0_cooks_and_installs_exact_collision_across_frames() {
     // 527076点、1051250三角，加上多节点和多个子网格，覆盖原先拦截完整GLB的各项限制。
     const CELLS: u32 = 725;

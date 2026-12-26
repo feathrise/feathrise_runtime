@@ -1,0 +1,17 @@
+# 网格数据和算法只使用 Bevy 的数学、形状与网格库，独立工具无需装配场景。
+[package]
+name = "feathrise_mesh"
+version = "0.2.0"
+edition = "2024"
+description = "Validated editable geometry, mesh generation and skinning layout checks"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/feathrise/feathrise_runtime"
+
+[dependencies]
+bevy_math = { version = "=0.20.1", default-features = false, features = ["std"] }
+bevy_mesh = { version = "=0.20.1", features = ["morph"] }
+bevy_shape = "=0.20.1"
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

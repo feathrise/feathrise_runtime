@@ -24,23 +24,17 @@ pub struct StaticMeshCapture {
 }
 
 impl StaticMeshCapture {
-    pub fn new(source: &Mesh) -> Result<Self, String> {
-        drop(source.try_attributes().map_err(|error| error.to_string())?);
+    fn validate_source(source: &Mesh) -> Result<(), String> {
         if source.primitive_topology() != PrimitiveTopology::TriangleList
-            || source
-                .try_attribute_option(Mesh::ATTRIBUTE_JOINT_INDEX)
-                .ok()
-                .flatten()
-                .is_some()
-            || source
-                .try_attribute_option(Mesh::ATTRIBUTE_JOINT_WEIGHT)
-                .ok()
-                .flatten()
-                .is_some()
-            || source.try_has_morph_targets().unwrap_or(true)
+            || feathrise_mesh::has_skin_or_morph_targets(source).map_err(|error| error.to_string())?
         {
             return Err("通用网格LOD仅接受无骨骼、无形变的静态三角网格".into());
         }
+        Ok(())
+    }
+
+    pub fn new(source: &Mesh) -> Result<Self, String> {
+        Self::validate_source(source)?;
         let mut mesh = Mesh::new(source.primitive_topology(), source.asset_usage);
         mesh.enable_raytracing = source.enable_raytracing;
         mesh.final_aabb = source.final_aabb;
@@ -77,6 +71,8 @@ impl StaticMeshCapture {
     }
 
     pub fn step(&mut self, source: &Mesh, mut bytes: usize) -> Result<bool, String> {
+        // 捕获计划只包含首帧的属性，逐片复核才能发现同一句柄后来增加的蒙皮或形态目标。
+        Self::validate_source(source)?;
         while bytes >= 64 && self.attribute_cursor < self.attributes.len() {
             let capture = &mut self.attributes[self.attribute_cursor];
             let values = source

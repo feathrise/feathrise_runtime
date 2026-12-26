@@ -135,16 +135,20 @@ pub use shared::large_scene::{
     spawn_staged_water_surface, spawn_staged_water_warmup, spawn_water_surface,
     retire_water_cpu, stage_water_surface_assets, stage_water_surface_chunk, chunk_water_surfaces, validate_spline_water_build_budget,
 }; // 编辑器与动态场景共用湖、河、急流和瀑布的正式GPU水面实现，不复制预览Shader。
+// 保留旧调用路径，算法只有共享网格库中的一份实现。
+pub use feathrise_scene_content::mesh::{
+    ATTRIBUTE_AUTHORING_WIRE, direct_primitive_requires_skinning, editable_cuboid_mesh, editable_mesh_mesh,
+};
 pub use shared::placement_data::{
-    ATTRIBUTE_AUTHORING_WIRE, DeferredTerrainPreviewCollider, SceneDirectMeshAdvance, SceneDirectMeshBuilder, ScenePlacementInstance, ScenePlacementPrimitiveVisual,
-    BuiltinVisualPrepared, builtin_placement_visual_ready, editable_cuboid_mesh, editable_mesh_mesh, spawn_builtin_placement_visual, set_builtin_collision_layer, set_builtin_placement_collision_enabled, set_builtin_placement_collision_enabled_world, set_builtin_placement_batch_enabled, set_builtin_placement_batch_enabled_world,
+    DeferredTerrainPreviewCollider, SceneDirectMeshAdvance, SceneDirectMeshBuilder, ScenePlacementInstance, ScenePlacementPrimitiveVisual,
+    BuiltinVisualPrepared, builtin_placement_visual_ready, spawn_builtin_placement_visual, set_builtin_collision_layer, set_builtin_placement_collision_enabled, set_builtin_placement_collision_enabled_world, set_builtin_placement_batch_enabled, set_builtin_placement_batch_enabled_world,
     SceneMotionAction, SceneMotionCommand, SceneMotionDirection, SceneMotionFinished, SceneMotionMaterialOverrides, SceneMotionTriggerHit, SceneMotionTriggerTrace,
     CinematicMotionMaterialOwner, ScenePlacementMotionSample, active_scene_motion_clips,
     sample_placement_clip, sample_scene_placement_clip,
     ScenePlacementGateEpoch, ScenePlacementGateTicket, ScenePlacementRebuildRequest, ScenePlacementRuntimePhase, ScenePlacementRuntimeStatus,
     PlacementPendingInstance, TerrainMeshUpload,
     TerrainPatchColliderFailure, TerrainPatchCollisionRequest, building_placement_collision,
-    direct_primitive_requires_skinning, terrain_placement_collision,
+    terrain_placement_collision,
 }; // F12与保存门以公开只读实例快照定位正式placement根，并复用直接primitive蒙皮安全门。
 pub use shared::portal_data::{ScenePortalRuntimePhase, ScenePortalRuntimeStatus}; // F3与F12读取数据驱动传送图阶段和失败原因。
 
