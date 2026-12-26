@@ -13,7 +13,7 @@ pub use feathrise_scene::character_animation;
 pub use feathrise_scene::wearables;
 pub use feathrise_scene_content::{humanoid, sockets, two_bone};
 /// 工具可以直接操作作者几何与网格布局，无需注册场景插件。
-pub use feathrise_scene_content::mesh;
+pub use feathrise_mesh as mesh;
 /// 角色控制器的真实播放通知，工程可直接用 MessageReader 读取。
 pub use feathrise_scene::character_animation::{AnimationEventMarker, AnimationEventNotification, AnimationEventPhase};
 /// 实时玩法、作者时间轴和宣传片固定帧导出共享的场景演出契约。

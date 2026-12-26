@@ -1,52 +1,16 @@
-//! 受检作者网格到显示和 GLB 面角数据的唯一转换，调用方负责后台调度和资产安装。
+//! 在共享面角数据上补齐 Bevy 显示属性，调用方负责后台调度和资产安装。
 
 use bevy_math::Vec3;
 use bevy_mesh::{Indices, Mesh, MeshVertexAttribute, PrimitiveTopology, VertexFormat};
 use bevy_shape::Aabb3d;
 
-use crate::{EditableMeshGeometry, author_position};
+use feathrise_mesh_core::{EditableMeshGeometry, expand_triangles};
 
 /// 声明UV1承载作者真实边编码；私有固定ID排在标准属性之后，不改变原属性偏移或正式Shader输入。
 /// 额外Float32使完整顶点步长增加4字节，避免与普通UV1网格共用源管线/多重绘制批次；无需逐实体提取标记。
 pub const ATTRIBUTE_AUTHORING_WIRE: MeshVertexAttribute = MeshVertexAttribute::new(
     "AuthoringWire", 0x4155_5448_5749_5245, VertexFormat::Float32,
 );
-
-/// GLB 与显示网格均按三角面角展开，同一个作者顶点在折角处可以有不同法线。
-pub struct ExpandedTriangles {
-    pub positions: Vec<[f32; 3]>,
-    pub normals: Vec<[f32; 3]>,
-    pub min: [f32; 3],
-    pub max: [f32; 3],
-}
-
-impl ExpandedTriangles {
-    /// 每个面角仅使用一次。GLB 可流式写入索引，只有 Bevy Mesh 需要持有数组。
-    pub fn indices(&self) -> std::ops::Range<u32> {
-        0..u32::try_from(self.positions.len()).expect("受检网格的面角数量在 u32 范围内")
-    }
-}
-
-/// 只生成两端共用的数据。写 GLB 时无需创建 Bevy Mesh 或计算编辑器线框。
-pub fn expand_triangles(geometry: &EditableMeshGeometry) -> ExpandedTriangles {
-    let vertices: Vec<_> = geometry.vertices().iter().copied().map(author_position).collect();
-    let count = geometry.triangles().len() * 3;
-    let mut positions = Vec::with_capacity(count);
-    let mut normals = Vec::with_capacity(count);
-    for triangle in geometry.triangles() {
-        let [a, b, c] = triangle.map(|index| vertices[index]);
-        let normal = (b - a).cross(c - a).normalize_or_zero().to_array();
-        positions.extend([a.to_array(), b.to_array(), c.to_array()]);
-        normals.extend([normal; 3]);
-    }
-    // 校验已排除孤立点，作者包围盒与展开后的顶点范围一致，无需再扫描面角。
-    let (min, max) = geometry.bounds_half_mm();
-    ExpandedTriangles {
-        positions, normals,
-        min: author_position(min).to_array(),
-        max: author_position(max).to_array(),
-    }
-}
 
 /// 正式显示与编辑幽灵共用十二三角及逐三角法线，非平面四边面不会假装成单一平面。
 /// 输入必须先通过目标validate；固定36顶点和36索引的构造预算与场景规模无关。

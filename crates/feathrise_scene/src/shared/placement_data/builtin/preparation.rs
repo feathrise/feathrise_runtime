@@ -2,7 +2,7 @@
 
 use super::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
-use feathrise_scene_content::mesh::{author_position, editable_mesh_mesh};
+use feathrise_mesh::{author_position, editable_mesh_mesh};
 
 // 延用旧作者容量内的固定小几何路径；超出该预算只在后台生成完整结果。
 const INLINE_TRIANGLES: usize = 124;

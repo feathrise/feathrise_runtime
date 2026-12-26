@@ -1,17 +1,14 @@
-# 网格数据和算法只使用 Bevy 的数学、形状与网格库，独立工具无需装配场景。
+# 将共享的作者几何转换为带 UV、线框和包围盒的 Bevy 显示网格。
 [package]
 name = "feathrise_mesh"
 version = "0.2.0"
 edition = "2024"
-description = "Validated editable geometry, mesh generation and skinning layout checks"
+description = "Bevy display meshes for validated editable geometry"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/feathrise/feathrise_runtime"
 
 [dependencies]
 bevy_math = { version = "=0.20.1", default-features = false, features = ["std"] }
-bevy_mesh = { version = "=0.20.1", features = ["morph"] }
+bevy_mesh = "=0.20.1"
 bevy_shape = "=0.20.1"
-serde = { workspace = true }
-
-[dev-dependencies]
-serde_json = { workspace = true }
+feathrise_mesh_core = { workspace = true }

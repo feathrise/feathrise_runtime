@@ -26,7 +26,7 @@ pub struct StaticMeshCapture {
 impl StaticMeshCapture {
     fn validate_source(source: &Mesh) -> Result<(), String> {
         if source.primitive_topology() != PrimitiveTopology::TriangleList
-            || feathrise_mesh::has_skin_or_morph_targets(source).map_err(|error| error.to_string())?
+            || feathrise_mesh_core::has_skin_or_morph_targets(source).map_err(|error| error.to_string())?
         {
             return Err("通用网格LOD仅接受无骨骼、无形变的静态三角网格".into());
         }

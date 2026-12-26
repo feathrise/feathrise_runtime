@@ -9,7 +9,7 @@ repository = "https://github.com/feathrise/feathrise_runtime"
 
 [dependencies]
 bevy = { workspace = true }
-feathrise_mesh = { workspace = true } # 静态 LOD 捕获和生成共用蒙皮属性检查。
+feathrise_mesh_core = { workspace = true } # 静态 LOD 捕获和生成共用蒙皮属性检查。
 bytemuck = { workspace = true }
 meshopt = { workspace = true }
 serde_json = { workspace = true }

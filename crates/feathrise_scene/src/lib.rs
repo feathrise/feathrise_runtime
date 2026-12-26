@@ -136,7 +136,7 @@ pub use shared::large_scene::{
     retire_water_cpu, stage_water_surface_assets, stage_water_surface_chunk, chunk_water_surfaces, validate_spline_water_build_budget,
 }; // 编辑器与动态场景共用湖、河、急流和瀑布的正式GPU水面实现，不复制预览Shader。
 // 保留旧调用路径，算法只有共享网格库中的一份实现。
-pub use feathrise_scene_content::mesh::{
+pub use feathrise_mesh::{
     ATTRIBUTE_AUTHORING_WIRE, direct_primitive_requires_skinning, editable_cuboid_mesh, editable_mesh_mesh,
 };
 pub use shared::placement_data::{

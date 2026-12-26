@@ -3467,6 +3467,15 @@ dependencies = [
  "bevy_math",
  "bevy_mesh",
  "bevy_shape",
+ "feathrise_mesh_core",
+]
+
+[[package]]
+name = "feathrise_mesh_core"
+version = "0.2.0"
+dependencies = [
+ "bevy_math",
+ "bevy_mesh",
  "serde",
  "serde_json",
 ]
@@ -3510,7 +3519,7 @@ dependencies = [
  "bevy_solari",
  "feathrise_atmosphere",
  "feathrise_environment",
- "feathrise_mesh",
+ "feathrise_mesh_core",
  "feathrise_scene",
  "feathrise_scene_core",
  "feathrise_settings",
@@ -3537,6 +3546,7 @@ dependencies = [
  "feathrise_fsr3",
  "feathrise_fsr3_frame_generation",
  "feathrise_grounding",
+ "feathrise_mesh",
  "feathrise_portal",
  "feathrise_project_rules",
  "feathrise_raytracing",
@@ -3573,6 +3583,7 @@ dependencies = [
  "feathrise_billboard_text",
  "feathrise_environment",
  "feathrise_grounding",
+ "feathrise_mesh",
  "feathrise_portal",
  "feathrise_scene_content",
  "feathrise_scene_core",
@@ -3592,6 +3603,7 @@ version = "0.2.0"
 dependencies = [
  "bevy",
  "feathrise_mesh",
+ "feathrise_mesh_core",
  "serde",
  "serde_json",
  "sha2",
@@ -3633,7 +3645,7 @@ version = "0.2.0"
 dependencies = [
  "bevy",
  "bytemuck",
- "feathrise_mesh",
+ "feathrise_mesh_core",
  "meshopt",
  "serde",
  "serde_json",

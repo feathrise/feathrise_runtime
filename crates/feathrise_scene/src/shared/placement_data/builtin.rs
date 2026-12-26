@@ -228,7 +228,7 @@ mod tests {
     use bevy::ecs::system::RunSystemOnce;
     use bevy::mesh::VertexAttributeValues;
     use feathrise_scene_content::{EDITABLE_CUBOID_TRIANGLES, SceneId, ScenePlacementRecord, MeshFace};
-    use feathrise_scene_content::mesh::{ATTRIBUTE_AUTHORING_WIRE, editable_mesh_mesh};
+    use feathrise_mesh::{ATTRIBUTE_AUTHORING_WIRE, editable_mesh_mesh};
 
     fn record(target: ScenePlacementAssetTarget) -> ScenePlacementRecord {
         serde_json::from_value(serde_json::json!({

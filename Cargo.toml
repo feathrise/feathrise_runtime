@@ -29,6 +29,7 @@ feathrise_ui_widgets = { version = "0.2.0", path = "crates/feathrise_ui_widgets"
 raw-window-handle = "=0.6.2"
 wgpu-hal = { version = "=30.0.1", features = ["vulkan"] }
 feathrise_scene = { version = "0.2.0", path = "crates/feathrise_scene", features = ["author_view"] }
+feathrise_mesh = { workspace = true }
 feathrise_scene_content = { version = "0.2.0", path = "crates/feathrise_scene_content" }
 feathrise_portal = { version = "0.2.0", path = "crates/feathrise_portal" }
 feathrise_settings = { version = "0.2.0", path = "crates/feathrise_settings" }
@@ -139,7 +140,8 @@ feathrise_runtime_manifest = { version = "=0.2.0", path = "crates/feathrise_runt
 feathrise_frame_generation_ui = { version = "0.2.0", path = "crates/feathrise_frame_generation_ui" } # SDK无关世界UI分离与透明捕获。
 feathrise_fsr3_frame_generation = { version = "0.2.0", path = "crates/feathrise_fsr3_frame_generation" } # Windows Vulkan FidelityFX FSR 3.1固定2×帧生成运行时。
 feathrise_fsr3 = { version = "0.2.0", path = "crates/feathrise_fsr3" } # Vulkan FSR 3时间域超分隔离RenderApp运行时。
-feathrise_mesh = { version = "0.2.0", path = "crates/feathrise_mesh" } # 受检几何、三角展开与蒙皮属性检查。
+feathrise_mesh_core = { version = "0.2.0", path = "crates/feathrise_mesh_core" } # 受检几何、三角展开与蒙皮属性检查。
+feathrise_mesh = { version = "0.2.0", path = "crates/feathrise_mesh" } # 只有输出 Bevy Mesh 的调用方依赖显示生成。
 feathrise_scene_content = { version = "0.2.0", path = "crates/feathrise_scene_content" } # 数据驱动场景清单、私有场景文件与传送图公共资产契约。
 feathrise_terrain = { version = "0.2.0", path = "crates/feathrise_terrain" } # 动态场景GLB拓扑、内存高度场与白模编码共享纯算法。
 

@@ -112,7 +112,7 @@ match app.run() {
 
 ### 生成网格和检查蒙皮属性
 
-当前源码可用 `use feathrise_runtime::mesh;` 导入网格工具，无需注册场景插件。使用发行版时，请先确认所用版本提供这个模块。处理 GLB 时，工程需自行加载文件，从 `Assets<Mesh>` 取得网格，并按需装配材质、骨架和场景实例。
+当前源码可用 `use feathrise_runtime::mesh;` 导入网格工具，无需注册场景插件。直接接入子包时，几何校验、面角展开和蒙皮检查只需 `feathrise_mesh_core`。需要生成 Bevy `Mesh` 时使用 `feathrise_mesh`，它也导出同一套基础接口。使用发行版时，请先确认所用版本提供相应模块或子包。处理 GLB 时，工程需自行加载文件，从 `Assets<Mesh>` 取得网格，并按需装配材质、骨架和场景实例。
 
 - 用 `mesh::EditableMeshGeometry::from_plane_size_mm([2000, 1000])?` 创建 2 米 × 1 米的平面。将返回值传给 `mesh::editable_mesh_mesh(geometry)` 可生成 Bevy `Mesh`。只需三角形数据时，`mesh::expand_triangles(&geometry)` 返回米制位置、法线和包围盒，可调用结果的 `indices()` 取得顺序索引。
 - `mesh::has_complete_skinning_attributes(&mesh)` 检查关节索引和权重是否同时存在，骨架绑定需另行核对。`mesh::has_any_skinning_attribute(&mesh)` 在任一属性存在时即返回 `Ok(true)`。

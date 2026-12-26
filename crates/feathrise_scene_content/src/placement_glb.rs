@@ -723,7 +723,7 @@ mod tests {
     fn assert_saved_mesh_matches_preview(bytes: &[u8], target: &ScenePlacementAssetTarget) {
         use bevy::{camera::primitives::{Aabb, MeshAabb}, gltf::gltf, mesh::{Indices, Mesh}};
 
-        let preview = crate::mesh::editable_mesh_mesh(target.editable_geometry().unwrap());
+        let preview = feathrise_mesh::editable_mesh_mesh(target.editable_geometry().unwrap());
         let file = gltf::Gltf::from_slice(bytes).unwrap();
         let mesh = file.nodes().find_map(|node| node.mesh()).unwrap();
         let primitive = mesh.primitives().next().unwrap();

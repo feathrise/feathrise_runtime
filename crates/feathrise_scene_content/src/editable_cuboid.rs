@@ -6,7 +6,7 @@ impl ScenePlacementAssetTarget {
     /// 返回固定八顶点的本地半毫米坐标；参数立方体直接±全毫米尺寸，无中心漂移或奇数丢精度。
     pub fn editable_vertices_half_mm(&self) -> Option<[[i32; 3]; 8]> {
         match self {
-            Self::Cuboid { size_mm, .. } => feathrise_mesh::cuboid_vertices_half_mm(*size_mm),
+            Self::Cuboid { size_mm, .. } => crate::mesh::cuboid_vertices_half_mm(*size_mm),
             Self::EditableCuboid { vertices_half_mm, .. } => Some(*vertices_half_mm),
             _ => None,
         }

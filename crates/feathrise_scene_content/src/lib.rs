@@ -1,7 +1,7 @@
 //! 数据驱动场景内容公共入口。
 //!
 //! 资源定义、摆放 GLB 编解码、作者文件事务和加载器注册按模块分工。
-//! 网格算法由 feathrise_mesh 提供，纯计算入口无需安装 SceneContentPlugin。
+//! 网格数据与校验由 feathrise_mesh_core 提供，纯计算入口无需安装 SceneContentPlugin。
 
 mod assets; // 场景目录、单图清单、传送图和摆放实例资产。
 mod author_layer_settings; // 地表与静水共用逐层参与、锁定及会话预览协议。
@@ -102,7 +102,7 @@ pub use constants::*; // 编辑器创建目录时复用稳定文件名。
 pub use courtyard_presets::*; // F12 印章和场景运行时共享稳定组合目录身份。
 pub use distribution::*; // 编辑器预览与动态场景运行时不得产生不同布局。
 pub use placement_transform::*; // 作者工具与正式候选共享实例数量和变换校验边界。
-pub use feathrise_mesh as mesh;
+pub use feathrise_mesh_core as mesh;
 // 既有场景文件和调用方继续使用原类型路径，避免重复定义拓扑与序列化格式。
 pub use mesh::{
     EDITABLE_CUBOID_EDGES, EDITABLE_CUBOID_FACES, EDITABLE_CUBOID_TRIANGLES,

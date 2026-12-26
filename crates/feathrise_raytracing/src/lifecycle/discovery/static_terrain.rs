@@ -66,7 +66,7 @@ fn append_meshes<'a>(
             return Err("三维地形Mesh与已采用碰撞不属于同一代".into());
         }
         let mesh = meshes.get(handle).ok_or("三维地形源Mesh尚未加载")?;
-        if feathrise_mesh::has_skin_or_morph_targets(mesh).map_err(|_| "三维地形光追源网格属性无法读取")? {
+        if feathrise_mesh_core::has_skin_or_morph_targets(mesh).map_err(|_| "三维地形光追源网格属性无法读取")? {
             return Err("三维地形光追只接受静态网格".into());
         }
         let (vertices, triangles) = super::validate_source_mesh(mesh, false)?;
