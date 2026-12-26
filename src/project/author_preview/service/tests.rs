@@ -28,6 +28,8 @@ fn app() -> Fixture {
             session: 7,
             revision: 1,
             kind: "fixture.preview".into(),
+            timeline_sequence: 0,
+            capture_floor: 0,
             error_sent: None,
             capture_pending: None,
             last_capture: Instant::now() - Duration::from_secs(1),
@@ -97,6 +99,100 @@ fn completed_screenshot_moves_pixels_and_current_execution_evidence() {
     );
     assert_eq!(packet.data["vfx_emitted"], 2);
     assert!(app.world().resource::<Peer>().capture_pending.is_none());
+}
+
+#[test]
+fn timeline_keeps_the_root_rejects_old_samples_and_expires_with_the_document() {
+    let (mut app, input, output, _done) = app();
+    ready(&mut app);
+    app.update();
+    let root = app.world().resource::<AuthorRuntimePreviewScene>().root;
+    let (entity, image, _) = screenshot(&mut app);
+    let control = |sequence: u64, cursor: f32| Packet {
+        project: "fixture".into(), session: 7, revision: 1, kind: "fixture.preview".into(),
+        message: "timeline".into(),
+        data: serde_json::json!({"sequence":sequence,"cursor":cursor,"playing":false}),
+    };
+    input.try_send(control(3, 0.375)).unwrap();
+    input.try_send(control(2, 1.)).unwrap();
+    app.update();
+    let clock = app.world().resource::<AuthorRuntimePreviewClock>();
+    assert_eq!((clock.sequence, clock.cursor, clock.playing), (3, 0.375, false));
+    assert_eq!(app.world().resource::<AuthorRuntimePreviewScene>().root, root);
+    app.world_mut().trigger(ScreenshotCaptured { entity, image });
+    assert!(output.try_recv().is_err(), "倒拖前的异步截图不得覆盖定位后的姿势");
+
+    input.try_send(Packet {kind: "foreign".into(), ..control(4, 1.)}).unwrap();
+    app.world_mut().resource_mut::<Peer>().last_capture = Instant::now() - Duration::from_secs(1);
+    app.update();
+    let (entity, image, _) = screenshot(&mut app);
+    app.world_mut().trigger(ScreenshotCaptured { entity, image });
+    let Output::Capture(packet, _) = output.try_recv().unwrap() else { panic!("缺少定位截图") };
+    assert_eq!(packet.data["timeline_sequence"], 3);
+    input.try_send(Packet {revision: 2, message: "preview".into(), ..control(5, 0.)}).unwrap();
+    input.try_send(control(6, 3.)).unwrap();
+    app.update();
+    assert!(!app.world().contains_resource::<AuthorRuntimePreviewClock>());
+}
+
+#[test]
+fn timeline_playback_does_not_starve_a_slower_gpu_and_clear_releases_the_clock() {
+    let (mut app, input, output, _done) = app();
+    ready(&mut app);
+    let tick = |sequence: u64| Packet {
+        project: "fixture".into(), session: 7, revision: 1, kind: "fixture.preview".into(),
+        message: "timeline".into(),
+        data: serde_json::json!({"sequence":sequence,"cursor":sequence as f32 / 10., "playing":true}),
+    };
+    input.try_send(tick(1)).unwrap();
+    app.update();
+    let (entity, image, _) = screenshot(&mut app);
+    input.try_send(tick(2)).unwrap();
+    input.try_send(tick(3)).unwrap();
+    app.update();
+    app.world_mut().trigger(ScreenshotCaptured { entity, image });
+    let Output::Capture(packet, _) = output.try_recv().unwrap() else { panic!("连续播放缺帧") };
+    assert_eq!(packet.data["timeline_sequence"], 1, "回读采用采集时的序号");
+    assert_eq!(app.world().resource::<AuthorRuntimePreviewClock>().sequence, 3);
+    input.try_send(Packet { revision: 2, message: "clear".into(), kind: String::new(), ..tick(4) }).unwrap();
+    app.update();
+    assert!(!app.world().contains_resource::<AuthorRuntimePreviewClock>());
+    assert!(!app.world().contains_resource::<AuthorRuntimePreviewScene>());
+}
+
+#[test]
+fn rewind_and_same_frame_resume_expire_earlier_screenshots() {
+    let (mut app, input, output, _done) = app();
+    ready(&mut app);
+    let tick = |sequence: u64, cursor: f32, playing: bool| Packet {
+        project: "fixture".into(), session: 7, revision: 1, kind: "fixture.preview".into(),
+        message: "timeline".into(),
+        data: serde_json::json!({"sequence":sequence,"cursor":cursor,"playing":playing}),
+    };
+    input.try_send(tick(1, 0.7, true)).unwrap();
+    for (first, second, floor) in [
+        (tick(2, 0.2, true), tick(3, 0.3, true), 2),
+        (tick(4, 0.4, false), tick(5, 0.4, true), 5),
+    ] {
+        app.world_mut().resource_mut::<Peer>().last_capture = Instant::now() - Duration::from_secs(1);
+        app.update();
+        let (entity, image, _) = screenshot(&mut app);
+        input.try_send(first).unwrap();
+        input.try_send(second).unwrap();
+        app.update();
+        assert_eq!(app.world().resource::<Peer>().capture_floor, floor);
+        app.world_mut().trigger(ScreenshotCaptured { entity, image });
+        assert!(output.try_recv().is_err());
+    }
+}
+
+#[test]
+fn only_the_sdk_can_stamp_a_timeline_sequence_on_a_capture() {
+    let domain = serde_json::json!({"elapsed":0.4,"timeline_sequence":5});
+    let unbound = capture_evidence(Some(&domain), None, 0).unwrap();
+    assert_eq!(unbound, serde_json::json!({"elapsed":0.4}));
+    let bound = capture_evidence(Some(&domain), None, 7).unwrap();
+    assert_eq!(bound["timeline_sequence"], 7);
 }
 
 #[test]
@@ -226,9 +322,13 @@ fn animation_and_skill_render_evidence_share_the_wire_budget() {
         "source":"real-animation-player-graph-and-animated-targets"
     });
     let domain = serde_json::json!({"initialized":true,"elapsed":999.5,"completed":false,
+        "root":u64::MAX,"playing":false,"animation_block":u64::MAX,"local_time":999.5,
+        "hit_active":true,"tip_samples":u64::MAX,"weapon_mount":"Socket_RightHand",
+        "weapon_request":"Socket_RightHand","trail_active":true,
         "vfx_emitted":u64::MAX,"vfx_render":{"root":u64::MAX,"ticket":u64::MAX,
             "frame":u32::MAX,"meshes":16}});
-    let combined = capture_evidence(Some(&domain), Some(animation)).unwrap();
+    let combined = capture_evidence(Some(&domain), Some(animation), u64::MAX).unwrap();
+    assert_eq!(combined["timeline_sequence"], u64::MAX);
     assert!(wire::evidence_within_budget(&combined));
     assert_eq!(combined["vfx_render"]["meshes"], 16);
     assert_eq!(combined["animation_probe"]["matched_targets"], 16);

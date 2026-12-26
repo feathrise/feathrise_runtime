@@ -3,7 +3,7 @@
 use super::*;
 use crate::character_animation::{
     AnimationEventPhase as Phase,
-    prepare::{events::{Edge, EventNode}, mixing::StateKey},
+    prepare::{events::{Edge, Track}, mixing::StateKey},
 };
 
 pub(super) fn install(app: &mut App) {
@@ -32,8 +32,9 @@ pub(super) struct Cursors {
     visible: Vec<(StateKey, AnimationNodeIndex)>,
 }
 
+/// 每个独立动作时钟一个游标，不能在角色之间共享。更换角色、播放器或剪辑时先 interrupt。
 #[derive(Default)]
-struct Cursor {
+pub struct Cursor {
     visible: bool,
     seconds: Option<f32>,
     window: Option<u64>,
@@ -41,11 +42,15 @@ struct Cursor {
     open: Vec<AnimationEventNotification>,
 }
 
-struct Source<'a> {
-    actor: Entity,
-    player: Entity,
-    layer: LayerKind,
-    node: &'a EventNode,
+/// 同一动作的全身与分区节点使用相同来源，只对实际采用的姿势取样一次。
+pub struct Source<'a> {
+    pub actor: Entity,
+    pub player: Entity,
+    pub layer: LayerKind,
+    pub state: &'a Arc<str>,
+    pub track: &'a Track,
+    pub window_id: Option<u64>,
+    pub looping: bool,
 }
 
 impl Cursors {
@@ -77,20 +82,31 @@ impl Cursors {
             let Some((seconds, window, advanced, running)) = sample else { continue; };
             // 暂停期间也会收到姿势回执。只有实际推进过的游标才有上次通知时间。
             // 从独立技能时钟交还状态时，仅恢复当前位置，不能把两个时钟的差值当成倒放。
-            let restart = cursor.window != window || cursor.looping != node.looping;
-            let recovered = advanced && (cursor.seconds.is_none() || (restart && window.is_none()));
-            if restart { cursor.interrupt(out); cursor.seconds = None; }
-            cursor.window = window;
-            cursor.looping = node.looping;
-            if advancing && running && seconds.is_finite() {
-                cursor.advance(&Source { actor, player, layer, node }, seconds.max(0.), recovered, out);
-            }
+            let source = Source { actor, player, layer, state: &node.state, track: &node.track,
+                window_id: window, looping: node.looping };
+            cursor.sample(&source, (advancing && running).then_some(seconds), advanced, out);
         }
     }
 }
 
 impl Cursor {
-    fn interrupt(&mut self, out: &mut MessageWriter<AnimationEventNotification>) {
+    /// 传入条块局部秒数（循环取余前）。暂停传 None；仅在恢复被遮罩的动作时置 advanced，
+    /// 以重建活动区间并跳过已经错失的单点。换条块自动结束旧区间并从零秒重新投递。
+    pub fn sample(&mut self, source: &Source, seconds: Option<f32>, advanced: bool,
+        out: &mut MessageWriter<AnimationEventNotification>) {
+        let restart = self.window != source.window_id || self.looping != source.looping;
+        let recovered = advanced && (self.seconds.is_none() || (restart && source.window_id.is_none()));
+        if restart { self.interrupt(out); }
+        self.window = source.window_id;
+        self.looping = source.looping;
+        if let Some(seconds) = seconds.filter(|s| s.is_finite()) {
+            self.advance(source, seconds.max(0.), recovered, out);
+        }
+    }
+
+    /// 离开动作窗口、切图或销毁角色时，恰好关闭一次所有已打开的通知。
+    pub fn interrupt(&mut self, out: &mut MessageWriter<AnimationEventNotification>) {
+        self.seconds = None;
         for mut event in self.open.drain(..) {
             event.phase = Phase::Interrupted;
             event.repetitions = 1;
@@ -101,12 +117,12 @@ impl Cursor {
     fn advance(&mut self, source: &Source, seconds: f32, recovered: bool, out: &mut MessageWriter<AnimationEventNotification>) {
         let old = self.seconds.replace(seconds);
         if old == Some(seconds) { return; }
-        let track = &source.node.track;
+        let track = source.track;
         let locate = |seconds: f32| {
-            let cycle = if source.node.looping && track.duration > 0. {
+            let cycle = if source.looping && track.duration > 0. {
                 (f64::from(seconds) / f64::from(track.duration)).floor() as u64
             } else { 0 };
-            (cycle, sample_time(seconds, track.duration, source.node.looping))
+            (cycle, sample_time(seconds, track.duration, source.looping))
         };
         let (last, end) = locate(seconds);
         let (first, start) = old.map(locate).unwrap_or((0, f32::NEG_INFINITY));
@@ -122,7 +138,7 @@ impl Cursor {
                 self.open.swap_remove(i);
             }
             let event = AnimationEventNotification {
-                actor: source.actor, player: source.player, layer: source.layer, state: source.node.state.clone(),
+                actor: source.actor, player: source.player, layer: source.layer, state: source.state.clone(),
                 clip: track.clip.clone(), marker_index: edge.index, marker: edge.marker.clone(), phase,
                 reverse, cycle, repetitions, window_id: self.window,
             };
@@ -141,7 +157,7 @@ impl Cursor {
             }
             return;
         }
-        let wraps = source.node.looping && track.duration > 0.;
+        let wraps = source.looping && track.duration > 0.;
         let mut span = |cycle: u64, from: f32, to: f32, repetitions| {
             if reverse {
                 let lo = edges.partition_point(|edge| edge.time < to);

@@ -153,13 +153,17 @@ fn decimal_timeline_and_runtime_preview_keep_exact_values_and_identity() {
     let mut s=Snapshot{plugin_id:"fixture".into(),tool:"技能".into(),..Default::default()};
     s.fields.push(Field{id:"offset".into(),label:"位移".into(),value:"-0.125".into(),
         kind:FieldKind::Decimal{min:-10.,max:10.,step:0.001,precision:3}});
-    s.timeline=Some(Timeline{duration:2.,cursor:0.5,playing:false,zoom:1.,pan:0.,span:None,lanes:vec![TimelineLane{
+    s.timeline=Some(Timeline{duration:2.,cursor:0.5,playing:false,preview_revision:Some(1),zoom:1.,pan:0.,span:None,lanes:vec![TimelineLane{
         id:"motion".into(),label:"动作".into(),presentation:Default::default(),blocks:vec![TimelineBlock{id:"7".into(),label:"斩击".into(),start:0.25,end:1.5,selected:true,presentation:Default::default()}]}]});
     s.preview=Some(Preview{revision:1,model:None,icon:None,details:String::new(),runtime:Some(RuntimePreview{
         revision:1,kind:"fixture.skill".into(),payload:serde_json::json!({"offset":-0.125})})});
     assert!(s.validate("fixture").is_ok());
     let roundtrip:Snapshot=serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
     assert_eq!(roundtrip.fields[0].value,"-0.125");
+    assert_eq!(roundtrip.timeline.unwrap().preview_revision, Some(1));
+    s.timeline.as_mut().unwrap().preview_revision = Some(2);
+    assert!(s.validate("fixture").is_err());
+    s.timeline.as_mut().unwrap().preview_revision = Some(1);
     s.timeline.as_mut().unwrap().lanes[0].blocks[0].end=3.;assert!(s.validate("fixture").is_err());
     s.timeline.as_mut().unwrap().lanes[0].blocks[0].end=1.;
     s.preview.as_mut().unwrap().runtime.as_mut().unwrap().revision=0;assert!(s.validate("fixture").is_err());
@@ -175,6 +179,7 @@ fn timeline_legacy_defaults_and_explicit_reference_presentation_are_compatible()
     })).unwrap();
     let encoded = serde_json::to_value(&axis).unwrap();
     assert!(encoded.get("span").is_none());
+    assert!(encoded.get("preview_revision").is_none());
     assert!(encoded["lanes"][0].get("presentation").is_none());
     assert!(encoded["lanes"][0]["blocks"][0].get("presentation").is_none());
     assert!(axis.lanes[0].blocks[0].presentation.resize_start);
@@ -214,7 +219,7 @@ fn timeline_validates_derived_span_and_window_end_without_rejecting_finite_bound
         (1.,1.,0.,None,true),
     ] {
         let snapshot=Snapshot {plugin_id:"fixture".into(),tool:"时间轴".into(),
-            timeline:Some(Timeline {duration,cursor:0.,playing:false,zoom,pan,span,lanes:vec![]}),
+            timeline:Some(Timeline {duration,cursor:0.,playing:false,preview_revision:None,zoom,pan,span,lanes:vec![]}),
             ..Default::default()};
         assert_eq!(snapshot.validate("fixture").is_ok(),valid,
             "duration={duration:?} zoom={zoom:?} pan={pan:?} span={span:?}");

@@ -44,6 +44,9 @@ struct Peer {
     session: u64,
     revision: u64,
     kind: String,
+    // 一次预览可连续定位。序号独立于草稿修订，暂停或跳转前已经发出的异步截图必须失效。
+    timeline_sequence: u64,
+    capture_floor: u64,
     error_sent: Option<(u64, String)>,
     capture_pending: Option<(Entity, Instant)>,
     last_capture: Instant,
@@ -179,6 +182,8 @@ pub(crate) fn run(project: crate::project::ProjectContext, plugin: impl Plugin) 
         session,
         revision: 0,
         kind: String::new(),
+        timeline_sequence: 0,
+        capture_floor: 0,
         error_sent: None,
         capture_pending: None,
         last_capture: Instant::now(),
@@ -204,7 +209,7 @@ pub(crate) fn run(project: crate::project::ProjectContext, plugin: impl Plugin) 
     )
     .add_systems(
         PostUpdate,
-        capture.after(bevy::transform::TransformSystems::Propagate),
+        capture.in_set(AuthorRuntimePreviewCapture).after(bevy::transform::TransformSystems::Propagate),
     );
     if !app.is_plugin_added::<crate::app::game_plugins::SceneRuntimePlugin>() {
         app.add_plugins(crate::app::game_plugins::SceneRuntimePlugin);
@@ -247,6 +252,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 fn receive(
     mut commands: Commands,
     mut peer: ResMut<Peer>,
+    clock: Option<Res<AuthorRuntimePreviewClock>>,
     mut status: ResMut<AuthorRuntimePreviewStatus>,
     mut evidence: ResMut<AuthorRuntimePreviewEvidence>,
     mut exit: MessageWriter<AppExit>,
@@ -263,6 +269,8 @@ fn receive(
         exit.write(AppExit::error());
         return;
     }
+    // Commands 在本次接收结束后才生效；同帧可同时收到暂停和恢复，须跟随队列逐包更新。
+    let mut previous = clock.as_deref().map(|clock| (clock.cursor, clock.playing));
     for _ in 0..2 {
         let packet = match peer.input.try_recv() {
             Ok(value) => value,
@@ -274,6 +282,25 @@ fn receive(
             }
         };
         if packet.project != peer.project || packet.session != peer.session {
+            continue;
+        }
+        if packet.message == "timeline" {
+            if packet.revision == peer.revision && packet.kind == peer.kind
+                && let Some((sequence, cursor, playing)) = packet.timeline()
+                && sequence > peer.timeline_sequence
+            {
+                // 连续播放允许上一采样点完成，避免 GPU 回读慢于游标更新时一帧也发不出。
+                if previous.is_none_or(|(at, was_playing)| {
+                    !AuthorRuntimePreviewClock::continuous(at, was_playing, cursor, playing)
+                }) {
+                    peer.capture_floor = sequence;
+                }
+                previous = Some((cursor, playing));
+                peer.timeline_sequence = sequence;
+                commands.insert_resource(AuthorRuntimePreviewClock {
+                    revision: packet.revision, kind: packet.kind, sequence, cursor, playing,
+                });
+            }
             continue;
         }
         if packet.message == "camera" {
@@ -312,6 +339,10 @@ fn receive(
         }
         peer.revision = packet.revision;
         peer.kind.clone_from(&packet.kind);
+        peer.timeline_sequence = 0;
+        peer.capture_floor = 0;
+        previous = None;
+        commands.remove_resource::<AuthorRuntimePreviewClock>();
         peer.error_sent = None;
         *status = AuthorRuntimePreviewStatus::default();
         *evidence = AuthorRuntimePreviewEvidence::default();
@@ -404,17 +435,24 @@ fn position_camera(
 fn capture_evidence(
     domain: Option<&serde_json::Value>,
     animation: Option<serde_json::Value>,
+    sequence: u64,
 ) -> Result<serde_json::Value, String> {
     let mut data = match domain {
         Some(data) if wire::evidence_within_budget(data) => data.clone(),
         Some(_) => return Err("作者预览领域执行证据超过固定预算".into()),
         None => serde_json::Value::Null,
     };
+    if (animation.is_some() || sequence != 0) && !data.is_object() {
+        data = serde_json::json!({});
+    }
     if let Some(animation) = animation {
-        if !data.is_object() {
-            data = serde_json::json!({});
-        }
         data["animation_probe"] = animation;
+    }
+    if sequence != 0 {
+        data["timeline_sequence"] = sequence.into();
+    } else if let Some(data) = data.as_object_mut() {
+        // 控制包可能还在传输中，领域同名字段不得将这时的旧截图标成已定位。
+        data.remove("timeline_sequence");
     }
     if !wire::evidence_within_budget(&data) {
         return Err("作者预览执行证据与验收探针合并后超过4KiB、64节点或8层预算".into());
@@ -495,7 +533,9 @@ fn capture(
     let animation = None;
     #[cfg(feature = "validation")]
     let animation = super::validation::snapshot(&probe, &scene, frame.0);
-    let data = match capture_evidence(domain, animation) {
+    // 序号必须在请求截图时冻结，回调到达的那一帧可能早已切到别的姿势。
+    let sequence = peer.timeline_sequence;
+    let data = match capture_evidence(domain, animation, sequence) {
         Ok(data) => data,
         Err(error) => {
             send_error(&mut peer, &request, &error);
@@ -524,6 +564,7 @@ fn capture(
                 if peer.stopping.is_none()
                     && peer.revision == packet.revision
                     && peer.kind == packet.kind
+                    && sequence >= peer.capture_floor
                     && scene.as_ref().is_some_and(|scene| {
                         scene.root == captured_root
                             && scene.revision == packet.revision

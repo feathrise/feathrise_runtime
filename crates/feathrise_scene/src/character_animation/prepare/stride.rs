@@ -3,6 +3,7 @@ use super::{Rig, rig::ControllerRigNode};
 use bevy::animation::{AnimationTargetId, animated_field, animation_curves::EvaluatorId};
 use bevy::{animation::AnimationEntityMut, gltf::GltfNode, math::Affine3A, prelude::*};
 use feathrise_scene_content::humanoid::{joint_key, parse_extras};
+use feathrise_scene_content::stride;
 
 const BONES: [&str; 7] = [
     "mixamorig:Hips",
@@ -147,11 +148,11 @@ impl Legs {
         added
     }
 
-    pub(super) fn measure(&self, clip: &AnimationClip) -> Option<f32> {
+    pub(super) fn measure(&self, clip: &AnimationClip) -> Option<(f32, Option<f32>)> {
         // 中继节点有自己的轨道时静置前缀不再成立，保留时间播放。
         if !self.static_helpers(clip) { return None; }
         // 走、跑有不同的腾空区间。等相位采样实际 TRS，不能用片长或动作名猜步幅。
-        let mut samples = [[Vec3::ZERO; 2]; 49];
+        let mut samples = [[Vec3::ZERO; 2]; stride::STEPS + 1];
         let mut pose = [Transform::IDENTITY; 7];
         let mut world = World::new();
         let target = world.spawn(Transform::IDENTITY).id();
@@ -189,42 +190,10 @@ impl Legs {
             }
         }
         let legs = [1, 4].map(|thigh| self.joints(&self.rest, thigh));
-        let length = legs.map(|[hip, knee, foot]| hip.distance(knee) + knee.distance(foot));
-        // 与编辑器原地步态使用同一左右方向约定。包装根转向后，不能再只读取世界 Z 分量。
-        let front = (legs[0][0] - legs[1][0]).cross(Vec3::Y).try_normalize().unwrap_or(Vec3::Z);
-        cycle_distance(&samples, length, front)
+        // 全片距离用来推进播放相位。只有左右接地顺序可靠时，才额外发布每步距离。
+        let gait = stride::measure(&samples, legs)?;
+        Some((gait.cycle_distance?, gait.step_distance()))
     }
-}
-
-fn cycle_distance(samples: &[[Vec3; 2]], lengths: [f32; 2], front: Vec3) -> Option<f32> {
-    // 支撑时足踝相对身体后移，速度乘以周期即实际双步距离。中位数剔除触地/离地转折。
-    let mut strides = [0.; 2];
-    for (side, leg) in lengths.into_iter().enumerate() {
-        if !leg.is_finite() || leg <= 0. { return None; }
-        let floor = samples.iter().map(|pair| pair[side].y).reduce(f32::min)?;
-        let planted = |p: Vec3| p.y <= floor + leg * 0.01;
-        if !samples
-            .iter()
-            .any(|pair| pair[side].y > floor + leg * 0.03 && planted(pair[1 - side]))
-        {
-            return None; // 待机、同起同落与没有明确摆动的动作保留原速。
-        }
-        let mut speeds: Vec<_> = samples
-            .windows(2)
-            .filter_map(|pair| {
-                let (a, b) = (pair[0][side], pair[1][side]);
-                (planted(a) && planted(b)).then_some((a - b).dot(front) * (samples.len() - 1) as f32)
-            })
-            .collect();
-        speeds.sort_unstable_by(f32::total_cmp);
-        let distance = *speeds.get(speeds.len() / 2)?;
-        if !distance.is_finite() || distance <= leg * 0.05 {
-            return None;
-        }
-        strides[side] = distance;
-    }
-    let mean = (strides[0] + strides[1]) * 0.5;
-    ((strides[0] - strides[1]).abs() < 0.2 * mean).then_some(mean)
 }
 
 #[cfg(test)]
@@ -249,26 +218,5 @@ mod tests {
         assert_eq!(clip.curves()[&targets[0]].len(), 2);
         assert_eq!(clip.curves()[&targets[1]].len(), 1);
         assert_eq!(clip.curves().len(), 7);
-    }
-
-    #[test]
-    fn stance_speed_recovers_the_two_step_distance_and_rejects_one_sided_motion() {
-        let mut samples = [[Vec3::ZERO; 2]; 17];
-        for (i, feet) in samples.iter_mut().enumerate() {
-            for (side, foot) in feet.iter_mut().enumerate() {
-                let phase = ((i + side * 8) % 16) as f32 / 16.;
-                *foot = if phase <= 0.5 {
-                    Vec3::Z * (0.4 - phase * 1.6)
-                } else {
-                    Vec3::new(0., 0.12, (phase - 0.75) * 1.6)
-                };
-            }
-        }
-        assert!((cycle_distance(&samples, [0.9; 2], Vec3::Z).unwrap() - 1.6).abs() < 1e-5);
-        for feet in &mut samples {
-            feet[1].z *= 0.45;
-        }
-        assert_eq!(cycle_distance(&samples, [0.9; 2], Vec3::Z), None);
-        assert_eq!(cycle_distance(&[[Vec3::ZERO; 2]; 17], [0.9; 2], Vec3::Z), None);
     }
 }

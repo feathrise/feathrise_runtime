@@ -40,6 +40,7 @@ pub mod animation_events; // 动画文件作者和播放端共享的通知格式
 pub mod humanoid; // 人形关节别名、作者定义和挂载节点的唯一解析入口。
 pub mod sockets; // GLB 挂点和握把对齐供预览与游戏共用。
 pub mod two_bone;
+pub mod stride; // 原地步态的离线接地段和周期距离，动画图准备及编辑器烘焙共用。
 pub mod wearables; // 蒙皮节点的装配、身体遮挡和染色约定。
 mod placement_glb; // Blender 和 Feathrise 共享同一个摆放源。
 mod local_light;

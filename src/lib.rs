@@ -26,6 +26,6 @@ pub use app::{game_plugins, install_vulkan_surface_guard, prepare_vulkan_environ
 pub use project::{
     GameView, ProjectContext, ProjectRuntimePlugin, prepare_project, run, validate_saved_scene,
     validate_saved_scene_with_check, validate_saved_startup_with_check,
-    AuthorRuntimePreview, AuthorRuntimePreviewScene, AuthorRuntimePreviewStatus, AuthorRuntimePreviewEvidence,
-    AUTHOR_RUNTIME_PREVIEW_LAYER,
+    AuthorRuntimePreview, AuthorRuntimePreviewClock, AuthorRuntimePreviewScene, AuthorRuntimePreviewStatus, AuthorRuntimePreviewEvidence,
+    AuthorRuntimePreviewCapture, AUTHOR_RUNTIME_PREVIEW_LAYER,
 };

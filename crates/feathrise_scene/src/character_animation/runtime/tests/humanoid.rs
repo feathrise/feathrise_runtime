@@ -5,12 +5,12 @@ use bevy::world_serialization::WorldAsset;
 use feathrise_scene_content::humanoid::JointRole;
 use serde_json::json;
 
-fn gait_model() -> (App, Entity, Handle<Gltf>) {
+fn gait_model(cycles: usize) -> (App, Entity, Handle<Gltf>) {
     // 厘米制骨架，左腿中继把局部 +X 转为模型 +Z。只看短骨名或只乘七段变换都会测错。
     let mut data: Vec<f32> = (0..=16).map(|i| i as f32 / 16.).collect();
     for side in 0..2 {
         for i in 0..=16 {
-            let phase = ((i + side * 8) % 16) as f32 / 16.;
+            let phase = ((i * cycles + side * 8) % 16) as f32 / 16.;
             let (y, z) = if phase <= 0.5 { (-45., 40. - phase * 160.) } else { (-33., (phase - 0.75) * 160.) };
             data.extend(if side == 0 { [z, y, 0.] } else { [0., y, z] });
         }
@@ -58,7 +58,16 @@ fn gait_model() -> (App, Entity, Handle<Gltf>) {
 
 #[test]
 fn aliased_same_model_measures_scaled_rest_chain_and_rejects_animated_helpers() {
-    let (mut app, player, _model) = gait_model();
+    check_gait(1);
+}
+
+#[test]
+fn multi_cycle_playback_keeps_full_clip_distance_and_one_step_reach() {
+    check_gait(2);
+}
+
+fn check_gait(cycles: usize) {
+    let (mut app, player, _model) = gait_model(cycles);
     let mut definition = ControllerDefinition::empty();
     definition.preview_model = Some("motion.glb".into());
     definition.layers.push(Layer { kind: LayerKind::Movement, initial: "walk".into(), transitions: vec![],
@@ -67,14 +76,20 @@ fn aliased_same_model_measures_scaled_rest_chain_and_rejects_animated_helpers() 
             mask: Mask::FullBody, looping: true, position: [0.; 2],
         }).to_vec() });
     let actor = fixtures::bind(&mut app, player, definition, &[]);
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_paused(false);
+    app.update();
     let graph = &app.world().get::<Active>(actor).unwrap().prepared;
-    assert!((graph.states[0][0].cycle_distance.unwrap() - 1.6).abs() < 1e-4);
+    let status = app.world().get::<ControllerStatus>(actor).unwrap();
+    assert_eq!(graph.states[0][0].cycle_distance, status.cycle_distance);
+    assert!((status.cycle_distance.unwrap() - 1.6 * cycles as f32).abs() < 1e-4);
+    assert!((status.step_distance.unwrap() - 0.8).abs() < 1e-4);
     assert_eq!(graph.states[0][1].cycle_distance, None);
+    assert_eq!(graph.states[0][1].step_distance, None);
 }
 
 #[test]
 fn manual_leg_assignment_and_spine_ambiguity_are_shared_with_host_graph() {
-    let (mut app, player, _model) = gait_model();
+    let (mut app, player, _model) = gait_model(1);
     let world = app.world_mut();
     let inspect = move |nodes: Query<RigNode<'_>>| {
         let mut graph = AnimationGraph::new();

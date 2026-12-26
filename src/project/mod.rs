@@ -24,8 +24,8 @@ mod startup_color;
 
 pub use app::{ProjectRuntimePlugin, prepare_project, run};
 pub use context::ProjectContext;
-pub use author_preview::{AuthorRuntimePreview, AuthorRuntimePreviewScene, AuthorRuntimePreviewEvidence,
-    AuthorRuntimePreviewStatus, AUTHOR_RUNTIME_PREVIEW_LAYER};
+pub use author_preview::{AuthorRuntimePreview, AuthorRuntimePreviewClock, AuthorRuntimePreviewScene, AuthorRuntimePreviewEvidence,
+    AuthorRuntimePreviewStatus, AuthorRuntimePreviewCapture, AUTHOR_RUNTIME_PREVIEW_LAYER};
 pub use feathrise_scene_core::view::PrimarySceneView;
 pub use feathrise_scene::SceneRuntimeObserver;
 

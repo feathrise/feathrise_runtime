@@ -186,6 +186,9 @@ pub struct Timeline {
     pub duration: f64,
     pub cursor: f64,
     pub playing: bool,
+    /// 仅明确绑定同一份工程预览时，游标才驱动三维画面。省略时保留插件原有的独立播放。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_revision: Option<u64>,
     pub zoom: f64,
     #[serde(default)]
     pub pan: f64,
@@ -464,6 +467,12 @@ impl Snapshot {
             }
         }
         if let Some(timeline) = &self.timeline {
+            if let Some(revision) = timeline.preview_revision
+                && (self.preview.as_ref().and_then(|p| p.runtime.as_ref()).map(|r| r.revision) != Some(revision)
+                    || !(timeline.cursor as f32).is_finite())
+            {
+                return Err("时间轴须绑定当前工程预览，游标须能表示为有限秒数".into());
+            }
             let mut lanes = std::collections::HashSet::new();
             let mut blocks = std::collections::HashSet::new();
             let span = timeline.span.unwrap_or(timeline.duration / timeline.zoom);

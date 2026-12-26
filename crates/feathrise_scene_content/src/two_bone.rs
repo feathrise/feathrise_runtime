@@ -51,6 +51,59 @@ pub fn solve(chain: PoseChain, goal: Vec3) -> Result<([Transform; 2], bool), Str
     solve_with_pole(chain, goal, None)
 }
 
+/// 三个实际节点的局部旋转右乘量。末端抵消父链转动，保留采样时的世界朝向。
+#[derive(Clone, Copy, Debug)]
+pub struct WorldSolution {
+    pub delta: [Quat; 3],
+    /// 末端实际移动的世界距离向量，超出可达范围时不冒充目标位置。
+    pub offset: Vec3,
+    pub clamped: bool,
+}
+
+/// 锁脚与运行时地面跟随共用。parent 是上段直系父空间，chain 为上段、中段、末端的世界矩阵。
+/// 先折叠关节间的静置辅助节点，再将结果按原局部轴写回，辅助节点本身无需改动。
+pub fn solve_world(
+    mut parent: Mat4,
+    mut chain: [Mat4; 3],
+    goal: Vec3,
+    pole: Option<Vec3>,
+) -> Result<WorldSolution, String> {
+    // 在上段父节点附近运算，避免远离世界原点时先做大数缩放、再相减。
+    let origin = parent.w_axis.truncate();
+    parent.w_axis = Vec4::W;
+    let mut base = parent;
+    let mut local = [Transform::IDENTITY; 3];
+    for (joint, pose) in chain.iter_mut().zip(&mut local) {
+        joint.w_axis -= origin.extend(0.);
+        if !base.is_finite() || base.determinant() == 0. {
+            return Err("IK 父空间不可逆".into());
+        }
+        let relative = base.inverse() * *joint;
+        if !relative.is_finite() || relative.determinant() <= 0. {
+            return Err("IK 关节需要有效的正缩放".into());
+        }
+        *pose = Transform::from_matrix(relative);
+        pose.rotation = pose.rotation.normalize();
+        if !relative.abs_diff_eq(pose.to_matrix(), pose.scale.max_element() * 1e-5) {
+            return Err("IK 关节间的辅助变换含剪切".into());
+        }
+        base = *joint;
+    }
+    let ([a, b], clamped) = solve_with_pole(
+        PoseChain { nodes: [0, 1, 2], local, parent }, goal - origin, pole,
+    )?;
+    let [upper, middle, end] = local;
+    let delta = [
+        upper.rotation.inverse() * a.rotation,
+        middle.rotation.inverse() * b.rotation,
+        (a.rotation * b.rotation * end.rotation).inverse()
+            * (upper.rotation * middle.rotation * end.rotation),
+    ].map(Quat::normalize);
+    let reached = a.transform_point(b.transform_point(end.translation));
+    let offset = parent.transform_point3(reached) - chain[2].w_axis.truncate();
+    Ok(WorldSolution { delta, offset, clamped })
+}
+
 /// 由静置姿势生成步态时膝盖可能完全伸直，显式使用角色前方确定弯曲平面。
 pub fn solve_with_pole(
     chain: PoseChain,
@@ -101,4 +154,53 @@ pub fn solve_with_pole(
         return Err("IK 未求得有效姿势".into());
     }
     Ok(([upper, middle], clamped))
+}
+
+#[cfg(test)]
+mod world_tests {
+    use super::*;
+
+    #[test]
+    fn local_deltas_reach_the_goal_through_scaled_helpers_and_preserve_end_orientation() {
+        let parent = Mat4::from_scale_rotation_translation(
+            Vec3::new(1.3, 0.9, 1.5), Quat::from_rotation_y(0.7), Vec3::new(3., 5., -8.),
+        );
+        let spacer = Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.01), Quat::from_rotation_y(0.45), Vec3::ZERO,
+        );
+        let mut bones = [
+            Transform::from_xyz(0.1, 1., 0.).with_rotation(Quat::from_rotation_y(-0.35)),
+            Transform::from_xyz(0., -50., 0.).with_rotation(Quat::from_rotation_x(0.2)),
+            Transform::from_xyz(0., -50., 0.).with_rotation(Quat::from_rotation_z(0.3)),
+        ];
+        let sample = |local: [Transform; 3]| {
+            let upper = parent * local[0].to_matrix();
+            let middle = upper * spacer * local[1].to_matrix();
+            [upper, middle, middle * local[2].to_matrix()]
+        };
+        let before = sample(bones);
+        let target = parent.transform_point3(Vec3::new(0.2, 0.2, 0.1));
+        let pose = solve_world(parent, before, target, None).unwrap();
+        assert!(!pose.clamped);
+        for (local, rotation) in bones.iter_mut().zip(pose.delta) {
+            local.rotation *= rotation;
+        }
+        let after = sample(bones);
+        let foot = after[2].w_axis.truncate();
+        assert!(foot.abs_diff_eq(target, 1e-5));
+        assert!(pose.offset.abs_diff_eq(foot - before[2].w_axis.truncate(), 1e-5));
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            assert!(after[2].transform_vector3(axis)
+                .abs_diff_eq(before[2].transform_vector3(axis), 1e-6));
+        }
+    }
+
+    #[test]
+    fn unreachable_world_solution_reports_only_actual_offset_and_rejects_singular_frames() {
+        let chain = [Mat4::IDENTITY, Mat4::from_translation(-Vec3::Y), Mat4::from_translation(-2. * Vec3::Y)];
+        let result = solve_world(Mat4::IDENTITY, chain, -4. * Vec3::Y, None).unwrap();
+        assert!(result.clamped);
+        assert!(result.offset.abs_diff_eq(Vec3::ZERO, 1e-6));
+        assert!(solve_world(Mat4::ZERO, chain, Vec3::ZERO, None).is_err());
+    }
 }

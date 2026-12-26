@@ -1,7 +1,7 @@
 //! 资产装配、代次校验及实际 AnimationPlayer 所有权。作者和游戏都使用这条播放链。
 
 mod authoring_stop;
-mod notifications;
+pub(super) mod notifications;
 mod members;
 mod mixing;
 
@@ -118,8 +118,10 @@ impl ControllerBinding {
 
 #[derive(Component, Default, Debug)]
 pub struct ControllerStatus {
-    /// 当前移动循环实测的双步距离（模型单位），没有可靠支撑段时为空。
+    /// 当前移动剪辑完整播放一轮的距离（模型单位），可能包含多个左右循环。
     pub cycle_distance: Option<f32>,
+    /// 相邻异侧落脚的距离（模型单位），无法确认交替步数时为空。
+    pub step_distance: Option<f32>,
     pub layers: Vec<LayerStatus>,
     /// 实际成员的独立时间；组合名称不冒充一段动画的播放进度。
     pub members: Vec<MemberStatus>,
@@ -923,9 +925,12 @@ fn play_controllers(
         let overlays = if legacy_action || action_clock.active() { &[][..] } else { preview.samples.as_slice() };
         members.update(prepared, clocks, &inputs, delta, legacy_action || action_clock.active(), overlays, &mut status);
         status.cycle_distance = None;
+        status.step_distance = None;
         for (index, clock) in clocks.iter_mut().enumerate() {
             if prepared.compiled.source.layers[index].kind == LayerKind::Movement {
-                status.cycle_distance = prepared.states[index].get(clock.state).and_then(|node| node.cycle_distance);
+                let node = prepared.states[index].get(clock.state);
+                status.cycle_distance = node.and_then(|node| node.cycle_distance);
+                status.step_distance = node.and_then(|node| node.step_distance);
             }
             clock.status(&prepared.compiled.source.layers[index], &prepared.durations[index], &mut status.layers[index]);
         }

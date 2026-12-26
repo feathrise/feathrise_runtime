@@ -18,6 +18,14 @@ pub fn evidence_within_budget(data: &serde_json::Value) -> bool {
             false
         }
     }
+    // 先扣除原始 UTF-8 和双引号，再估算转义。最多检查 4 KiB 原文，不把普通键名一律算成六倍。
+    fn string(remaining: &mut usize, text: &str) -> bool {
+        charge(remaining, 2) && charge(remaining, text.len()) && text.bytes().all(|byte| match byte {
+            0..=31 => charge(remaining, 5),
+            b'"' | b'\\' => charge(remaining, 1),
+            _ => true,
+        })
+    }
     fn visit(
         value: &serde_json::Value,
         remaining: &mut usize,
@@ -30,11 +38,7 @@ pub fn evidence_within_budget(data: &serde_json::Value) -> bool {
         match value {
             serde_json::Value::Null | serde_json::Value::Bool(_) => charge(remaining, 5),
             serde_json::Value::Number(_) => charge(remaining, 32),
-            serde_json::Value::String(text) => text
-                .len()
-                .checked_mul(6)
-                .and_then(|n| n.checked_add(2))
-                .is_some_and(|n| charge(remaining, n)),
+            serde_json::Value::String(text) => string(remaining, text),
             serde_json::Value::Array(values) => {
                 values.len() <= *nodes
                     && charge(remaining, 2 + values.len())
@@ -46,10 +50,7 @@ pub fn evidence_within_budget(data: &serde_json::Value) -> bool {
                 values.len() <= *nodes
                     && charge(remaining, 2 + values.len())
                     && values.iter().all(|(key, value)| {
-                        key.len()
-                            .checked_mul(6)
-                            .and_then(|n| n.checked_add(3))
-                            .is_some_and(|n| charge(remaining, n))
+                        string(remaining, key) && charge(remaining, 1)
                             && visit(value, remaining, nodes, depth + 1)
                     })
             }
@@ -71,22 +72,33 @@ pub struct Packet {
     pub data: serde_json::Value,
 }
 impl Packet {
+    /// 控制与画面使用同一工程身份。限制为可无损识别的整数序号和播放器能接收的有限时间。
+    pub(super) fn timeline(&self) -> Option<(u64, f32, bool)> {
+        let sequence = self.data["sequence"].as_u64()?;
+        let cursor = self.data["cursor"].as_f64()?;
+        (sequence > 0 && cursor >= 0. && (cursor as f32).is_finite())
+            .then_some((sequence, cursor as f32, self.data["playing"].as_bool()?))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.project.is_empty()
             || self.project.len() > 128
             || self.session == 0
             || self.kind.len() > 128
             || ![
-                "hello", "ready", "preview", "clear", "camera", "frame", "error", "stop", "stopped",
+                "hello", "ready", "preview", "clear", "camera", "timeline", "frame", "error", "stop", "stopped",
             ]
             .contains(&self.message.as_str())
         {
             return Err("作者预览帧身份或消息无效".into());
         }
-        if ["preview", "frame"].contains(&self.message.as_str())
+        if ["preview", "frame", "timeline"].contains(&self.message.as_str())
             && (self.revision == 0 || self.kind.is_empty())
         {
             return Err("作者预览缺少文档修订或领域身份".into());
+        }
+        if self.message == "timeline" && self.timeline().is_none() {
+            return Err("作者预览时间轴需要非零序号、非负有限秒数和播放状态".into());
         }
         if self.message == "camera"
             && ["yaw", "pitch", "distance"]
@@ -152,6 +164,24 @@ pub fn read(input: &mut impl Read) -> Result<Option<(Packet, Vec<u8>)>, String> 
 mod tests {
     use super::*;
     #[test]
+    fn timeline_rejects_invalid_control_before_delivery() {
+        let mut packet = Packet {
+            project: "fixture".into(), session: 1, revision: 2, kind: "sample".into(),
+            message: "timeline".into(),
+            data: serde_json::json!({"sequence":1,"cursor":0.25,"playing":true}),
+        };
+        packet.validate().unwrap();
+        for (key, value) in [
+            ("cursor", serde_json::json!(-0.1)), ("cursor", serde_json::json!(1e300)),
+            ("sequence", serde_json::json!(0)), ("playing", serde_json::Value::Null),
+        ] {
+            let previous = std::mem::replace(&mut packet.data[key], value);
+            assert!(packet.validate().is_err());
+            packet.data[key] = previous;
+        }
+    }
+
+    #[test]
     fn frame_roundtrip_and_budget() {
         let p = Packet {
             project: "工程".into(),
@@ -172,6 +202,13 @@ mod tests {
     }
     #[test]
     fn execution_evidence_rejects_large_and_deep_values_before_clone() {
+        let text = serde_json::json!({"姓名":"剑".repeat(1000)});
+        assert!(evidence_within_budget(&text));
+        assert!(serde_json::to_vec(&text).unwrap().len() <= MAX_EVIDENCE);
+        for escaped in ["\0".repeat(700), "\\".repeat(2050), "\"".repeat(2050)] {
+            assert!(!evidence_within_budget(&serde_json::json!({"key":escaped})));
+            assert!(!evidence_within_budget(&serde_json::json!({(escaped):1})));
+        }
         assert!(evidence_within_budget(
             &serde_json::json!({"initialized":true,"elapsed":0.2,"completed":false,"vfx_emitted":3})
         ));

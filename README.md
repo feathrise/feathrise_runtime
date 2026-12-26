@@ -66,6 +66,10 @@ fn install(app: &mut App) {
 
 旧作者预览消息省略 `garments` 时默认无服装。Rust 直接构造 `AuthorPrefab` 时增加 `garments: Vec::new()`，或填写按穿戴顺序排列的部件路径。
 
+### 用时间轴定位工程预览
+
+插件将 `Timeline.preview_revision` 设为同一工作台快照的 `Some(runtime.revision)` 后，宿主把游标秒数和播放状态传给正在显示的工程。工程在 `Update` 读取 `Option<Res<AuthorRuntimePreviewClock>>`，核对 `revision` 和 `kind`，按 `cursor` 定位。暂停时保持姿势。最终挂点或轨迹采样可在 `PostUpdate` 排到 `AuthorRuntimePreviewCapture` 之前。回传帧带上采样时的 `timeline_sequence`，重新提交工程预览或清空预览会移除旧时钟。仅需独立播放时用 `preview_revision: None`，旧 JSON 可省略此字段。
+
 ### 用按键触发一段演出
 
 `minimal_project` 自带一段 3 秒的[工作室镜头](examples/minimal_project/assets/cinematics/studio.cinematic.json)。要用 `C` 键播放它，在 `examples/minimal_project/assets/project_rules.json` 中添加以下配置。已有规则时，将新条目加入原有的 `rules` 数组。

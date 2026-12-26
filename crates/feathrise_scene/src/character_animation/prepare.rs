@@ -204,7 +204,10 @@ pub(super) fn compute(
     for (layer, nodes) in compiled.source.layers.iter().zip(&mut states) {
         if layer.kind == super::definition::LayerKind::Movement {
             for (state, node) in layer.states.iter().zip(nodes).filter(|(s, _)| s.looping) {
-                node.cycle_distance = state.clip.as_ref().and_then(|clip| strides.get(clip)).copied();
+                if let Some(&(cycle, step)) = state.clip.as_ref().and_then(|clip| strides.get(clip)) {
+                    node.cycle_distance = Some(cycle);
+                    node.step_distance = step;
+                }
             }
         }
     }
@@ -232,6 +235,7 @@ pub(super) struct Prepared {
 #[derive(Default)]
 pub(super) struct Nodes {
     pub cycle_distance: Option<f32>,
+    pub step_distance: Option<f32>,
     /// SDK 兼容按组 ID 点播。与成员同时播放的规则共用同一批区域节点和插值。
     pub blend_rule: Option<usize>,
     pub normal: Option<AnimationNodeIndex>,
@@ -291,6 +295,7 @@ fn assemble(
                 };
                 layer_states.push(Nodes {
                     cycle_distance: None,
+                    step_distance: None,
                     blend_rule: None,
                     // 主体单独播放时始终显示完整动作；遮罩仅用于它作为叠加时。
                     normal: Some(graph.add_clip_with_mask(clip.clone(), if layer.kind.is_primary() { 0 } else { mask }, 1.0, root)),
