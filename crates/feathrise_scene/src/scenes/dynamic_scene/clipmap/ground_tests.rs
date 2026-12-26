@@ -38,6 +38,68 @@ fn view_revision_changes_query_identity_without_changing_height_content() {
 }
 
 #[test]
+fn subscene_ground_publication_invalidates_only_active_content_and_readiness_changes() {
+    use bevy::ecs::system::RunSystemOnce;
+    use feathrise_scene_content::{SceneInstanceId, SceneInstancePath};
+    use feathrise_scene_core::residency::{InstanceResourceTable, SceneRuntimeScope};
+
+    fn publish(world: &mut World, ground: &ClipmapGroundSnapshot) {
+        world.increment_change_tick(); // 无窗口 World 显式区分建根和第一次正式发布的刻度。
+        let next = ground.clone();
+        world.run_system_once(move |mut output: GroundPublication| output.publish(Some(next.clone()))).unwrap();
+    }
+
+    let mut world = World::new();
+    let mut ground = snapshot();
+    let batch = world.spawn(crate::SubsceneActive).id();
+    let clock = |world: &World| world.entity(batch).get_ref::<crate::SubsceneActive>().unwrap().last_changed();
+    let path = SceneInstancePath::root(SceneId::parse("MAP-parent").unwrap());
+    let root = world.spawn(crate::SubsceneInstance {
+        path: path.child(SceneInstanceId::parse("child").unwrap()),
+        source_scene_id: ground.scene_id.clone(), generation: 1, batch,
+    }).id();
+    let mut table = InstanceResourceTable::<DynamicClipmapGroundSurface>::default();
+    table.values.entry(root).or_default();
+    world.insert_resource(table);
+    world.init_resource::<DynamicClipmapGroundSurface>();
+    world.insert_resource(SceneRuntimeScope { instance: Some(root), ..default() });
+
+    let initial = clock(&world);
+    publish(&mut world, &ground);
+    let first = clock(&world);
+    assert_ne!(first, initial);
+    ground.revision[2] += 1;
+    publish(&mut world, &ground);
+    assert_eq!(clock(&world), first, "观察中心变化不撤销仍然有效的点击");
+    ground.ready = false;
+    publish(&mut world, &ground);
+    let waiting = clock(&world);
+    assert_ne!(waiting, first);
+    ground.content_revision.live = Some(0);
+    publish(&mut world, &ground);
+    let authored = clock(&world);
+    assert_ne!(authored, waiting);
+    world.run_system_once(clear_clipmap_ground_surface).unwrap();
+    let cleared = clock(&world);
+    assert_ne!(cleared, authored);
+    world.run_system_once(clear_clipmap_ground_surface).unwrap();
+    assert_eq!(clock(&world), cleared, "重复清除不推进批次刻度");
+
+    // 同一批次也有父场景的独立地形，活动中的子场景不能因它的地面切换被错误唤醒。
+    world.get_mut::<crate::SubsceneInstance>(root).unwrap().path = path;
+    publish(&mut world, &ground);
+    assert_eq!(clock(&world), cleared);
+    // 未采用的候选照常准备自己的地表，不会获得活动资格。
+    world.entity_mut(batch).remove::<crate::SubsceneActive>();
+    world.get_mut::<crate::SubsceneInstance>(root).unwrap().path.instances.push(SceneInstanceId::parse("child").unwrap());
+    ground.ready = true;
+    publish(&mut world, &ground);
+    assert!(world.get::<crate::SubsceneActive>(batch).is_none());
+    assert!(world.resource::<InstanceResourceTable<DynamicClipmapGroundSurface>>()
+        .values[&root].matches_content(Some(&ground)));
+}
+
+#[test]
 fn cave_opening_picks_real_floor_wall_and_overhang_then_restores_height_plane() {
     use crate::scenes::dynamic_scene::terrain_topology::TerrainMeshQuery;
     use avian3d::prelude::Collider;

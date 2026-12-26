@@ -5,12 +5,8 @@ use std::collections::HashMap; // 场景细节节点增删使用 O(1) 索引，�
 use bevy::prelude::*; // 引入 Resource 派生宏。
 use feathrise_settings::SceneDetailQuality; // 记录上次实际应用的固定景观质量档。
 
-/// F12 当前地形真实三角拓扑的进程内显示状态；切换场景恢复由编辑器会话负责。
 #[cfg(any(feature = "test_panel", feature = "author_view"))] // 正式构建不注册线框预览资源。
-#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)] // 默认关闭使每次重启都从无网格开始。
-pub struct TerrainGridPreview {
-    pub visible: bool, // 关闭F12后继续用于玩法视角，菜单和加载页由会话强制清零。
-} // 该资源不参与settings、场景清单或存档序列化。
+pub use feathrise_scene_core::author_view::TerrainGridPreview;
 
 /// 场景细节稳定帧快速路径与有界切档队列。
 #[derive(Resource, Default)] // 空注册表在无固定景观场景安全完成，新增观察器随后增量登记节点。

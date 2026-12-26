@@ -48,12 +48,10 @@ fn gpu_app() -> App {
         bevy::core_pipeline::CorePipelinePlugin, bevy::gltf::GltfPlugin::default(), bevy::pbr::PbrPlugin::default(),
         bevy::state::app::StatesPlugin));
     app.add_plugins((bevy::gizmos::GizmoPlugin, bevy::gizmos_render::GizmoRenderPlugin));
+    crate::scenes::dynamic_scene::init_clipmap_overlay_fixture(&mut app);
     app.init_state::<ScenePhase>()
         .add_plugins((bevy::pbr::wireframe::WireframePlugin::default(),
             feathrise_environment::terrain_surface::TerrainSurfacePlugin, ClipmapHeightMaterialPlugin, ClipmapTerrainGridPlugin))
-        .init_resource::<feathrise_scene_content::ActiveDynamicScene>()
-        .init_resource::<crate::DynamicClipmapGroundSurface>()
-        .init_resource::<crate::scenes::dynamic_scene::sparse_runtime::SparseClipmapRuntime>() // 高度插件附带贴地覆盖系统；空运行时保持该无关通道关闭。
         .init_instance_resource::<SparseHeightPageRuntime>()
         .add_systems(Update, (
             crate::shared::large_scene::sync_regular_terrain_grid_visibility,

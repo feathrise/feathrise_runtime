@@ -352,14 +352,12 @@ fn extract_backfaces(
 }
 
 fn publish_restoration(
-    mut preview: ResMut<TerrainBackfacesPreview>,
+    preview: ResMut<TerrainBackfacesPreview>,
     standard: Res<MaterialTargets<StandardMaterial>>,
     surface: Res<MaterialTargets<TerrainSurfaceMaterial>>,
     height: Res<MaterialTargets<ClipmapHeightMaterial>>,
     sparse: Res<MaterialTargets<SparseClipmapSurfaceMaterial>>,
 ) {
     let active = standard.active + surface.active + height.active + sparse.active;
-    if preview.active_targets != active {
-        preview.active_targets = active;
-    }
+    TerrainBackfacesPreview::publish_active_targets(preview, active);
 }

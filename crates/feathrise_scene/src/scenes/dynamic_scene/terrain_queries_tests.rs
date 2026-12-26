@@ -15,6 +15,19 @@ fn scaled_mesh_ray_keeps_world_distance_and_source_yaw() {
 }
 
 #[test]
+fn mesh_ray_distinguishes_invalid_pose_and_ray_from_a_true_miss() {
+    use super::clipmap::ClipmapGroundHit;
+    let shape = Collider::cuboid(2., 2., 2.);
+    let valid = TerrainObjectRaySnapshot::Mesh(shape.clone(), SceneSourceFrame::default());
+    let origin = Vec3::Y * 3.;
+    assert_eq!(valid.ray_status(origin, Vec3::NEG_Y * 4.), ClipmapGroundHit::Hit(Vec3::Y));
+    assert_eq!(valid.ray_status(origin, Vec3::Y), ClipmapGroundHit::Miss);
+    assert_eq!(valid.ray_status(origin, Vec3::ZERO), ClipmapGroundHit::Failed);
+    let invalid = TerrainObjectRaySnapshot::Mesh(shape, SceneSourceFrame { source_to_world: Mat4::NAN, ..default() });
+    assert_eq!(invalid.ray_status(origin, Vec3::NEG_Y), ClipmapGroundHit::Failed);
+}
+
+#[test]
 fn object_surface_snap_preserves_layers_under_translation_rotation_and_nonuniform_scale() {
     use super::{clipmap::{ClipmapGroundHit, test_ground_snapshot}, terrain_topology::TerrainMeshQuery};
     let frame = SceneSourceFrame::from_transform(Transform::from_translation(Vec3::new(22.0, -4.0, 12.0))
@@ -287,7 +300,7 @@ fn root_binding_requires_an_adopted_runtime_even_if_candidate_lookup_is_ready() 
 #[test]
 fn active_terrain_parent_lookup_rejects_retired_missing_or_mismatched_instances() {
     // 地址表会晚于实体退役失效；编辑器绝不能把新预览挂到旧批次或已经消失的父级。
-    for changed in 0..7 {
+    for changed in 0..8 {
         let mut fixture = BindingFixture::new();
         let owner = fixture.owner.clone();
         let id = fixture.binding.terrain_id.clone();
@@ -295,6 +308,14 @@ fn active_terrain_parent_lookup_rejects_retired_missing_or_mismatched_instances(
         let query_id = id.clone();
         let entity = fixture.world.run_system_once(move |queries: TerrainObjectQueries|
             queries.instance(&query_owner, &query_id)).unwrap().unwrap();
+        let mut surfaces = feathrise_scene_core::residency::InstanceResourceTable::<super::clipmap::DynamicClipmapGroundSurface>::default();
+        let mut snapshot = super::clipmap::test_ground_snapshot();
+        snapshot.scene_id = owner.clone();
+        surfaces.values.entry(entity).or_default().snapshot = Some(snapshot);
+        fixture.world.insert_resource(surfaces);
+        let scene = owner.clone();
+        let version = fixture.world.run_system_once(move |queries: TerrainObjectQueries|
+            queries.snapshot_versioned(entity, &scene).unwrap().2).unwrap();
         match changed {
             0 => { fixture.world.entity_mut(entity).despawn(); }
             1 => { fixture.world.entity_mut(entity).remove::<TerrainObjectInstance>(); }
@@ -313,10 +334,19 @@ fn active_terrain_parent_lookup_rejects_retired_missing_or_mismatched_instances(
                 else { object.id = TerrainId::parse("other-parent").unwrap(); }
                 fixture.world.entity_mut(entity).insert(TerrainObjectInstance { definition: Arc::new(object) });
             }
+            7 => {
+                fixture.world.entity_mut(fixture.candidate).insert(SubsceneActive);
+                fixture.world.get_mut::<SubsceneInstance>(entity).unwrap().batch = fixture.candidate;
+            }
             _ => unreachable!(),
         }
-        assert!(fixture.world.run_system_once(move |queries: TerrainObjectQueries|
-            queries.instance(&owner, &id)).unwrap().is_none(), "失效场景 {changed} 不能返回旧父实体");
+        let error = resolve(&mut fixture.world, &owner, None, &fixture.binding).unwrap_err();
+        // 摆放规划只会重试“仍在加载”。已采用行损坏或禁用时必须走失效回执。
+        assert_eq!(error.contains("仍在加载"), changed == 2, "场景 {changed} 错误分类不符：{error}");
+        fixture.world.run_system_once(move |queries: TerrainObjectQueries| {
+            assert!(queries.instance(&owner, &id).is_none(), "失效场景 {changed} 不能返回旧父实体");
+            assert!(!queries.is_surface_current(&owner, &version));
+        }).unwrap();
     }
 }
 

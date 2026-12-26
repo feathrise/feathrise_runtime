@@ -4,18 +4,7 @@ use super::materials::BackfaceMaterial;
 use bevy::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-/// 编辑器与玩法视图共享显示意图；仅关闭开关时分帧恢复各源材质显示。
-#[derive(Resource, Default)]
-pub struct TerrainBackfacesPreview {
-    pub enabled: bool,
-    pub(super) active_targets: usize,
-}
-
-impl TerrainBackfacesPreview {
-    pub fn is_restoring(&self) -> bool {
-        !self.enabled && self.active_targets != 0
-    }
-}
+pub use feathrise_scene_core::author_view::TerrainBackfacesPreview;
 
 pub(super) struct Target<M: BackfaceMaterial> {
     pub source: Handle<M>,

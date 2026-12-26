@@ -157,7 +157,7 @@ fn terrain_backfaces_toggle_off_restores_with_bounded_work() {
     assert_eq!(
         app.world()
             .resource::<TerrainBackfacesPreview>()
-            .active_targets,
+            .active_targets(),
         150
     );
     app.world_mut()
@@ -167,7 +167,7 @@ fn terrain_backfaces_toggle_off_restores_with_bounded_work() {
     assert_eq!(
         app.world()
             .resource::<TerrainBackfacesPreview>()
-            .active_targets,
+            .active_targets(),
         86
     );
     assert!(

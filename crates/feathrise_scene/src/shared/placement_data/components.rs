@@ -516,13 +516,7 @@ mod rain_shelter_gate_tests {
     } // 完成共享门生命周期回归。
 } // 完成门内部集成测试。
 
-/// 标记直接由一条primitive摆放记录生成的唯一可视子实体。
-///
-/// 【功能设计】直接primitive没有Scene0对象层级和`GltfMeshName`，中央视口只能
-/// 通过本标记命中其可视网格，再从祖先`ScenePlacementInstance`恢复整条摆放记录；
-/// 该路径不会伪造Blender节点或Scene0展开需求。
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct ScenePlacementPrimitiveVisual;
+pub use feathrise_scene_core::placement::ScenePlacementPrimitiveVisual;
 
 /// 内置参数网格的唯一可视子节点；父根只通过精确地址替换或切换它的碰撞。
 #[derive(Component)]

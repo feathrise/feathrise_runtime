@@ -21,6 +21,8 @@ pub(super) struct Context {
     pub entity: Entity,
     pub path: SceneInstancePath,
     pub schedule: Schedule,
+    // 仅父图独立地形按需分配，普通子场景不持有地面版本或页窗口。
+    pub ground: Option<Box<super::super::terrain_queries::TerrainSurfaceContent>>,
     pub follow: Schedule,
     pub initialized: bool,
     pub ready: bool,
@@ -32,6 +34,7 @@ pub(super) struct Batch {
     pub root: Entity,
     pub graph: Arc<[ExpandedSceneInstance]>,
     pub revision: u64,
+    pub ground_revision: u64,
     pub next: usize,
     pub contexts: Vec<Context>,
     pub index: BTreeMap<SceneInstancePath, Entity>,
@@ -86,6 +89,12 @@ pub(in crate::scenes::dynamic_scene) struct SubsceneRuntime {
 }
 
 impl SubsceneRuntime {
+    pub(in crate::scenes::dynamic_scene) fn active_ground(&self, owner: &SceneId) -> Option<(Entity, u64)> {
+        if self.root_scene_id.as_ref().is_some_and(|id| id != owner) { return None; }
+        let batch = self.active.as_ref()?;
+        Some((batch.root, batch.ground_revision))
+    }
+
     /// 只公开已原子采用批次的身份索引，查询方不接触候选或退役事务。
     pub(in crate::scenes::dynamic_scene) fn active_entity(&self, path: &SceneInstancePath) -> Option<Entity> {
         self.active.as_ref()?.index.get(path).copied()
@@ -99,7 +108,7 @@ impl SubsceneRuntime {
     /// 无窗口查询回归只安装小型已采用地址表，不构造正式加载/GPU后台事务。
     #[cfg(any(test, feature = "runtime_test_support"))]
     pub(in crate::scenes::dynamic_scene) fn test_active(root: Entity, index: BTreeMap<SceneInstancePath, Entity>) -> Self {
-        Self { active: Some(Batch {root, index, graph: Arc::from([]), revision:1, next:0,
+        Self { active: Some(Batch {root, index, ground_revision: 0, graph: Arc::from([]), revision:1, next:0,
             contexts:Vec::new(), leases:Vec::new(), cursor:0, prepared:0, fall_thresholds:Default::default(),
             cleanup:Vec::new(), retirement_cursor:0, cleanup_started:false}), ..Default::default() }
     }

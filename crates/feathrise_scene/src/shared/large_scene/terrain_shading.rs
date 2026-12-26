@@ -4,11 +4,7 @@
 use bevy::prelude::*; // 读取临时预览资源并增量修改地表材质资产。
 use feathrise_environment::terrain_surface::TerrainSurfaceMaterial; // 三类大场景共用的最终地表材质类型。
 
-/// 场景页地形着色选择只在本次运行生效，不写入settings.json或地形作者文件。
-#[derive(Resource, Default)]
-pub struct TerrainShadingPreview {
-    pub flat: bool, // 关闭F12仍用于玩家视角；切换场景由当前场景的临时选择决定。
-}
+pub use feathrise_scene_core::author_view::TerrainShadingPreview;
 
 /// 在预览或地表资产真实换代时，把当前着色模式写入地形材质。
 pub(crate) fn sync_large_scene_shading(

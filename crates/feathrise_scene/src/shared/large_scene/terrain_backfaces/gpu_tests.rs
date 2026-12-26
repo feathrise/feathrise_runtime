@@ -76,9 +76,8 @@ fn terrain_backfaces_gpu_four_material_paths_and_restore() {
             .disable::<WinitPlugin>()
             .disable::<bevy::log::LogPlugin>(),
     )
-    .add_plugins((TerrainSurfacePlugin, ClipmapHeightMaterialPlugin))
-    .init_resource::<feathrise_scene_content::ActiveDynamicScene>()
-    .init_resource::<crate::DynamicClipmapGroundSurface>(); // 高度插件自带覆盖系统的合法空场景上下文。
+    .add_plugins((TerrainSurfacePlugin, ClipmapHeightMaterialPlugin));
+    crate::scenes::dynamic_scene::init_clipmap_overlay_fixture(&mut app);
     super::install(&mut app);
     // 默认管线渲染会把RenderApp移到渲染线程，必须在启动前安装同线程的管线错误检查。
     app.sub_app_mut(bevy::render::RenderApp).add_systems(

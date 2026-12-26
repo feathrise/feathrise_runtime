@@ -55,6 +55,79 @@ fn active_terrain() -> (App, SceneId, Entity) {
     (app, map, terrain)
 }
 
+#[test]
+fn terrain_ground_epoch_rejects_replaced_retired_and_switched_surfaces_but_keeps_page_changes() {
+    use crate::scenes::dynamic_scene::{
+        TerrainObjectQueries, clipmap::{DynamicClipmapGroundSurface, test_ground_snapshot},
+        voxel_objects::VoxelObjectRuntime,
+    };
+    use bevy::ecs::system::RunSystemOnce;
+    use feathrise_scene_core::residency::{ResidentSceneToken, SceneResidencyActivity};
+
+    let (mut app, map, entity) = active_terrain();
+    let world = app.world_mut();
+    let capture = |world: &mut World| {
+        let id = map.clone();
+        world.run_system_once(move |queries: TerrainObjectQueries| {
+            (queries.ground_epoch(&id), queries.snapshot_versioned(entity, &id).map(|(_, _, version)| version))
+        }).unwrap()
+    };
+    let current = |world: &mut World, version: &crate::TerrainSurfaceVersion| {
+        let id = map.clone();
+        let version = version.clone();
+        world.run_system_once(move |queries: TerrainObjectQueries| queries.is_surface_current(&id, &version)).unwrap()
+    };
+    // 同一活动实体的有效三角面换代，旧任务即使场景和作者修订都没动也不能采用。
+    let collider = world.spawn_empty().id();
+    {
+        let mut runtime = table_mut::<VoxelObjectRuntime>(world, entity);
+        runtime.active = Some(collider);
+        runtime.display_query = Some(avian3d::prelude::Collider::cuboid(1., 2., 3.));
+    }
+    drive(world);
+    let (first, version) = capture(world);
+    let version = version.unwrap();
+    assert!(first.is_some() && current(world, &version));
+    table_mut::<VoxelObjectRuntime>(world, entity).generation += 1;
+    assert!(!current(world, &version));
+    drive(world);
+    let (second, replacement) = capture(world);
+    assert_ne!(first, second);
+    table_mut::<VoxelObjectRuntime>(world, entity).active = None;
+    assert!(!current(world, &replacement.unwrap()));
+    drive(world);
+    let (retired, missing) = capture(world);
+    assert_ne!(second, retired);
+    assert!(missing.is_none());
+
+    let mut snapshot = test_ground_snapshot();
+    snapshot.scene_id = map.clone();
+    table_mut::<DynamicClipmapGroundSurface>(world, entity).snapshot = Some(snapshot);
+    drive(world);
+    let (epoch, original) = capture(world);
+    let original = original.unwrap();
+    table_mut::<DynamicClipmapGroundSurface>(world, entity).snapshot.as_mut().unwrap().missing_pages[0] ^= UVec4::ONE;
+    drive(world);
+    let (again, page) = capture(world);
+    assert_eq!(epoch, again);
+    assert!(page.unwrap() != original && current(world, &original));
+    world.insert_resource(SceneResidencyActivity { enabled: true, switching: true, ..default() });
+    assert!(capture(world).0.is_none() && !current(world, &original));
+    world.insert_resource(SceneResidencyActivity { enabled: true, active: Some(ResidentSceneToken(97)), ..default() });
+    let replacement = capture(world).0;
+    assert_ne!(replacement, epoch);
+    let root = world.resource::<SubsceneRuntime>().active.as_ref().unwrap().root;
+    world.increment_change_tick();
+    world.get_mut::<SubsceneActive>(root).unwrap().set_changed();
+    assert_eq!(capture(world).0, replacement, "子场景内容更新不改变父图活动门");
+    world.entity_mut(root).remove::<SubsceneActive>();
+    assert!(capture(world).0.is_none() && !current(world, &original));
+    world.increment_change_tick();
+    world.entity_mut(root).insert(SubsceneActive);
+    let reactivated = capture(world).0;
+    assert!(reactivated.is_some() && reactivated != replacement);
+}
+
 fn vegetation(world: &mut World, entity: Entity, phase: DynamicVegetationPhase, detail: &str) {
     let mut vegetation = table_mut::<DynamicVegetationStatus>(world, entity);
     vegetation.phase = phase;
@@ -84,7 +157,11 @@ fn terrain_readiness_recovers_on_the_same_active_batch_after_a_pose_change() {
     world.resource_mut::<SceneInstanceGraph>().instances = next;
     world.resource_mut::<SceneInstanceGraph>().revision = 3;
     vegetation(world, terrain, DynamicVegetationPhase::Building, "正在重建测试植被");
+    let stamp = world.entity(root).get_ref::<SubsceneActive>().unwrap().last_changed();
+    world.increment_change_tick();
     drive(world);
+    assert_eq!(world.entity(root).get_ref::<SubsceneActive>().unwrap().last_changed(), stamp,
+        "父图独立地形移动不应撤销子场景拾取");
     assert_eq!(world.get::<Transform>(terrain).unwrap().translation.y, 5.);
     let pending = world.resource::<SubsceneRuntimeStatus>();
     assert!(pending.ready && pending.loading_detail.is_some());
@@ -101,6 +178,66 @@ fn terrain_readiness_recovers_on_the_same_active_batch_after_a_pose_change() {
     assert!(status.loading_detail.is_none(), "同批地形已恢复，仍显示 {:?}", status.loading_detail);
     assert_eq!(prepared_during_update, 0);
     assert!(status.ready && status.prepared == status.total && status.applied_revision == 3);
+}
+
+#[test]
+fn subscene_pose_slices_revoke_picks_before_the_full_revision_is_published() {
+    use feathrise_scene_content::SceneInstanceId;
+    let (mut app, map, _) = active_terrain();
+    let world = app.world_mut();
+    let child = SceneId::parse("MAP-child").unwrap();
+    let handles = world.resource::<SceneContentRegistry>().handles(&map).unwrap().clone();
+    world.resource_mut::<SceneContentRegistry>().scenes.insert(child.clone(), handles);
+    // 在已采用批次上建立 33 个同源兄弟，沿用生产上下文和姿态比较，仅隔离素材调度。
+    let mut batch = world.resource_mut::<SubsceneRuntime>().active.take().unwrap();
+    let root = batch.root;
+    let mut nodes = batch.graph.to_vec();
+    let parent = nodes[0].clone();
+    for index in 0..33 {
+        nodes.push(ExpandedSceneInstance {
+            path: parent.path.child(SceneInstanceId::parse(format!("child-{index}")).unwrap()),
+            source_scene_id: child.clone(), ..parent.clone()
+        });
+    }
+    batch.graph = nodes.clone().into();
+    let generation = world.resource::<SubsceneRuntime>().generation;
+    while batch.next < batch.graph.len() { create_contexts(world, generation, &mut batch, None); }
+    for context in batch.contexts.iter_mut().skip(1) {
+        context.initialized = true;
+        context.schedule = Schedule::default();
+        context.follow = Schedule::default();
+    }
+    let first = batch.contexts[1].entity;
+    let last = batch.contexts.last().unwrap().entity;
+    for node in nodes.iter_mut().skip(2) {
+        node.local_transform.translation[1] = 5.;
+        node.transform.translation[1] = 5.;
+    }
+    let next: Arc<[_]> = nodes.into();
+    let update = planning::compare(root, 3, batch.graph.clone(), next.clone());
+    assert!(!update.structural && update.poses.len() == 33);
+    world.resource_mut::<SubsceneRuntime>().active = Some(batch);
+    world.resource_mut::<SubsceneRuntime>().transform_update = Some(update);
+    world.resource_mut::<SceneInstanceGraph>().instances = next;
+    world.resource_mut::<SceneInstanceGraph>().revision = 3;
+    let stamp = |world: &World| world.entity(root).get_ref::<SubsceneActive>().unwrap().last_changed();
+    let before = stamp(world);
+    world.increment_change_tick(); // 直接调用独占驱动，显式区分三个帧刻度。
+    drive(world);
+    let partial = stamp(world);
+    assert_ne!(partial, before, "首批姿态已变，旧点击必须立即失效");
+    assert_eq!(world.resource::<SubsceneRuntimeStatus>().applied_revision, 2);
+    assert_eq!(world.get::<Transform>(first).unwrap().translation.y, 5.);
+    assert_eq!(world.get::<Transform>(last).unwrap().translation.y, 0.);
+    world.increment_change_tick();
+    drive(world);
+    let complete = stamp(world);
+    assert_ne!(complete, partial);
+    assert_eq!(world.get::<Transform>(last).unwrap().translation.y, 5.);
+    assert_eq!(world.resource::<SubsceneRuntimeStatus>().applied_revision, 3);
+    world.increment_change_tick();
+    drive(world);
+    assert_eq!(stamp(world), complete, "稳定帧不得反复撤销点击");
 }
 
 #[test]
