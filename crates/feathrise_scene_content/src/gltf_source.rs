@@ -34,6 +34,11 @@ impl Plugin for GltfSourceIdentityPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<GltfExtensionHandlers>()
             .register_type::<EmbeddedNodeIndex>()
+            .register_type::<crate::humanoid::JointRole>()
+            .register_type::<crate::wearables::Garment>()
+            .register_type::<crate::wearables::InvalidGarment>()
+            .register_type::<crate::sockets::WeaponLayout>()
+            .add_observer(crate::sockets::align_ready)
             .register_type::<EmbeddedPrimitive>()
             .register_type::<RayCastBackfaces>();
         app.world().resource::<GltfExtensionHandlers>().0.try_write()
@@ -47,6 +52,7 @@ struct RecordSourceNodes {
     animation_names: Option<Arc<[String]>>,
     events: AnimationEventTracks,
     rest_nodes: RestNodeIndex,
+    sockets: crate::sockets::WeaponPoints<Entity>,
 }
 
 impl GltfExtensionHandler for RecordSourceNodes {
@@ -83,11 +89,30 @@ impl GltfExtensionHandler for RecordSourceNodes {
     fn on_gltf_node(&mut self, _: &mut LoadContext<'_>, node: &gltf::Node, entity: &mut EntityWorldMut) {
         // 文件层级中的真实索引不依赖节点名称；World 实例复制后仍可用于来源核验。
         entity.insert(EmbeddedNodeIndex(node.index()));
+        if let Some(name) = node.name() { self.sockets.record(name, entity.id()); }
+        if let Some(raw) = node.extras()
+            && let Ok(extras) = serde_json::from_str(raw.get())
+        {
+            match crate::humanoid::explicit(&extras) {
+                Ok(Some(role)) => { entity.insert(crate::humanoid::JointRole(role.to_owned())); }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!("节点 {} 的人形定义无效：{error}", node.index());
+                    entity.insert(crate::humanoid::JointRole::invalid());
+                }
+            }
+            match crate::wearables::read(&extras) {
+                Ok(Some(part)) => { entity.insert(part); }
+                Ok(None) => {}
+                Err(error) => { entity.insert(crate::wearables::InvalidGarment(error)); }
+            }
+        }
         apply_node_morph_weights(entity, node.weights());
         self.rest_nodes.record(node.index(), entity.id());
     }
 
     fn on_scene_completed(&mut self, _: &mut LoadContext<'_>, _: &gltf::Scene, root: Entity, world: &mut World) {
+        std::mem::take(&mut self.sockets).finish(root, world);
         // 各场景共享同一份片段目录，默认场景不一定是 Scene0。
         let mut root = world.entity_mut(root);
         if let Some(names) = self.animation_names.as_ref().filter(|names| !names.is_empty()) {

@@ -379,6 +379,7 @@ mod tests {
                 rotation: [0., 0., 0., 1.],
                 scale: [1.; 3],
             },
+            garments: vec![],
             attachments: vec![],
             idle: None,
         });

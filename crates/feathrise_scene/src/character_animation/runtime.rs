@@ -256,6 +256,7 @@ impl Plugin for AnimationControllerPlugin {
         app.init_asset::<ControllerAsset>()
             .init_asset_loader::<Loader>()
             .init_resource::<Preparation>()
+            .add_observer(wake_rig)
             .add_systems(
                 PostUpdate,
                 (
@@ -274,6 +275,17 @@ impl Plugin for AnimationControllerPlugin {
                     .before(bevy::animation::advance_animations),
             );
     }
+}
+
+/// 异步实例可能先生成播放器。无目标的子树只检查一次，第一枚目标到达时再尝试绑定。
+#[derive(Component)]
+struct WaitingForTargets;
+
+fn wake_rig(event: On<Add<bevy::animation::AnimationTargetId>>, mut commands: Commands,
+    owners: Query<&bevy::animation::AnimatedBy>, waiting: Query<(), With<WaitingForTargets>>) {
+    if waiting.is_empty() { return; }
+    let player = owners.get(event.entity).map_or(event.entity, |owner| owner.0);
+    if waiting.contains(player) { commands.entity(player).try_remove::<WaitingForTargets>(); }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -502,7 +514,7 @@ fn prepare_actors(
         &mut AnimationPlayer,
         Option<&AnimationGraphHandle>,
         Option<&PlaybackOwner>,
-    )>,
+    ), Without<WaitingForTargets>>,
     rigs: Query<RigNode<'_>>,
 ) {
     for (entity, binding, mut status, mut pending, active, action, cinematic) in &mut actors {
@@ -549,6 +561,10 @@ fn prepare_actors(
                 continue; // 只有一个剪辑复制/重映射工作槽，稳定播放不中断。
             }
             let Some(rig) = Rig::capture(binding.player, &rigs) else {
+                // 播放器自身尚未命名时只读取根节点，不等待已经存在的目标再次加入。
+                if rigs.get(binding.player).is_ok_and(|node| node.0.is_some()) {
+                    commands.entity(binding.player).insert(WaitingForTargets);
+                }
                 continue;
             };
             pending.player = Some(binding.player);
@@ -622,6 +638,9 @@ fn prepare_actors(
                 &sources.server,
                 sources.nodes.as_deref(),
                 sources.worlds.as_deref(),
+                asset.compiled.source.preview_model.as_deref()
+                    .filter(|_| asset.compiled.source.layers.iter().any(|layer| layer.kind == LayerKind::Movement))
+                    .map(|path| (path, key.rig.as_ref())),
             ) {
                 Ok(Some(clips)) => {
                     let key = key.clone();
@@ -1303,6 +1322,8 @@ impl NodeOutput {
 
 #[cfg(test)]
 mod tests {
+    mod fixtures;
+    mod humanoid;
     mod members;
     mod notifications;
     use std::time::{Duration, Instant};
@@ -1384,7 +1405,7 @@ mod tests {
         configure(&mut definition);
         let asset = ControllerAsset::new(definition).unwrap();
         let sources = prepare::capture_sources(&asset.references, &HashMap::from([("fixture.glb".into(), file)]),
-            world.resource::<Assets<Gltf>>(), world.resource::<Assets<AnimationClip>>(), world.resource::<AssetServer>(), None, None)
+            world.resource::<Assets<Gltf>>(), world.resource::<Assets<AnimationClip>>(), world.resource::<AssetServer>(), None, None, None)
             .unwrap().unwrap();
         let computed = prepare::compute(Arc::clone(&asset.compiled), Arc::clone(&rig), sources, base, true).unwrap();
         let prepared = world.resource_scope(|world, mut graphs: Mut<Assets<AnimationGraph>>| {
@@ -1815,10 +1836,14 @@ mod tests {
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(16)));
         let rig = app.world_mut().spawn((Name::new("Rig"), AnimationPlayer::default())).id();
         let bone_id: AnimationTargetId = ["Rig", "Bone"].into_iter().collect();
-        app.world_mut().spawn((Name::new("Bone"), Transform::default(), AnimatedBy(rig), ChildOf(rig), bone_id));
         let empty = app.world_mut().resource_mut::<Assets<ControllerAsset>>()
             .add(ControllerAsset::new(ControllerDefinition::empty()).unwrap());
         let actor = app.world_mut().spawn(ControllerBinding::new(empty.clone(), rig)).id();
+        app.update();
+        assert!(app.world().get::<WaitingForTargets>(rig).is_some());
+        app.world_mut().spawn((Name::new("Bone"), Transform::default(), AnimatedBy(rig), ChildOf(rig), bone_id));
+        app.update();
+        assert!(app.world().get::<WaitingForTargets>(rig).is_none());
         let adopt = |app: &mut App, handle: &Handle<ControllerAsset>| {
             let started = Instant::now();
             loop {

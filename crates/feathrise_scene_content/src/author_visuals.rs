@@ -36,6 +36,9 @@ pub struct AuthorPrefab {
     /// None为工程定义的内置胶囊；外部模型保留完整Scene0和原骨架。
     pub model: Option<String>,
     pub transform: AuthorPose,
+    /// 与身体共用一份骨架的独立部件，旧预览消息默认不穿戴。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub garments: Vec<String>,
     pub attachments: Vec<AuthorAttachment>,
     pub idle: Option<AuthorAnimation>,
 }
@@ -152,6 +155,8 @@ impl AuthorPrefab {
                 && p.rotation.iter().map(|v| v * v).sum::<f32>() > 0.5
         }
         if self.model.as_ref().is_some_and(|v| !path(v))
+            || (!self.garments.is_empty() && self.model.is_none())
+            || self.garments.iter().any(|v| !path(v))
             || !pose(&self.transform)
             || self.attachments.len() > 32
             || self.attachments.iter().any(|v| {

@@ -2,11 +2,6 @@
 
 use super::*;
 use crate::character_animation::{AnimationEventPhase::*, State};
-use bevy::{
-    asset::io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}},
-    gltf::{GltfPlugin, gltf::binary::{Glb, Header}},
-    mesh::MeshPlugin, transform::TransformPlugin, world_serialization::WorldAsset,
-};
 use serde_json::json;
 
 fn fixture(events: bool, blend_space: bool) -> (App, Entity, Entity) {
@@ -34,30 +29,7 @@ fn fixture_with_markers(events: bool, blend_space: bool, extra: &[serde_json::Va
     if !events {
         document["animations"][0]["extras"].as_object_mut().unwrap().remove("feathriseEvents");
     }
-    let bytes = Glb {
-        header: Header { magic: *b"glTF", version: 2, length: 0 },
-        json: serde_json::to_vec(&document).unwrap().into(), bin: Some(binary.into()),
-    }.to_vec().unwrap();
-    let files = Dir::default();
-    files.insert_asset(std::path::Path::new("motion.glb"), bytes);
-    let mut app = App::new();
-    app.register_asset_source(AssetSourceId::Default, AssetSourceBuilder::new(move || {
-        Box::new(MemoryAssetReader { root: files.clone() })
-    })).add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin, MeshPlugin, GltfPlugin::default(),
-        AnimationPlugin, AnimationControllerPlugin))
-        .init_asset::<WorldAsset>().init_asset::<StandardMaterial>().init_asset::<Image>();
-    app.finish();
-    app.cleanup();
-    // 工作台先采用模型，再把同一路径的动作绑定到它。二次读取任何失去强引用的标签
-    // 都会让 Bevy 重载父 Gltf，视口因此销毁刚挂上控制器的角色并重复进入准备阶段。
-    let model = app.world().resource::<AssetServer>().load::<Gltf>("motion.glb");
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while app.world().resource::<Assets<Gltf>>().get(&model).is_none() {
-        app.update();
-        assert!(Instant::now() < deadline, "真实预览模型未能就绪");
-        std::thread::yield_now();
-    }
-    for _ in 0..4 { app.update(); }
+    let (mut app, model) = fixtures::load_glb(document, binary);
     let generation = app.world().resource::<Preparation>().source_revision(model.id());
     let mut definition = ControllerDefinition::empty();
     definition.layers.push(Layer { kind: LayerKind::Base, initial: "walk".into(), transitions: Vec::new(), states: vec![State {
@@ -86,18 +58,8 @@ fn fixture_with_markers(events: bool, blend_space: bool, extra: &[serde_json::Va
     world.spawn((Name::new("Bone"), ChildOf(player), Transform::IDENTITY, AnimatedBy(player), target));
     let spine: AnimationTargetId = ["Rig", "Spine"].into_iter().collect();
     world.spawn((Name::new("Spine"), ChildOf(player), Transform::IDENTITY, AnimatedBy(player), spine));
-    let controller = world.resource_mut::<Assets<ControllerAsset>>().add(ControllerAsset::new(definition).unwrap());
-    let mut inputs = ControllerInputs::default();
-    inputs.set_paused(true);
-    if blend_space { inputs.set_overlays(&[(LayerKind::Base, "run".into())]); }
-    let actor = world.spawn((ControllerBinding::new(controller, player), inputs)).id();
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !app.world().get::<ControllerStatus>(actor).unwrap().ready() {
-        app.update();
-        let status = app.world().get::<ControllerStatus>(actor).unwrap();
-        assert!(status.error.is_none() && Instant::now() < deadline, "{status:?}");
-        std::thread::yield_now();
-    }
+    let overlays = [(LayerKind::Base, "run".into())];
+    let actor = fixtures::bind(&mut app, player, definition, if blend_space { &overlays } else { &[] });
     assert_eq!(app.world().resource::<Preparation>().source_revision(model.id()), generation,
         "控制器绑定同一个已加载模型时意外触发了热更新");
     (app, actor, player)

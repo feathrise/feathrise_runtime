@@ -103,25 +103,14 @@ fn build_target_map(
             continue;
         }
         let model_target = path.iter().map(|s| s.as_str()).collect();
-        let is_mixamo_bone = path.iter().any(|name| name.starts_with("mixamorig:"));
-        let mut source_path = path.clone();
-        source_path[0] = anim_root_name.to_string();
-        targets
-            .entry(source_path.iter().map(|s| s.as_str()).collect())
-            .or_insert(RetargetTarget {
-                model_target,
-                is_mixamo_bone,
-            });
-        if let Some(first_bone) = path.iter().position(|name| name.starts_with("mixamorig:")) {
-            // 模型可能在根与Mixamo首骨之间多出Armature；动画文件仍使用源根/首骨路径。
-            let mut source_path = Vec::with_capacity(path.len() - first_bone + 1);
-            source_path.push(anim_root_name.to_string());
-            source_path.extend(path[first_bone..].iter().cloned());
+        let (is_mixamo_bone, suffixes) = feathrise_scene_content::humanoid::external_paths(path);
+        for suffix in suffixes {
+            let source_path = std::iter::once(anim_root_name).chain(suffix.iter().map(String::as_str));
             targets
-                .entry(source_path.iter().map(|s| s.as_str()).collect())
+                .entry(source_path.collect())
                 .or_insert(RetargetTarget {
                     model_target,
-                    is_mixamo_bone: true,
+                    is_mixamo_bone,
                 });
         }
     }

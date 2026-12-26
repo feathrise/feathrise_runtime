@@ -1,6 +1,7 @@
 //! 骨架身份、后台剪辑重定向和共享动画图。只有完整候选能写入正式播放器。
 
 mod groups;
+pub(super) mod rig;
 pub(super) mod events;
 pub(super) mod stride;
 pub(super) mod mixing;
@@ -8,55 +9,16 @@ pub(super) mod mixing;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use bevy::animation::{AnimatedBy, AnimationTargetId};
+#[cfg(test)]
+use bevy::animation::AnimationTargetId;
 use bevy::prelude::*;
 
 use super::definition::{ClipRef, Mask};
 use super::evaluate::Compiled;
 use crate::animation_retarget::{detect_anim_root_name, retarget_clip};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Rig {
-    root: String,
-    bones: Vec<(Vec<String>, AnimationTargetId)>,
-}
-
-pub(super) type RigNode<'a> = (
-    Option<&'a Name>,
-    Option<&'a AnimationTargetId>,
-    Option<&'a AnimatedBy>,
-    Option<&'a Children>,
-);
-
-impl Rig {
-    pub fn capture(player: Entity, nodes: &Query<RigNode<'_>>) -> Option<Self> {
-        let root = nodes.get(player).ok()?.0?.as_str().to_owned();
-        let mut bones = Vec::new();
-        let mut stack = vec![(player, Vec::new())];
-        while let Some((entity, mut path)) = stack.pop() {
-            let Ok((name, target, animated_by, children)) = nodes.get(entity) else {
-                continue;
-            };
-            if animated_by.is_some_and(|owner| owner.0 != player) {
-                continue; // 嵌套模型的独立播放器不能污染角色参考骨架。
-            }
-            if let Some(name) = name {
-                path.push(name.as_str().to_owned());
-            }
-            if let Some(target) = target.filter(|_| !path.is_empty()) {
-                bones.push((path.clone(), *target));
-            }
-            if let Some(children) = children {
-                stack.extend(children.iter().map(|child| (child, path.clone())));
-            }
-        }
-        if bones.is_empty() {
-            return None;
-        }
-        bones.sort_unstable_by(|left, right| left.0.cmp(&right.0)); // 兼容实例不受子节点生成顺序影响。
-        Some(Self { root, bones })
-    }
-}
+pub(super) use rig::{ControllerRigNode as RigNode, Rig};
+use rig::install_masks;
 
 pub(super) struct SourceClip {
     reference: ClipRef,
@@ -65,7 +27,7 @@ pub(super) struct SourceClip {
     converted_handle: Handle<AnimationClip>,
     source_root: Option<String>,
     clip: AnimationClip,
-    legs: Option<stride::Legs>,
+    legs: Option<Arc<stride::Legs>>,
 }
 
 pub(super) fn wanted(compiled: &Compiled) -> HashSet<ClipRef> {
@@ -86,6 +48,7 @@ pub(super) fn capture_sources(
     server: &AssetServer,
     nodes: Option<&Assets<bevy::gltf::GltfNode>>,
     worlds: Option<&Assets<bevy::world_serialization::WorldAsset>>,
+    model: Option<(&str, &Rig)>,
 ) -> Result<Option<Vec<SourceClip>>, String> {
     let mut ready = Vec::with_capacity(references.len());
     for reference in references {
@@ -116,6 +79,10 @@ pub(super) fn capture_sources(
         } else { None };
         ready.push((reference, handle, gltf, clip, events));
     }
+    // 同一模型的循环共享一次静置骨链快照。外部动作不读取来源腿长，避免按其他角色的比例校准。
+    let legs = model.and_then(|(path, rig)| {
+        stride::Legs::capture(rig, gltfs.get(sources.get(path)?)?, nodes?).map(Arc::new)
+    });
     // 所有句柄都就绪后才复制一份短时冻结输入。任务挂起时沿用上一张图。
     Ok(Some(
         ready
@@ -127,7 +94,7 @@ pub(super) fn capture_sources(
                 converted_handle: clips.reserve_handle(),
                 source_root: detect_anim_root_name(gltf),
                 clip: clip.clone(),
-                legs: nodes.and_then(|nodes| stride::Legs::capture(gltf, nodes)),
+                legs: legs.clone().filter(|_| model.is_some_and(|(path, _)| reference.path == path)),
             })
             .collect(),
     ))
@@ -182,15 +149,11 @@ pub(super) fn compute(
         .filter_map(|state| state.clip.as_ref())
         .filter(|clip| Some(&clip.path) == compiled.source.preview_model.as_ref())
         .collect();
-    let legs = stride::targets(&rig);
-    if let Some(ids) = &legs {
-        for source in &sources {
-            // 重定向或外部动作的原始腿长不代表目标角色，不能用它推算当前步幅。
-            if walking.contains(&source.reference) && source.clip.curves().keys().all(|id|bone_ids.contains(id))
-                && let Some(distance) = source.legs.as_ref().and_then(|rest| rest.measure(&source.clip, ids))
-            {
-                strides.insert(source.reference.clone(), distance);
-            }
+    for source in &sources {
+        if walking.contains(&source.reference) && source.clip.curves().keys().all(|id| bone_ids.contains(id))
+            && let Some(distance) = source.legs.as_ref().and_then(|rest| rest.measure(&source.clip))
+        {
+            strides.insert(source.reference.clone(), distance);
         }
     }
     let event_tracks = events::compile(&sources);
@@ -215,9 +178,8 @@ pub(super) fn compute(
                     .filter(|id| bone_ids.contains(id))
                     .count();
                 (remapped > count).then_some(candidate)
-            } else if count>0 && !strides.is_empty() && walking.contains(&source.reference)
-                && let (Some(rest), Some(ids)) = (&source.legs, &legs)
-                && rest.fill_rest(&mut source.clip, ids)
+            } else if count > 0 && count == source.clip.curves().len() && !strides.is_empty() && walking.contains(&source.reference)
+                && let Some(rest) = &source.legs && rest.fill_rest(&mut source.clip)
             {
                 Some(source.clip)
             } else {
@@ -256,51 +218,6 @@ pub(super) fn compute(
         durations,
         mixing,
     })
-}
-
-fn install_masks(
-    graph: &mut AnimationGraph,
-    rig: &Rig,
-    explicit: Option<&str>,
-) -> Result<Option<(u64, u64)>, String> {
-    let mut roots = rig.bones.iter().filter(|(path, _)| {
-        let name = path.last().unwrap(); // Rig 仅收集有名称路径的目标。
-        if let Some(explicit) = explicit {
-            name == explicit || path.join("/") == explicit
-        } else {
-            let leaf = name.rsplit(':').next().unwrap_or(name);
-            leaf.eq_ignore_ascii_case("spine")
-        }
-    });
-    let Some((root, _)) = roots.next() else {
-        return if let Some(name) = explicit {
-            Err(format!("当前角色找不到上半身根骨骼 {name}"))
-        } else {
-            Ok(None)
-        };
-    };
-    if roots.next().is_some() {
-        return Err("上半身根骨骼有重名，请填写完整骨骼路径".into());
-    }
-    if rig.bones.iter().all(|(path, _)| path.starts_with(root)) {
-        return Ok(None); // 上半身根覆盖整套骨架时没有能与其互补的下半身。
-    }
-    // 旧 RPG 动画图可以作为基图。新组只使用空闲位，保证现有技能和演出节点索引与遮罩有效。
-    let reserved = graph
-        .mask_groups
-        .values()
-        .copied()
-        .chain(graph.graph.node_weights().map(|node| node.mask))
-        .fold(0_u64, |union, mask| union | mask);
-    let mut free = (0..64)
-        .rev()
-        .filter(|index| reserved & (1_u64 << index) == 0);
-    let upper = free.next().ok_or("动画图缺少可分配的骨骼组")?;
-    let lower = free.next().ok_or("动画图缺少可分配的骨骼组")?;
-    for (path, target) in &rig.bones {
-        graph.add_target_to_mask_group(*target, if path.starts_with(root) { upper } else { lower });
-    }
-    Ok(Some((1_u64 << upper, 1_u64 << lower)))
 }
 
 pub(super) struct Prepared {
@@ -432,6 +349,7 @@ mod tests {
         let leg: AnimationTargetId = ["Model", "Leg"].into_iter().collect();
         let rig = Arc::new(Rig {
             root: "Model".into(),
+            roles: [("Spine".to_owned(), Some(0))].into_iter().collect(),
             bones: vec![
                 (vec!["Model".into(), "Spine".into()], spine),
                 (vec!["Model".into(), "Leg".into()], leg),

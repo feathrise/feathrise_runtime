@@ -9,6 +9,9 @@ pub use project::editor_component::{EditorComponentAppExt, EditorAssetPath, Edit
 pub use feathrise_scene::ScenePlacementInstance;
 /// 工程通过已有角色控制器提交混合参数、读取实际权重，并指定通知系统的执行顺序。
 pub use feathrise_scene::character_animation;
+/// 工程只需依赖 SDK 即可读取角色关节、绑定服装和对齐武器。
+pub use feathrise_scene::wearables;
+pub use feathrise_scene_content::{humanoid, sockets, two_bone};
 /// 角色控制器的真实播放通知，工程可直接用 MessageReader 读取。
 pub use feathrise_scene::character_animation::{AnimationEventMarker, AnimationEventNotification, AnimationEventPhase};
 /// 实时玩法、作者时间轴和宣传片固定帧导出共享的场景演出契约。

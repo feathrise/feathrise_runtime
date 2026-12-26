@@ -37,6 +37,10 @@ mod distribution; // 编辑器和运行时共享的确定性植被散布纯函�
 mod loaders; // 接管场景复合JSON和水域原始R8加载器。
 pub mod gltf_source; // 场景与独立动画宿主共用加载器和来源身份。
 pub mod animation_events; // 动画文件作者和播放端共享的通知格式、时间校验及来源。
+pub mod humanoid; // 人形关节别名、作者定义和挂载节点的唯一解析入口。
+pub mod sockets; // GLB 挂点和握把对齐供预览与游戏共用。
+pub mod two_bone;
+pub mod wearables; // 蒙皮节点的装配、身体遮挡和染色约定。
 mod placement_glb; // Blender 和 Feathrise 共享同一个摆放源。
 mod local_light;
 pub use local_light::{LocalLightParameters, RectLightParameters, SceneLocalLight};

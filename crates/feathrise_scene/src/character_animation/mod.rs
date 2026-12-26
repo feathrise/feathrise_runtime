@@ -15,7 +15,8 @@ pub use definition::{
 pub use evaluate::{ActionStateWindow, ControllerInputs, LayerStatus};
 pub use feathrise_scene_content::animation_events::{AnimationEventMarker, AnimationEventTracks};
 pub use messages::{AnimationEventNotification, AnimationEventPhase};
-pub use prepare::stride::resolve_humanoid_legs;
+pub use prepare::rig::{ControllerRigNode, assign_humanoid_masks};
+pub use prepare::stride::{resolve_humanoid_leg_entities, resolve_humanoid_legs};
 pub use rig_player::resolve_controller_player;
 pub use runtime::{
     ActionStatus, ActionWindow, AnimationControllerPlugin, ControllerAction, ControllerAsset,

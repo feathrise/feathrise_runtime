@@ -9,6 +9,7 @@ mod application;
 pub mod animation_retarget; // SDK作者预览与游戏共享跨GLB骨架映射和骨长保护，不依赖应用角色类型。
 pub mod character_animation; // 角色控制器的作者数据、规则求值和实际骨骼播放共用一套接口。
 pub mod author_view;
+pub mod wearables;
 pub mod paint_surface; // 只读地形种植、地表和体素编辑几何。
 pub use application::{SceneViewLayers, ScenePhysicsPolicy, SceneApplicationHooks, SceneApplicationStartupStatus, SceneApplicationSet, SceneCollisionParticipant, SceneRuntimeObserver, VegetationInteractionSource, WaterInteractionSource};
 pub use scenes::dynamic_scene::sources::SceneRuntimeCatalog;

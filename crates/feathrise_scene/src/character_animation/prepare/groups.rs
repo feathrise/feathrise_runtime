@@ -22,12 +22,8 @@ pub(super) fn allowed(mask: &GroupMask, graph: &AnimationGraph, rig: &Rig, masks
             Ok(rig.bones.iter().map(|(_, id)| graph.mask_groups.get(id).copied().unwrap_or_default() & include != 0).collect())
         }
         GroupMask::Custom { bones, descendants, invert } => {
-            let roots = bones.iter().map(|bone| {
-                let mut matches = rig.bones.iter().filter(|(path, _)| path.last() == Some(bone) || path.join("/") == *bone);
-                let root = &matches.next().ok_or_else(|| format!("当前模型找不到组成员指定的骨骼：{bone}"))?.0;
-                if matches.next().is_some() { return Err(format!("骨骼 {bone} 重名，请填写完整路径")); }
-                Ok(root)
-            }).collect::<Result<Vec<_>, String>>()?;
+            let roots = bones.iter().map(|bone| rig.mask_root(Some(bone))
+                .map(|path| path.expect("已指定骨骼不存在时 mask_root 返回错误"))).collect::<Result<Vec<_>, _>>()?;
             Ok(rig.bones.iter().map(|(path, _)| roots.iter().any(|root| path == *root || (*descendants && path.starts_with(root))) != *invert).collect())
         }
     }

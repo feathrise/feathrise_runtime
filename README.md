@@ -56,6 +56,16 @@ fn install(app: &mut App) {
 
 旧控制器 JSON 省略 `blend_space` 时继续按固定权重混合。Rust 代码直接构造 `StateGroup` 时，固定权重组补上 `blend_space: None`。一维组使用 `Some(BlendSpace1D { parameter, thresholds })`，阈值和成员按数组下标一一对应。
 
+### 绑定服装和手持物
+
+在加载身体前安装一次 `feathrise_runtime::wearables::WearablesPlugin`。作者预览已安装该插件，复合宿主可用 `app.is_plugin_added` 检查。将 `Wearables(vec!["clothes/jacket.glb".into()])` 放在身体的 `WorldAssetRoot`，改变列表即可换装，清空或移除即可脱下。路径相对项目资产目录。检查 `WearablesStatus` 的 `target`、`ready` 和 `error`，`active` 与 `parts` 表示已采用的部件。
+
+衣物的 Scene0 只装配带 `nodes[i].extras.feathriseGarment` 的蒙皮节点。空对象表示原色，`{"hide":["Torso"],"tint":[1,0.5,0.25,1]}` 让部件遮挡身体的 Torso 节点并按 sRGB 逐通道乘色。衣物和身体的静置关节必须兼容。骨名不同时可在角色和部件上分别写入 `extras.feathriseJoint`。运行时复用当前身体实例的关节，原骨名和动作路径保持不变。
+
+角色挂点用 `sockets::resolve` 解析到实际节点。把带 `sockets::AlignGrip(Transform::IDENTITY)` 的武器根挂到该节点下，加载完成后 `Socket_Grip` 会对齐挂点。可从根上的 `sockets::WeaponSockets` 读取该实例的剑尖和副握把。无握把时使用传入的局部变换。挂点切换、拖尾与双手持握策略由游戏决定。
+
+旧作者预览消息省略 `garments` 时默认无服装。Rust 直接构造 `AuthorPrefab` 时增加 `garments: Vec::new()`，或填写按穿戴顺序排列的部件路径。
+
 ### 用按键触发一段演出
 
 `minimal_project` 自带一段 3 秒的[工作室镜头](examples/minimal_project/assets/cinematics/studio.cinematic.json)。要用 `C` 键播放它，在 `examples/minimal_project/assets/project_rules.json` 中添加以下配置。已有规则时，将新条目加入原有的 `rules` 数组。

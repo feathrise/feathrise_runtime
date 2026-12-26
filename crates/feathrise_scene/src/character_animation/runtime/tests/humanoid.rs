@@ -1,0 +1,98 @@
+//! GLB 经过真实加载、角色绑定与准备任务后，作者语义、姿势空间和 RPG 足部查询应一致。
+use super::*;
+use crate::character_animation::{State, assign_humanoid_masks, resolve_humanoid_leg_entities};
+use bevy::world_serialization::WorldAsset;
+use feathrise_scene_content::humanoid::JointRole;
+use serde_json::json;
+
+fn gait_model() -> (App, Entity, Handle<Gltf>) {
+    // 厘米制骨架，左腿中继把局部 +X 转为模型 +Z。只看短骨名或只乘七段变换都会测错。
+    let mut data: Vec<f32> = (0..=16).map(|i| i as f32 / 16.).collect();
+    for side in 0..2 {
+        for i in 0..=16 {
+            let phase = ((i + side * 8) % 16) as f32 / 16.;
+            let (y, z) = if phase <= 0.5 { (-45., 40. - phase * 160.) } else { (-33., (phase - 0.75) * 160.) };
+            data.extend(if side == 0 { [z, y, 0.] } else { [0., y, z] });
+        }
+    }
+    let binary: Vec<_> = data.into_iter().flat_map(f32::to_le_bytes).collect();
+    let mut glb = json!({
+        "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}],
+        "nodes":[
+            {"rotation":[0,0.70710678,0,0.70710678],"scale":[0.1,0.1,0.1],"children":[1]},
+            {"name":"origin","scale":[0.1,0.1,0.1],"children":[2]},
+            {"name":"pelvis","children":[3,7,10,11]},
+            {"name":"Orbit_A7","translation":[10,0,0],"extras":{"feathriseJoint":"LeftUpLeg"},"children":[4]},
+            {"name":"L_CalfSpace","rotation":[0,-0.70710678,0,0.70710678],"children":[5]},
+            {"name":"calf_l","translation":[0,-45,0],"children":[6]},
+            {"name":"foot_l","translation":[0,-45,0]},
+            {"name":"thigh_r","translation":[-10,0,0],"children":[8]},
+            {"name":"calf_r","translation":[0,-45,0],"children":[9]},
+            {"name":"foot_r","translation":[0,-45,0]},
+            {"name":"spine_01"},{"name":"thigh_l"}
+        ],
+        "buffers":[{"byteLength":binary.len()}],
+        "bufferViews":[{"buffer":0,"byteLength":68},{"buffer":0,"byteOffset":68,"byteLength":204},
+                       {"buffer":0,"byteOffset":272,"byteLength":204}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":17,"type":"SCALAR","min":[0],"max":[1]},
+                     {"bufferView":1,"componentType":5126,"count":17,"type":"VEC3"},
+                     {"bufferView":2,"componentType":5126,"count":17,"type":"VEC3"}],
+        "animations":[{"name":"walk","samplers":[{"input":0,"output":1},{"input":0,"output":2}],
+            "channels":[{"sampler":0,"target":{"node":6,"path":"translation"}},
+                        {"sampler":1,"target":{"node":9,"path":"translation"}}]}]
+    });
+    let mut dynamic = glb["animations"][0].clone();
+    dynamic["name"] = json!("dynamic");
+    dynamic["channels"].as_array_mut().unwrap().push(json!({"sampler":0,"target":{"node":4,"path":"translation"}}));
+    glb["animations"].as_array_mut().unwrap().push(dynamic);
+    let (mut app, model) = fixtures::load_glb(glb, binary);
+    let world = app.world_mut();
+    let scene = world.resource::<Assets<Gltf>>().get(&model).unwrap().scenes[0].clone();
+    world.resource_scope(|world, scenes: Mut<Assets<WorldAsset>>| {
+        let registry = world.resource::<AppTypeRegistry>().clone();
+        scenes.get(&scene).unwrap().write_to_world_with(world, &mut default(), &registry).unwrap();
+    });
+    let player = world.query_filtered::<Entity, With<AnimationPlayer>>().single(world).unwrap();
+    (app, player, model)
+}
+
+#[test]
+fn aliased_same_model_measures_scaled_rest_chain_and_rejects_animated_helpers() {
+    let (mut app, player, _model) = gait_model();
+    let mut definition = ControllerDefinition::empty();
+    definition.preview_model = Some("motion.glb".into());
+    definition.layers.push(Layer { kind: LayerKind::Movement, initial: "walk".into(), transitions: vec![],
+        states: ["walk", "dynamic"].map(|id| State {
+            id: id.into(), name: id.into(), clip: Some(ClipRef { path: "motion.glb".into(), name: id.into() }),
+            mask: Mask::FullBody, looping: true, position: [0.; 2],
+        }).to_vec() });
+    let actor = fixtures::bind(&mut app, player, definition, &[]);
+    let graph = &app.world().get::<Active>(actor).unwrap().prepared;
+    assert!((graph.states[0][0].cycle_distance.unwrap() - 1.6).abs() < 1e-4);
+    assert_eq!(graph.states[0][1].cycle_distance, None);
+}
+
+#[test]
+fn manual_leg_assignment_and_spine_ambiguity_are_shared_with_host_graph() {
+    let (mut app, player, _model) = gait_model();
+    let world = app.world_mut();
+    let inspect = move |nodes: Query<RigNode<'_>>| {
+        let mut graph = AnimationGraph::new();
+        let masks = assign_humanoid_masks(&mut graph, player, &nodes, 0, 1);
+        (resolve_humanoid_leg_entities(player, &nodes), masks, graph)
+    };
+    let (legs, masks, graph) = world.run_system_once(inspect).unwrap();
+    let legs = legs.unwrap();
+    assert_eq!(world.get::<Name>(legs[1]).unwrap().as_str(), "Orbit_A7");
+    assert_eq!(masks, Ok(true));
+    assert_eq!(graph.mask_groups[world.get::<AnimationTargetId>(legs[0]).unwrap()], 2);
+    let spine = world.query::<(Entity, &Name)>().iter(world).find(|(_, name)| name.as_str() == "spine_01").unwrap().0;
+    assert_eq!(graph.mask_groups[world.get::<AnimationTargetId>(spine).unwrap()], 1);
+    // 既有自动候选不能盖过手动选择，两次手动指定则必须停用，不能拿第一个充当答案。
+    world.entity_mut(legs[6]).insert(JointRole("LeftUpLeg".into()));
+    world.spawn((Name::new("Spine"), ChildOf(player), AnimatedBy(player), AnimationTargetId::from_name(&Name::new("Spine"))));
+    let (legs, masks, graph) = world.run_system_once(inspect).unwrap();
+    assert!(legs.is_none() && masks.is_err() && graph.mask_groups.is_empty());
+    world.entity_mut(spine).insert(JointRole("Spine".into()));
+    assert_eq!(world.run_system_once(inspect).unwrap().1, Ok(true));
+}

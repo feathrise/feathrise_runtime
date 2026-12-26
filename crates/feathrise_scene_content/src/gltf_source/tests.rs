@@ -66,9 +66,13 @@ fn fixture(external: bool) -> (Vec<u8>, Vec<u8>) {
     let mut doc = json!({
         "asset":{"version":"2.0"}, "scene":1,
         "scenes":[{"nodes":[0]},{"nodes":[1]}],
-        "nodes":[{"name":"同名","mesh":0,"translation":[2,1,0]},
-                 {"name":"同名","mesh":0,"skin":0,"translation":[-3,5,1],"scale":[-1,1,1],"weights":[0.25],"children":[2]},
-                 {"name":"子网格","mesh":1}],
+        "nodes":[{"name":"同名","mesh":0,"translation":[2,1,0],"children":[3,4,5]},
+                 {"name":"同名","mesh":0,"skin":0,"translation":[-3,5,1],"scale":[-1,1,1],"weights":[0.25],"children":[2],
+                  "extras":{"feathriseJoint":7}},
+                 {"name":"子网格","mesh":1,"extras":{"feathriseJoint":"LeftHand","custom":1}},
+                 {"name":"Socket_Grip","translation":[0,0,1]},
+                 {"name":"Socket_OffHand","translation":[0,0,2]},
+                 {"name":"Socket_Tip","translation":[0,0,5]}],
         "skins":[{"joints":[2]}],
         "meshes":[{"weights":[0.625],"primitives":[
                     {"attributes":{"POSITION":0,"JOINTS_0":3,"WEIGHTS_0":4},"material":0,"targets":[{"POSITION":5}]},
@@ -129,7 +133,8 @@ fn load_fixture(external: bool, scene_host: bool) -> (App, Handle<Gltf>) {
     } else {
         install_gltf_source_identity(&mut app);
     }
-    app.init_asset::<WorldAsset>().init_asset::<Image>().init_asset::<StandardMaterial>()
+    app.add_plugins(bevy::world_serialization::WorldSerializationPlugin)
+        .init_asset::<Image>().init_asset::<StandardMaterial>()
         .init_asset::<AnimationClip>().init_asset::<SkinnedMeshInverseBindposes>()
         .register_type::<MorphWeights>().register_type::<MeshMorphWeights>();
     app.finish();
@@ -142,6 +147,35 @@ fn load_fixture(external: bool, scene_host: bool) -> (App, Handle<Gltf>) {
         std::thread::sleep(Duration::from_millis(1));
     }
     (app, handle)
+}
+
+#[test]
+fn weapon_frames_use_their_own_instance_and_include_all_ancestors() {
+    use crate::sockets::{AlignGrip, WeaponSockets};
+    let (mut app, gltf) = load_fixture(false, false);
+    let scenes = app.world().resource::<Assets<Gltf>>().get(&gltf).unwrap().scenes.clone();
+    let roots = [0, 0, 1].map(|i| app.world_mut().spawn((
+        WorldAssetRoot(scenes[i].clone()), Transform::IDENTITY, AlignGrip(Transform::IDENTITY),
+    )).id());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while roots.iter().any(|&node| app.world().get::<WeaponSockets>(node).is_none()) {
+        app.update();
+        assert!(Instant::now() < deadline, "武器实例未就绪");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let world = app.world();
+    for &root in &roots[..2] {
+        let sockets = world.get::<WeaponSockets>(root).unwrap();
+        let pose = world.get::<Transform>(root).unwrap();
+        assert_eq!(pose.translation, Vec3::new(-2., -1., -1.));
+        for (node, name) in [(sockets.tip, "Socket_Tip"), (sockets.off_hand, "Socket_OffHand")] {
+            let mut entity = node.unwrap();
+            assert_eq!(world.get::<Name>(entity).unwrap().as_str(), name);
+            while entity != root { entity = world.get::<ChildOf>(entity).unwrap().parent(); }
+        }
+    }
+    assert!(world.get::<WeaponSockets>(roots[2]).unwrap().tip.is_none());
+    assert_eq!(*world.get::<Transform>(roots[2]).unwrap(), Transform::IDENTITY);
 }
 
 fn identities(world: &World) -> Vec<(usize, usize, Option<usize>, bool, bool)> {
@@ -175,6 +209,14 @@ fn skin_joints(world: &World) -> Vec<(usize, usize, Vec<usize>)> {
 
 #[test]
 fn real_glb_default_scene_keeps_sources_across_instances() {
+    fn check_roles(world: &World) {
+        use crate::humanoid::JointRole;
+        for (index, name, role) in [(1, "同名", JointRole::invalid()), (2, "子网格", JointRole("LeftHand".into()))] {
+            let node = world.iter_entities().find(|e| e.get::<EmbeddedNodeIndex>().is_some_and(|n| n.0 == index)).unwrap();
+            assert_eq!(node.get::<Name>().unwrap().as_str(), name);
+            assert_eq!(node.get::<JointRole>(), Some(&role));
+        }
+    }
     // 正式场景入口与独立动画宿主分别驱动真实加载器，验证共用插件并非只在单元夹具中生效。
     let (app, gltf_handle) = load_fixture(false, true);
     let scene = {
@@ -187,6 +229,7 @@ fn real_glb_default_scene_keeps_sources_across_instances() {
                         (2, 0, Some(1), true, false)];
     let worlds = app.world().resource::<Assets<WorldAsset>>();
     let asset = worlds.get(&scene).unwrap();
+    check_roles(&asset.world);
     assert_eq!(identities(&asset.world), expected);
     assert_eq!(skin_joints(&asset.world), vec![(1, 0, vec![2]), (1, 1, vec![2])]);
     assert!(asset.world.iter_entities().any(|entity| entity.get::<EmbeddedSceneAnimations>()
@@ -194,6 +237,7 @@ fn real_glb_default_scene_keeps_sources_across_instances() {
     let registry = app.world().resource::<AppTypeRegistry>();
     for _ in 0..2 {
         let instance = asset.clone_with(registry).unwrap();
+        check_roles(&instance.world);
         assert_eq!(identities(&instance.world), expected);
         // 蒙皮关节引用必须映射到每一份实例自身的节点，不能仍指向源 World。
         assert_eq!(skin_joints(&instance.world), vec![(1, 0, vec![2]), (1, 1, vec![2])]);

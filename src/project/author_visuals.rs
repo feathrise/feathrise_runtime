@@ -5,8 +5,12 @@ use bevy::{
     world_serialization::WorldInstanceReady,
 };
 use feathrise_scene_content::author_visuals::*;
+use feathrise_scene_content::gltf_source::{EmbeddedNodeIndex, install_gltf_source_identity};
+use feathrise_scene_content::humanoid::{Bindings, JointRole};
+use feathrise_scene_content::sockets::{self, AlignGrip, WeaponSocketError};
+use feathrise_scene::wearables::{WearablesPlugin, Wearables, WearablesStatus};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     sync::Arc,
     time::Instant,
 };
@@ -17,6 +21,8 @@ pub struct AuthorPrefabReady;
 #[derive(Component)]
 pub struct AuthorPrefabError(pub String);
 #[derive(Component)]
+struct GarmentError;
+#[derive(Component)]
 struct ModelOwner(Entity);
 #[derive(Component)]
 struct Preparing {
@@ -26,7 +32,7 @@ struct Preparing {
     expected: HashSet<Entity>,
     arrived: HashSet<Entity>,
     queue: VecDeque<Entity>,
-    names: HashMap<String, Entity>,
+    names: Bindings<Entity>,
     players: Vec<Entity>,
     attachments: bool,
     started: Instant,
@@ -36,9 +42,11 @@ struct Preparing {
 pub struct AuthorVisualsPlugin;
 impl Plugin for AuthorVisualsPlugin {
     fn build(&self, app: &mut App) {
+        install_gltf_source_identity(app);
+        if !app.is_plugin_added::<WearablesPlugin>() { app.add_plugins(WearablesPlugin); }
         app.init_resource::<animation::Jobs>()
             .add_observer(ready)
-            .add_systems(Update, (animation::invalidate, advance).chain());
+            .add_systems(Update, (animation::invalidate, retry_garments, advance).chain());
     }
 }
 pub fn transform(p: &AuthorPose) -> Transform {
@@ -128,6 +136,9 @@ pub fn spawn_prefab(world: &mut World, prefab: Arc<AuthorPrefab>, layers: Render
         queue.push_back(entity);
         entity
     };
+    if !prefab.garments.is_empty() && prefab.model.is_some() {
+        world.entity_mut(body).insert(Wearables(prefab.garments.clone()));
+    }
     let animation = prefab
         .idle
         .as_ref()
@@ -228,9 +239,27 @@ fn model_ready(world: &mut World, owner: Entity, entity: Entity) {
     state.started = Instant::now();
     world
         .entity_mut(owner)
-        .remove::<(AuthorPrefabReady, AuthorPrefabError)>()
+        .remove::<(AuthorPrefabReady, AuthorPrefabError, GarmentError)>()
         .insert((Visibility::Hidden, state));
 }
+
+/// 部件只共享身体的关节，热修不会产生新的身体 WorldInstanceReady。
+/// 仅重试因该组衣物失败的预览，不能顺带清除动作或武器的诊断。
+fn retry_garments(
+    mut commands: Commands,
+    bodies: Query<(Entity, &ModelOwner, &WearablesStatus), Changed<WearablesStatus>>,
+    mut failed: Query<&mut Preparing, (With<AuthorPrefabError>, With<GarmentError>)>,
+) {
+    for (body, owner, status) in &bodies {
+        if status.ready && let Ok(mut state) = failed.get_mut(owner.0)
+            && state.body == body && status.active == state.prefab.garments
+        {
+            state.started = Instant::now();
+            commands.entity(owner.0).remove::<(AuthorPrefabError, GarmentError)>();
+        }
+    }
+}
+
 fn advance(world: &mut World) {
     animation::poll(world);
     let roots: Vec<_> = world
@@ -264,6 +293,9 @@ fn advance(world: &mut World) {
     }
 }
 fn step(world: &mut World, root: Entity, state: &mut Preparing) -> Result<bool, String> {
+    if state.prefab.model.is_none() && !state.prefab.garments.is_empty() {
+        return Err("服装需要已蒙皮的身体模型".into());
+    }
     if state.started.elapsed().as_secs() > 60 {
         return Err("作者模型、附件或动画60秒内未完整就绪".into());
     }
@@ -278,8 +310,11 @@ fn step(world: &mut World, root: Entity, state: &mut Preparing) -> Result<bool, 
         if state.prefab.idle.is_some() {
             animation::capture(world, entity, &mut state.animation_work)?;
         }
-        if let Some(name) = world.get::<Name>(entity) {
-            state.names.entry(name.to_string()).or_insert(entity);
+        // 只有原始节点是挂点。Bevy 生成的图元也能与父节点同名，不能把它算作第二个候选。
+        if !state.attachments && !state.prefab.attachments.is_empty() && world.get::<EmbeddedNodeIndex>(entity).is_some() {
+            let name = world.get::<Name>(entity).map_or("", Name::as_str);
+            let role = world.get::<JointRole>(entity).map(|role| role.0.as_str());
+            state.names.insert(entity, name, role);
         }
         if world.get::<AnimationPlayer>(entity).is_some() {
             state.players.push(entity);
@@ -299,18 +334,18 @@ fn step(world: &mut World, root: Entity, state: &mut Preparing) -> Result<bool, 
     }
     if !state.attachments {
         for attachment in &state.prefab.attachments {
-            let parent = *state
-                .names
-                .get(&attachment.parent_node)
-                .ok_or_else(|| format!("完整模型缺少附件节点{}", attachment.parent_node))?;
+            let (parent, authored) = sockets::resolve(&attachment.parent_node, &state.names)
+                .ok_or_else(|| format!("附件节点「{}」缺失或不唯一", attachment.parent_node))?;
+            let offset = if authored { Transform::IDENTITY } else { transform(&attachment.transform) };
             let entity = model(
                 world,
                 root,
                 parent,
                 attachment.model.clone(),
-                transform(&attachment.transform),
+                offset,
                 state.layers.clone(),
             );
+            world.entity_mut(entity).insert(AlignGrip(offset));
             state.expected.insert(entity);
         }
         state.attachments = true;
@@ -318,12 +353,41 @@ fn step(world: &mut World, root: Entity, state: &mut Preparing) -> Result<bool, 
             return Ok(false);
         }
     }
+    for &entity in &state.expected {
+        if let Some(error) = world.get::<WeaponSocketError>(entity) { return Err(error.0.clone()); }
+    }
+    if !state.prefab.garments.is_empty() {
+        let Some(status) = world.get::<WearablesStatus>(state.body) else { return Ok(false); };
+        if status.target != state.prefab.garments { return Ok(false); }
+        if let Some(error) = status.error.clone() {
+            world.entity_mut(root).insert(GarmentError);
+            return Err(error);
+        }
+        if !status.ready || status.active != status.target { return Ok(false); }
+        world.entity_mut(root).remove::<GarmentError>();
+    }
     animation::prepare(world, root, state)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_payload_does_not_request_parts_and_new_paths_are_checked() {
+        let mut prefab: AuthorPrefab = serde_json::from_value(serde_json::json!({
+            "model": null, "attachments": [], "idle": null,
+            "transform": {"translation": [0,0,0], "rotation": [0,0,0,1], "scale": [1,1,1]}
+        })).unwrap();
+        assert!(prefab.garments.is_empty() && prefab.validate().is_ok());
+        assert!(serde_json::to_value(&prefab).unwrap().get("garments").is_none());
+        prefab.garments.push("armor/body.glb".into());
+        assert!(prefab.validate().is_err(), "胶囊没有可装配的骨骼");
+        prefab.model = Some("hero.glb".into());
+        assert!(prefab.validate().is_ok());
+        prefab.garments[0] = "../armor.glb".into();
+        assert!(prefab.validate().is_err());
+    }
+
     #[test]
     fn body_hot_reload_reisolates_new_nodes_and_recreates_attachment_before_ready() {
         let mut app = App::new();
@@ -345,10 +409,13 @@ mod tests {
             .id();
         let old_weapon = world.spawn((Transform::default(), ChildOf(old_bone))).id();
         let bone = world
-            .spawn((Name::new("socket"), Transform::default(), ChildOf(body)))
+            .spawn((EmbeddedNodeIndex(3), Name::new("socket"), Transform::default(), ChildOf(body)))
             .id();
+        // 网格与节点同名、没有材质名时，加载器会给合成图元也取名 socket。
+        world.spawn((Name::new("socket"), Transform::default(), ChildOf(bone)));
         let prefab = Arc::new(AuthorPrefab {
             model: Some("body.glb".into()),
+            garments: vec![],
             transform: AuthorPose {
                 translation: [0.; 3],
                 rotation: [0., 0., 0., 1.],
@@ -372,7 +439,11 @@ mod tests {
             expected: [body, old_weapon].into_iter().collect(),
             arrived: [body, old_weapon].into_iter().collect(),
             queue: Default::default(),
-            names: [("socket".into(), old_bone)].into_iter().collect(),
+            names: {
+                let mut nodes = Bindings::default();
+                nodes.insert(old_bone, "socket", None);
+                nodes
+            },
             players: vec![],
             attachments: true,
             started: Instant::now(),
@@ -395,10 +466,31 @@ mod tests {
         let state = world.get::<Preparing>(root).unwrap();
         let weapon = *state.expected.iter().find(|e| **e != body).unwrap();
         assert_eq!(world.get::<ChildOf>(weapon).unwrap().parent(), bone);
+        assert!(world.get::<AlignGrip>(weapon).is_some());
         model_ready(world, root, weapon);
         advance(world);
         assert!(world.get::<AuthorPrefabReady>(root).is_some());
-        assert!(world.get::<Preparing>(root).is_some());
+        // 武器已到达不代表衣物就绪，旧组也不能放行。失败应返回具体诊断。
+        let mut state = world.entity_mut(root).take::<Preparing>().unwrap();
+        Arc::make_mut(&mut state.prefab).garments.push("new.glb".into());
+        world.entity_mut(body).insert(WearablesStatus {
+            target: vec!["old.glb".into()], ready: true, ..default()
+        });
+        assert!(!step(world, root, &mut state).unwrap());
+        world.entity_mut(body).insert(WearablesStatus {
+            target: vec!["new.glb".into()], error: Some("骨架不匹配".into()), ..default()
+        });
+        assert_eq!(step(world, root, &mut state).unwrap_err(), "骨架不匹配");
+        world.entity_mut(root).remove::<AuthorPrefabReady>()
+            .insert((state, AuthorPrefabError("骨架不匹配".into())));
+        world.entity_mut(body).insert((ModelOwner(root), WearablesStatus {
+            target: vec!["new.glb".into()], active: vec!["new.glb".into()], ready: true, ..default()
+        }));
+        app.add_systems(Update, (retry_garments, advance).chain());
+        app.update();
+        let world = app.world_mut();
+        assert!(world.get::<AuthorPrefabReady>(root).is_some());
+        assert!(world.get::<AuthorPrefabError>(root).is_none());
         world.despawn(root);
         model_ready(world, root, weapon);
         assert!(world.get_entity(weapon).is_err());
