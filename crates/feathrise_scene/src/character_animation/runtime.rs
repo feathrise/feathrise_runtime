@@ -1,6 +1,7 @@
 //! 资产装配、代次校验及实际 AnimationPlayer 所有权。作者和游戏都使用这条播放链。
 
 mod authoring_stop;
+mod notifications;
 mod members;
 mod mixing;
 
@@ -21,6 +22,7 @@ use bevy::{
 use feathrise_scene_core::cinematic::CinematicAnimationOwner;
 
 use super::definition::*;
+use super::AnimationEventNotification;
 use super::evaluate::{ActionStateWindow, Compiled, ControllerInputs, LayerClock, LayerStatus, NO_STATE, RequestBlocker, sample_time};
 use super::playback::Blend;
 use super::prepare::{self, Computed, Prepared, Rig, RigNode};
@@ -123,6 +125,10 @@ pub struct ControllerStatus {
     pub members: Vec<MemberStatus>,
     /// 真实混合输出中仍有姿势贡献的规则 ID，按作者优先顺序回执，不含被完全覆盖的规则。
     pub active_mixing_rules: Vec<String>,
+    /// 与 active_mixing_rules 一一对应，指向已采用定义的 groups。不同层允许同 ID，按索引区分。
+    pub active_mixing_rule_indices: Vec<usize>,
+    /// 一维空间本次实际提交给播放器的非零贡献，按规则和骨骼区域区分。
+    pub blend_samples: Vec<BlendSampleStatus>,
     pub member_window_error: Option<String>,
     /// 已实际采用的组合动作及其独立时钟，不把编辑器的点击请求冒充播放回执。
     pub overlays: Vec<OverlayStatus>,
@@ -141,6 +147,16 @@ pub struct ControllerStatus {
     revision: Option<u64>,
     last_request_blocker: Option<RequestBlocker>,
     last_action_request_blocker: Option<RequestBlocker>,
+}
+
+/// 索引对应当前已采用的 ControllerAsset.definition().groups，换版后须重新读取。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlendSampleStatus {
+    pub rule: usize,
+    pub member: usize,
+    pub region: usize,
+    pub value: f32,
+    pub weight: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -235,6 +251,8 @@ pub struct ControllerSamplingSet;
 pub struct AnimationControllerPlugin;
 impl Plugin for AnimationControllerPlugin {
     fn build(&self, app: &mut App) {
+        feathrise_scene_content::gltf_source::install_gltf_source_identity(app);
+        notifications::install(app);
         app.init_asset::<ControllerAsset>()
             .init_asset_loader::<Loader>()
             .init_resource::<Preparation>()
@@ -317,6 +335,7 @@ struct Active {
     preview: PreviewMix,
     preview_restart: u64,
     output: NodeOutput,
+    events: notifications::Cursors,
 }
 
 #[derive(Component)]
@@ -458,6 +477,7 @@ struct Sources<'w> {
     server: Res<'w, AssetServer>,
     controllers: Res<'w, Assets<ControllerAsset>>,
     gltfs: Res<'w, Assets<Gltf>>,
+    worlds: Option<Res<'w, Assets<bevy::world_serialization::WorldAsset>>>,
     nodes: Option<Res<'w, Assets<bevy::gltf::GltfNode>>>,
     clips: Res<'w, Assets<AnimationClip>>,
     graphs: Res<'w, Assets<AnimationGraph>>,
@@ -601,6 +621,7 @@ fn prepare_actors(
                 &sources.clips,
                 &sources.server,
                 sources.nodes.as_deref(),
+                sources.worlds.as_deref(),
             ) {
                 Ok(Some(clips)) => {
                     let key = key.clone();
@@ -653,6 +674,7 @@ fn prepare_actors(
         status.revision = Some(asset.revision);
         status.layers = layers;
         status.members.clear();
+        status.reset_mixing_samples();
         status.active_mixing_rules.clear();
         status.member_window_error = None;
         status.overlays.clear();
@@ -728,6 +750,7 @@ impl Active {
             preview: PreviewMix::default(),
             preview_restart: previous.map_or(0, |previous| previous.preview_restart),
             output: NodeOutput::default(),
+            events: default(),
         }
     }
     fn layer_status(&mut self) -> Vec<LayerStatus> {
@@ -749,6 +772,7 @@ impl Active {
 }
 
 type ActorPlayback<'a> = (
+    Entity,
     &'a ControllerBinding,
     &'a mut Active,
     &'a mut ControllerInputs,
@@ -764,8 +788,9 @@ fn play_controllers(
     clips: Res<Assets<AnimationClip>>,
     mut actors: Query<ActorPlayback<'_>, (Without<CinematicAnimationOwner>, Without<ControllerPlaybackStopped>)>,
     mut players: Query<(&mut AnimationPlayer, &mut AnimationGraphHandle)>,
+    mut notifications: MessageWriter<AnimationEventNotification>,
 ) {
-    for (binding, mut active, mut inputs, mut status, action) in &mut actors {
+    for (actor, binding, mut active, mut inputs, mut status, action) in &mut actors {
         if active.player != binding.player {
             continue;
         }
@@ -790,6 +815,7 @@ fn play_controllers(
             preview,
             preview_restart,
             output,
+            events,
             ..
         } = &mut *active;
         let legacy_action = action.is_some();
@@ -884,33 +910,33 @@ fn play_controllers(
             }
             clock.status(&prepared.compiled.source.layers[index], &prepared.durations[index], &mut status.layers[index]);
         }
+        let status = &mut *status;
+        status.reset_mixing_samples();
+        let mut frame = mixing::Frame { inputs: &inputs, members, samples: &mut status.blend_samples,
+            effective: &mut status.active_mixing_rule_indices };
         let covered = if legacy_action || action_clock.active() {
             action_clock.output(output, graphs.get(&prepared.graph), &clips)
         } else {
             preview.publish(prepared, &clocks, members, &inputs, &mut status.overlays);
-            preview.output(prepared, clocks, members, output, !inputs.preview_action_disabled(), &mut status.active_mixing_rules)
+            preview.output(prepared, clocks, &mut frame, output, !inputs.preview_action_disabled())
                 .unwrap_or_else(|| if inputs.preview_action_disabled() { ActionWeights::default() }
-                    else { output_authored_action(prepared, clocks, members, output) })
+                    else { output_authored_action(prepared, clocks, &mut frame, output) })
         };
         if legacy_action || action_clock.active() { status.overlays.clear(); }
-        if !preview.composed || legacy_action || action_clock.active() { status.active_mixing_rules.clear(); }
         // 多状态组合已经按区域输出整份姿势，禁止再追加一份主体覆盖或污染权重。
-        if preview.composed && !legacy_action && !action_clock.active() {
-            output.apply(&mut player);
-            continue;
-        }
+        let composed = preview.composed && !legacy_action && !action_clock.active();
         for (index, layer) in prepared
             .compiled
             .source
             .layers
             .iter()
             .enumerate()
-            .filter(|(_, layer)| layer.kind.is_primary())
+            .filter(|(_, layer)| !composed && layer.kind.is_primary())
         {
             for &(state, weight) in clocks[index].weights.weights() {
                 let nodes = &prepared.states[index][state];
-                if !nodes.group.is_empty() {
-                    output.group(nodes, members, weight);
+                if let Some(rule) = nodes.blend_rule {
+                    frame.group(prepared, rule, output, weight, Some(&covered));
                     continue;
                 }
                 let (seconds, timeline_weight) = members.sample((index, state));
@@ -920,6 +946,14 @@ fn play_controllers(
                     prepared.durations[index][state],
                     layer.states[state].looping,
                 );
+                if !output.regional_action.is_empty() {
+                    if let Some(regions) = prepared.mixing.defaults.get(&(index, state)) {
+                        for (region, point) in regions.iter().enumerate() {
+                            output.add(point.first().map(|p| p.sample.node), time, weight * covered.remaining(prepared, output, region));
+                        }
+                    }
+                    continue;
+                }
                 let upper = if nodes.lower.is_some() { covered.upper } else { 0.0 };
                 let lower = if nodes.upper.is_some() { covered.lower } else { 0.0 };
                 // 全身节点承担两半共有的基础权重，剩下的差值交给单独一半。同一底层时钟用于三个节点。
@@ -928,6 +962,8 @@ fn play_controllers(
                 output.add(nodes.lower, time, weight * (upper - lower).max(0.0));
             }
         }
+        status.publish_mixing_rules(&prepared.compiled.authored);
+        events.publish(actor, binding.player, prepared, members, action_clock, output, delta.is_some(), &mut notifications);
         output.apply(&mut player);
     }
 }
@@ -940,6 +976,13 @@ struct ActionWeights {
 }
 
 impl ActionWeights {
+    fn remaining(&self, prepared: &Prepared, output: &NodeOutput, region: usize) -> f32 {
+        let half = match prepared.mixing.regions[region] {
+            Mask::UpperBody => self.upper, Mask::LowerBody => self.lower, _ => 0.,
+        };
+        (1. - self.full - half - output.regional_action.get(region).copied().unwrap_or(0.)).max(0.)
+    }
+
     fn add(&mut self, mask: Mask, weight: f32) -> f32 {
         let (coverage, scale) = match mask {
             Mask::UpperBody => (&mut self.upper, 1.0),
@@ -1007,21 +1050,35 @@ impl PreviewMix {
         status.truncate(count);
     }
 
-    fn output(&mut self, prepared: &Prepared, clocks: &[LayerClock], members: &MemberClocks,
-        output: &mut NodeOutput, include_authored: bool, rules: &mut Vec<String>) -> Option<ActionWeights> {
+    fn output(&mut self, prepared: &Prepared, clocks: &[LayerClock], frame: &mut mixing::Frame,
+        output: &mut NodeOutput, include_authored: bool) -> Option<ActionWeights> {
+        if self.samples.is_empty() && prepared.mixing.layer_pairs.is_empty() {
+            self.composed = false;
+            return None;
+        }
         self.active.clear();
         for (layer, clock) in clocks.iter().enumerate() {
-            if clock.state != NO_STATE && prepared.states[layer][clock.state].normal.is_some()
-                && (prepared.compiled.source.layers[layer].kind.is_primary() || include_authored) {
+            if clock.state == NO_STATE || !(prepared.compiled.source.layers[layer].kind.is_primary() || include_authored) {
+                continue;
+            }
+            let node = &prepared.states[layer][clock.state];
+            if let Some(rule) = node.blend_rule && !self.samples.is_empty() {
+                // SDK 按组点播后再叠加其他状态，与显式联播整组走相同的区域优先级匹配。
+                self.active.extend_from_slice(&prepared.mixing.rules[rule].members);
+            } else if node.normal.is_some() {
                 self.active.push((layer, clock.state));
             }
         }
-        self.composed = self.samples.iter().any(|key| !self.active.contains(key));
+        // 两个普通层已点播同一规则的全部成员时，无须调用方再重复添加叠加状态。
+        // 交叉淡化期间保留原层权重，避免提前切到目标姿势。
+        self.composed = self.samples.iter().any(|key| !self.active.contains(key))
+            || (self.active.len() == 2 && prepared.mixing.layer_pairs.contains(self.active.as_slice())
+                && clocks.iter().all(|clock| clock.weights.progress() == 1.));
         if !self.composed { return None; }
         for key in &self.samples {
             if !self.active.contains(key) { self.active.push(*key); }
         }
-        self.plan.output(prepared, &self.active, members, output, rules);
+        self.plan.output(prepared, &self.active, frame, output);
         Some(ActionWeights { full: 1., ..default() })
     }
 }
@@ -1029,7 +1086,7 @@ impl PreviewMix {
 fn output_authored_action(
     prepared: &Prepared,
     clocks: &[LayerClock],
-    members: &MemberClocks,
+    frame: &mut mixing::Frame,
     output: &mut NodeOutput,
 ) -> ActionWeights {
     let mut covered = ActionWeights::default();
@@ -1043,16 +1100,16 @@ fn output_authored_action(
     {
         for &(state, weight) in clocks[index].weights.weights() {
             let state_def = &layer.states[state];
-            if !prepared.states[index][state].group.is_empty() {
-                output.group(&prepared.states[index][state], members, weight);
-                covered.full += weight;
+            let nodes = &prepared.states[index][state];
+            if let Some(rule) = nodes.blend_rule {
+                frame.group(prepared, rule, output, weight, None);
                 continue;
             }
             let node = prepared.states[index][state].normal;
             if node.is_none() {
                 continue;
             }
-            let (seconds, timeline_weight) = members.sample((index, state));
+            let (seconds, timeline_weight) = frame.members.sample((index, state));
             let weight = covered.add(state_def.mask, weight * timeline_weight);
             output.add(
                 node,
@@ -1217,20 +1274,16 @@ impl ActionClock {
 struct NodeOutput {
     previous: Vec<AnimationNodeIndex>,
     next: Vec<(AnimationNodeIndex, f32, f32)>,
+    regional_action: Vec<f32>,
 }
 impl NodeOutput {
-    fn group(&mut self, nodes: &super::prepare::Nodes, members: &MemberClocks, weight: f32) {
-        for sample in &nodes.group {
-            let (seconds, timeline_weight) = members.sample(sample.source);
-            self.add(Some(sample.node), sample_time(seconds, sample.duration, sample.looping), weight * sample.weight * timeline_weight);
-        }
-    }
     fn add(&mut self, node: Option<AnimationNodeIndex>, time: f32, weight: f32) {
         if let Some(node) = node.filter(|_| weight != 0.0) {
             self.next.push((node, time, weight));
         }
     }
     fn apply(&mut self, player: &mut AnimationPlayer) {
+        self.regional_action.clear();
         for node in self.previous.drain(..) {
             if !self.next.iter().any(|(next, _, _)| node == *next) {
                 player.stop(node);
@@ -1251,6 +1304,7 @@ impl NodeOutput {
 #[cfg(test)]
 mod tests {
     mod members;
+    mod notifications;
     use std::time::{Duration, Instant};
 
     use bevy::{
@@ -1266,8 +1320,13 @@ mod tests {
     }
 
     fn composition_fixture_with(configure: impl FnOnce(&mut ControllerDefinition)) -> (App, Entity, [Entity; 2]) {
+        composition_fixture_on(None, configure)
+    }
+
+    fn composition_fixture_on(base: Option<AnimationGraph>, configure: impl FnOnce(&mut ControllerDefinition)) -> (App, Entity, [Entity; 2]) {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default(), AnimationPlugin))
+            .add_message::<AnimationEventNotification>()
             .init_asset::<ControllerAsset>()
             .init_asset::<Gltf>()
             .add_systems(PostUpdate, play_controllers.before(bevy::animation::advance_animations));
@@ -1325,9 +1384,9 @@ mod tests {
         configure(&mut definition);
         let asset = ControllerAsset::new(definition).unwrap();
         let sources = prepare::capture_sources(&asset.references, &HashMap::from([("fixture.glb".into(), file)]),
-            world.resource::<Assets<Gltf>>(), world.resource::<Assets<AnimationClip>>(), world.resource::<AssetServer>(), None)
+            world.resource::<Assets<Gltf>>(), world.resource::<Assets<AnimationClip>>(), world.resource::<AssetServer>(), None, None)
             .unwrap().unwrap();
-        let computed = prepare::compute(Arc::clone(&asset.compiled), Arc::clone(&rig), sources, None, true).unwrap();
+        let computed = prepare::compute(Arc::clone(&asset.compiled), Arc::clone(&rig), sources, base, true).unwrap();
         let prepared = world.resource_scope(|world, mut graphs: Mut<Assets<AnimationGraph>>| {
             Arc::new(computed.publish(&mut graphs, &mut world.resource_mut::<Assets<AnimationClip>>()))
         });
@@ -1411,7 +1470,7 @@ mod tests {
         let (mut app, actor, bones) = composition_fixture_with(|doc| {
             let member = |state: &str, mask, weight, blend| GroupMember { layer: LayerKind::Base, state: state.into(),
                 mask, weight, blend, looping: true };
-            let group = |id: &str, members| StateGroup { id: id.into(), name: id.into(), layer: LayerKind::Base, members };
+            let group = |id: &str, members| StateGroup { id: id.into(), name: id.into(), layer: LayerKind::Base, members, blend_space: None };
             doc.groups = vec![
                 group("split", vec![member("walk", GroupMask::LowerBody, 1., GroupBlend::Blend),
                     member("base-upper", GroupMask::UpperBody, 1., GroupBlend::Blend)]),
@@ -1667,6 +1726,7 @@ mod tests {
     fn equivalent_author_edits_preserve_live_blend_and_animation_player_weights() {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default(), AnimationPlugin))
+            .add_message::<AnimationEventNotification>()
             .init_asset::<ControllerAsset>()
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(16)))
             .add_systems(PostUpdate, play_controllers.before(bevy::animation::advance_animations));
@@ -1699,7 +1759,7 @@ mod tests {
             }).collect()).collect();
             let durations = compiled.source.layers.iter().map(|layer| layer.states.iter().map(|_| 1.).collect()).collect();
             let graph = world.resource_mut::<Assets<AnimationGraph>>().add(graph);
-            let prepared = Arc::new(Prepared { compiled, graph, states, durations, mixing: default() });
+            let prepared = Arc::new(Prepared { compiled, graph, states, durations, mixing: default(), events: default() });
             let key = GraphKey { revision: asset.revision, rig: Arc::clone(&rig), base: None, sources: Vec::new() };
             let controller = world.resource_mut::<Assets<ControllerAsset>>().add(asset);
             (controller, Active::new(player, key, prepared, previous))

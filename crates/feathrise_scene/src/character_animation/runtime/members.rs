@@ -12,7 +12,7 @@ struct MemberClock {
     seconds: f32,
     present: bool,
     running: bool,
-    existing: bool,
+    previous: Option<f32>,
     input: bool,
     timeline: Option<Timeline>,
 }
@@ -33,7 +33,7 @@ impl MemberClocks {
             let state = new.compiled.layers[layer].state_index(&old_state.id)?;
             if new.compiled.source.layers[layer].states[state].clip != old_state.clip { return None; }
             Some(((layer, state), MemberClock { seconds: clock.seconds, present: false, running: false,
-                existing: true, input: false, timeline: clock.timeline.as_ref().map(|timeline| Timeline {
+                previous: Some(clock.seconds), input: false, timeline: clock.timeline.as_ref().map(|timeline| Timeline {
                     id: timeline.id, rate: timeline.rate, blend_out: timeline.blend_out,
                     blend: timeline.blend.remap(Some).unwrap(),
                 }) }))
@@ -43,7 +43,7 @@ impl MemberClocks {
 
     fn include(&mut self, key: (usize, usize), seconds: f32, running: bool) {
         let clock = self.entries.entry(key).or_insert(MemberClock { seconds, present: false,
-            running: false, existing: false, input: false, timeline: None });
+            running: false, previous: None, input: false, timeline: None });
         clock.present = true;
         clock.running |= running;
     }
@@ -53,7 +53,7 @@ impl MemberClocks {
         for clock in self.entries.values_mut() {
             clock.present = false;
             clock.running = false;
-            clock.existing = true;
+            clock.previous = Some(clock.seconds);
             clock.input = false;
         }
         // 只访问正在混合的目标及其已编译成员，不在帧内解析骨架或扫描所有状态。
@@ -63,7 +63,15 @@ impl MemberClocks {
             for &(state, _) in clock.weights.weights() {
                 let nodes = &prepared.states[layer][state];
                 if nodes.normal.is_some() { self.include((layer, state), clock.times[state], running); }
-                for sample in &nodes.group { self.include(sample.source, 0., running); }
+                if let Some(rule) = nodes.blend_rule {
+                    // 阈值之外的成员也保留时钟，反向推回参数时不会从首帧重播。
+                    let group = &prepared.compiled.authored.groups[rule];
+                    for (&source, member) in prepared.mixing.rules[rule].members.iter().zip(&group.members) {
+                        if (group.blend_space.is_some() || member.weight != 0.) && prepared.states[source.0][source.1].normal.is_some() {
+                            self.include(source, 0., running);
+                        }
+                    }
+                }
             }
         }
         for &(layer, state) in overlays {
@@ -74,7 +82,7 @@ impl MemberClocks {
         let mut error = None;
         if let Some(delta) = delta {
             for (&(layer, state), clock) in &mut self.entries {
-                if !clock.running || !clock.existing { continue; }
+                if !clock.running || clock.previous.is_none() { continue; }
                 let rate = clock.timeline.as_ref().map_or(1., |timeline| timeline.rate);
                 if clock.timeline.as_ref().is_none_or(|timeline| !timeline.blend.weights().is_empty()) {
                     // 技能时间轴始终拥有原始倍速。普通循环与出边求值共用距离时钟。
@@ -150,6 +158,16 @@ impl MemberClocks {
 
     pub(super) fn sample(&self, key: (usize, usize)) -> (f32, f32) {
         self.entries.get(&key).map_or((0., 1.), |clock| (clock.seconds, clock.weight()))
+    }
+
+    /// 事件使用未对时长取模的时钟，低帧率下才能识别跨过的完整轮次。
+    pub(super) fn event_sample(&self, key: (usize, usize), previous_window: Option<u64>) -> Option<(f32, Option<u64>, bool, bool)> {
+        let clock = self.entries.get(&key)?;
+        // 暂停准备阶段已经创建成员，但时间仍停在零。首次获得权重时应包含零秒通知。
+        let advanced = clock.previous.is_some_and(|time| time > 0.);
+        // 条块撤回即清空输入 ID，但淡出尾段仍由原条块持有时钟与事件。
+        let window = clock.timeline.as_ref().and_then(|t| t.id.or(previous_window));
+        Some((clock.seconds, window, advanced, clock.running))
     }
 }
 

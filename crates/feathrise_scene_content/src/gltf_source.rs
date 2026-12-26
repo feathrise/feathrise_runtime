@@ -6,6 +6,7 @@ pub use components::{
     EmbeddedSceneRestPose,
 };
 use components::RestNodeIndex;
+use crate::animation_events::{self, AnimationEventTracks};
 
 use bevy::{
     asset::LoadContext,
@@ -44,6 +45,7 @@ impl Plugin for GltfSourceIdentityPlugin {
 #[derive(Default)]
 struct RecordSourceNodes {
     animation_names: Option<Arc<[String]>>,
+    events: AnimationEventTracks,
     rest_nodes: RestNodeIndex,
 }
 
@@ -62,6 +64,22 @@ impl GltfExtensionHandler for RecordSourceNodes {
         }
     }
 
+    fn on_animation(&mut self, _: &mut LoadContext<'_>, animation: &gltf::Animation, clip: &mut AnimationClip) {
+        // 作者设定的结束帧可以长于最后一枚键，静止尾段的事件依然有效。
+        let name = animation.name();
+        if let Some(name) = name { Arc::make_mut(&mut self.events.clips).remove(name); } // 与 Bevy 重名时选最后一段一致。
+        let Some(raw) = animation.extras() else { return; };
+        let Ok(extras) = serde_json::from_str::<serde_json::Value>(raw.get()) else { return; };
+        let Some(name) = name.filter(|_| extras.get(animation_events::EVENT_KEY).is_some()) else { return; };
+        if let Some(seconds) = extras["feathrise_duration"].as_f64().map(|value| value as f32)
+            && seconds.is_finite() && seconds > clip.duration()
+        {
+            clip.set_duration(seconds);
+        }
+        let events = animation_events::from_extras(&extras, clip.duration()).map(Arc::from);
+        Arc::make_mut(&mut self.events.clips).insert(name.to_owned(), events);
+    }
+
     fn on_gltf_node(&mut self, _: &mut LoadContext<'_>, node: &gltf::Node, entity: &mut EntityWorldMut) {
         // 文件层级中的真实索引不依赖节点名称；World 实例复制后仍可用于来源核验。
         entity.insert(EmbeddedNodeIndex(node.index()));
@@ -75,6 +93,8 @@ impl GltfExtensionHandler for RecordSourceNodes {
         if let Some(names) = self.animation_names.as_ref().filter(|names| !names.is_empty()) {
             root.insert(EmbeddedSceneAnimations(names.clone()));
         }
+        // 纯骨架文件也可能是动作来源，事件不依赖是否具有可见模型。
+        if !self.events.clips.is_empty() { root.insert(self.events.clone()); }
         // 同文件各场景有自己的源实体表。直接读源组件使变换与形态和实际加载结果一致。
         root.insert(std::mem::take(&mut self.rest_nodes));
     }

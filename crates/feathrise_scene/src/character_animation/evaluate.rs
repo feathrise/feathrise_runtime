@@ -300,7 +300,7 @@ impl ControllerInputs {
             self.values.insert(parameter.to_owned(), value);
         }
     }
-    fn effective(&self, parameter: &Parameter) -> Option<Value> {
+    pub(super) fn effective(&self, parameter: &Parameter) -> Option<Value> {
         self.value(&parameter.id)
             .filter(|value| {
                 std::mem::discriminant(value) == std::mem::discriminant(&parameter.default)

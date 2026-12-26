@@ -1,0 +1,258 @@
+//! 从内存资产源真实解码 GLB，经过 SDK 图准备、动作播放、暂停和换绑后检查 Bevy 消息。
+
+use super::*;
+use crate::character_animation::{AnimationEventPhase::*, State};
+use bevy::{
+    asset::io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}},
+    gltf::{GltfPlugin, gltf::binary::{Glb, Header}},
+    mesh::MeshPlugin, transform::TransformPlugin, world_serialization::WorldAsset,
+};
+use serde_json::json;
+
+fn fixture(events: bool, blend_space: bool) -> (App, Entity, Entity) {
+    fixture_with_markers(events, blend_space, &[])
+}
+
+fn fixture_with_markers(events: bool, blend_space: bool, extra: &[serde_json::Value]) -> (App, Entity, Entity) {
+    let binary: Vec<u8> = [0.0_f32, 0.5, 0., 0., 0., 1., 0., 0.].into_iter().flat_map(f32::to_le_bytes).collect();
+    let mut document = json!({
+        "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}],
+        "nodes":[{"name":"Rig","children":[1]},{"name":"Bone"}],
+        "buffers":[{"byteLength":binary.len()}],
+        "bufferViews":[{"buffer":0,"byteLength":8},{"buffer":0,"byteOffset":8,"byteLength":24}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[0.5]},
+                     {"bufferView":1,"componentType":5126,"count":2,"type":"VEC3"}],
+        "animations":[{"name":"motion", "samplers":[{"input":0,"output":1}],
+            "channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}],
+            "extras":{"feathrise_duration":1.0, "feathriseEvents":[
+                {"start":0.25,"name":"脚步","params":{"foot":"L"}},
+                {"start":0.125,"end":0.5,"name":"拖尾"},
+                {"start":0.0,"name":"起点"},{"start":1.0,"name":"末帧"}
+            ]}}]
+    });
+    document["animations"][0]["extras"]["feathriseEvents"].as_array_mut().unwrap().extend_from_slice(extra);
+    if !events {
+        document["animations"][0]["extras"].as_object_mut().unwrap().remove("feathriseEvents");
+    }
+    let bytes = Glb {
+        header: Header { magic: *b"glTF", version: 2, length: 0 },
+        json: serde_json::to_vec(&document).unwrap().into(), bin: Some(binary.into()),
+    }.to_vec().unwrap();
+    let files = Dir::default();
+    files.insert_asset(std::path::Path::new("motion.glb"), bytes);
+    let mut app = App::new();
+    app.register_asset_source(AssetSourceId::Default, AssetSourceBuilder::new(move || {
+        Box::new(MemoryAssetReader { root: files.clone() })
+    })).add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin, MeshPlugin, GltfPlugin::default(),
+        AnimationPlugin, AnimationControllerPlugin))
+        .init_asset::<WorldAsset>().init_asset::<StandardMaterial>().init_asset::<Image>();
+    app.finish();
+    app.cleanup();
+    // 工作台先采用模型，再把同一路径的动作绑定到它。二次读取任何失去强引用的标签
+    // 都会让 Bevy 重载父 Gltf，视口因此销毁刚挂上控制器的角色并重复进入准备阶段。
+    let model = app.world().resource::<AssetServer>().load::<Gltf>("motion.glb");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.world().resource::<Assets<Gltf>>().get(&model).is_none() {
+        app.update();
+        assert!(Instant::now() < deadline, "真实预览模型未能就绪");
+        std::thread::yield_now();
+    }
+    for _ in 0..4 { app.update(); }
+    let generation = app.world().resource::<Preparation>().source_revision(model.id());
+    let mut definition = ControllerDefinition::empty();
+    definition.layers.push(Layer { kind: LayerKind::Base, initial: "walk".into(), transitions: Vec::new(), states: vec![State {
+        id: "walk".into(), name: "走".into(), clip: Some(ClipRef { path: "motion.glb".into(), name: "motion".into() }),
+        mask: Mask::FullBody, looping: true, position: [0.; 2],
+    }]});
+    if blend_space {
+        let mut run = definition.layers[0].states[0].clone();
+        run.id = "run".into();
+        run.name = "跑".into();
+        run.mask = Mask::UpperBody; // 默认形成上下半身两个区域，但混合规则对两个区域都用同一组成员。
+        definition.layers[0].states.push(run);
+        definition.parameters.push(Parameter { id: "speed".into(), name: "速度".into(), default: Value::Float(0.) });
+        definition.groups.push(StateGroup {
+            id: "move".into(), name: "移动".into(), layer: LayerKind::Base,
+            blend_space: Some(BlendSpace1D { parameter: "speed".into(), thresholds: vec![0., 1.] }),
+            members: ["walk", "run"].map(|state| GroupMember {
+                layer: LayerKind::Base, state: state.into(), mask: GroupMask::FullBody,
+                weight: 1., blend: GroupBlend::Blend, looping: true,
+            }).to_vec(),
+        });
+    }
+    let world = app.world_mut();
+    let player = world.spawn((Name::new("Rig"), AnimationPlayer::default())).id();
+    let target: AnimationTargetId = ["Rig", "Bone"].into_iter().collect();
+    world.spawn((Name::new("Bone"), ChildOf(player), Transform::IDENTITY, AnimatedBy(player), target));
+    let spine: AnimationTargetId = ["Rig", "Spine"].into_iter().collect();
+    world.spawn((Name::new("Spine"), ChildOf(player), Transform::IDENTITY, AnimatedBy(player), spine));
+    let controller = world.resource_mut::<Assets<ControllerAsset>>().add(ControllerAsset::new(definition).unwrap());
+    let mut inputs = ControllerInputs::default();
+    inputs.set_paused(true);
+    if blend_space { inputs.set_overlays(&[(LayerKind::Base, "run".into())]); }
+    let actor = world.spawn((ControllerBinding::new(controller, player), inputs)).id();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !app.world().get::<ControllerStatus>(actor).unwrap().ready() {
+        app.update();
+        let status = app.world().get::<ControllerStatus>(actor).unwrap();
+        assert!(status.error.is_none() && Instant::now() < deadline, "{status:?}");
+        std::thread::yield_now();
+    }
+    assert_eq!(app.world().resource::<Preparation>().source_revision(model.id()), generation,
+        "控制器绑定同一个已加载模型时意外触发了热更新");
+    (app, actor, player)
+}
+
+fn take(app: &mut App) -> Vec<AnimationEventNotification> {
+    app.world_mut().resource_mut::<Messages<AnimationEventNotification>>().drain().collect()
+}
+
+#[test]
+fn animation_events_real_glb_skip_wrap_pause_and_stop() {
+    let (mut app, actor, player) = fixture(true, false);
+    assert!(take(&mut app).is_empty());
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().step(0.375);
+    app.update();
+    let first = take(&mut app);
+    assert_eq!(first.iter().map(|e| (e.phase, e.marker_index)).collect::<Vec<_>>(), [(Point, 2), (Begin, 1), (Point, 0)]);
+    assert!(first.iter().all(|e| e.actor == actor && e.player == player && &*e.state == "walk" && !e.reverse));
+    assert_eq!(first[2].marker.params["foot"], "L");
+    app.update();
+    assert!(take(&mut app).is_empty());
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().step(3.);
+    app.update();
+    let events = take(&mut app);
+    assert_eq!(events.len(), 10);
+    assert_eq!((events[0].phase, events[1].marker_index), (End, 3));
+    assert!(events[2..7].iter().all(|e| e.cycle == 1 && e.repetitions == 2));
+    assert_eq!(events[7].cycle, 3);
+    stop_controller_playback(app.world_mut(), actor, player).unwrap();
+    let stopped = take(&mut app);
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].phase, Interrupted);
+    app.update();
+    assert!(take(&mut app).is_empty());
+}
+
+#[test]
+fn animation_events_reverse_restart_and_remove() {
+    let (mut app, actor, _) = fixture(true, false);
+    let step = |app: &mut App, id, seconds| {
+        let mut inputs = app.world_mut().get_mut::<ControllerInputs>(actor).unwrap();
+        inputs.set_member_windows(&[(LayerKind::Base, ActionStateWindow {
+            id, state: "walk".into(), seconds, playback_rate: 1., blend_in: 0., blend_out: 0.,
+        })]);
+        inputs.step(0.1);
+        app.update();
+        take(app)
+    };
+    let forward = step(&mut app, 7, 0.75);
+    assert_eq!(forward.iter().map(|e| e.phase).collect::<Vec<_>>(), [Point, Begin, Point, End]);
+    let reverse = step(&mut app, 7, 0.125);
+    assert!(reverse.iter().all(|e| e.reverse && e.window_id == Some(7)));
+    assert_eq!(reverse.iter().map(|e| e.phase).collect::<Vec<_>>(), [Begin, Point]);
+    let replay = step(&mut app, 8, 0.375);
+    assert_eq!(replay.iter().map(|e| e.phase).collect::<Vec<_>>(), [Interrupted, Point, Begin, Point]);
+    app.world_mut().entity_mut(actor).remove::<ControllerBinding>();
+    app.update();
+    let removed = take(&mut app);
+    assert_eq!(removed.len(), 1);
+    assert_eq!((removed[0].phase, removed[0].window_id), (Interrupted, Some(8)));
+}
+
+#[test]
+fn animation_events_reverse_exact_wrap_keeps_author_order_and_fires_end_once() {
+    let (mut app, actor, _) = fixture_with_markers(true, false, &[
+        json!({"start":0.25,"name":"脚步二"}), json!({"start":-0.0,"name":"起点二"}),
+    ]);
+    let mut step = |seconds| {
+        let mut inputs = app.world_mut().get_mut::<ControllerInputs>(actor).unwrap();
+        inputs.set_member_windows(&[(LayerKind::Base, ActionStateWindow {
+            id: 9, state: "walk".into(), seconds, playback_rate: 1., blend_in: 0., blend_out: 0.,
+        })]);
+        inputs.step(0.1);
+        app.update();
+        take(&mut app).into_iter().filter(|event| event.phase == Point)
+            .map(|event| (event.cycle, event.marker_index, event.repetitions)).collect::<Vec<_>>()
+    };
+    assert_eq!(&step(4.375)[..2], &[(0, 2, 1), (0, 5, 1)]);
+    // 从第 4 轮倒退，精确抵达第 1 轮起点。第 2、3 轮合并，作者同秒次序不变。
+    assert_eq!(step(1.), [
+        (4, 0, 1), (4, 4, 1), (4, 2, 1), (4, 5, 1), (3, 3, 1),
+        (3, 0, 2), (3, 4, 2), (3, 2, 2), (3, 5, 2), (2, 3, 2),
+        (1, 0, 1), (1, 4, 1), (1, 2, 1), (1, 5, 1), (0, 3, 1),
+    ]);
+    assert!(step(0.875).is_empty());
+    assert_eq!(step(1.), [(0, 3, 1), (1, 2, 1), (1, 5, 1)]);
+}
+
+#[test]
+fn animation_events_member_fade_retains_window_until_interval_ends() {
+    let (mut app, actor, _) = fixture(true, false);
+    let mut input = app.world_mut().get_mut::<ControllerInputs>(actor).unwrap();
+    input.set_member_windows(&[(LayerKind::Base, ActionStateWindow {
+        id: 7, state: "walk".into(), seconds: 0.375, playback_rate: 1., blend_in: 0., blend_out: 0.5,
+    })]);
+    input.step(0.1);
+    app.update();
+    assert!(take(&mut app).iter().any(|e| e.phase == Begin && e.window_id == Some(7)));
+    let mut input = app.world_mut().get_mut::<ControllerInputs>(actor).unwrap();
+    input.set_member_windows(&[]);
+    input.step(0.0625);
+    app.update();
+    assert!(take(&mut app).is_empty());
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().step(0.0625);
+    app.update();
+    let events = take(&mut app);
+    assert_eq!(events.len(), 1);
+    assert_eq!((events[0].phase, events[0].window_id), (End, Some(7)));
+}
+
+#[test]
+fn animation_events_unmask_during_pause_does_not_replay_hidden_points() {
+    let (mut app, actor, _) = fixture(true, true);
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().step(0.3125);
+    app.update();
+    assert!(take(&mut app).iter().all(|e| &*e.state == "walk"));
+    // 速度变化只重绘姿势。恢复时跑步已在区间中，不能再听见遮罩期间的脚步与零秒点。
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_float("speed", 0.5);
+    app.update();
+    assert!(take(&mut app).is_empty());
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().step(0.0625);
+    app.update();
+    let events = take(&mut app);
+    assert_eq!(events.len(), 1);
+    assert_eq!((&*events[0].state, events[0].phase, events[0].marker_index), ("run", Begin, 1));
+}
+
+#[test]
+fn animation_events_legacy_clip_keeps_original_clock_and_sends_nothing() {
+    let (mut app, actor, player) = fixture(false, false);
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().step(0.625);
+    app.update();
+    assert!(take(&mut app).is_empty());
+    let animation = app.world().get::<AnimationPlayer>(player).unwrap().playing_animations().next().unwrap().1;
+    assert_eq!(animation.seek_time(), 0.125);
+}
+
+#[test]
+fn animation_events_follow_real_blend_weight_per_state_not_per_region_or_clip() {
+    let (mut app, actor, _) = fixture(true, true);
+    let tick = |app: &mut App, speed, step| {
+        let mut inputs = app.world_mut().get_mut::<ControllerInputs>(actor).unwrap();
+        inputs.set_float("speed", speed);
+        inputs.step(step);
+        app.update();
+        take(app).into_iter().map(|event| (event.state.to_string(), event.phase, event.marker_index)).collect::<Vec<_>>()
+    };
+    // 同一 GLB、同一片段、同一帧由两个状态各自上报一次，而不是按两个骨骼区域重复触发。
+    assert_eq!(tick(&mut app, 0.5, 0.1875), [
+        ("walk".into(), Point, 2), ("walk".into(), Begin, 1),
+        ("run".into(), Point, 2), ("run".into(), Begin, 1),
+    ]);
+    assert_eq!(app.world().get::<ControllerStatus>(actor).unwrap().blend_samples.len(), 4);
+    // 走的时钟经过 0.25 时权重为零，只收尾。恢复时没有补发离场期间的脚步。
+    assert_eq!(tick(&mut app, 1., 0.125), [("walk".into(), Interrupted, 1), ("run".into(), Point, 0)]);
+    assert_eq!(tick(&mut app, 0.5, 0.125), [("walk".into(), Begin, 1)]);
+    assert_eq!(tick(&mut app, 0.5, 0.125), [("walk".into(), End, 1), ("run".into(), End, 1)]);
+}

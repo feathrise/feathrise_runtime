@@ -29,6 +29,33 @@
 
 在工程插件的 `build` 中引入 `feathrise_runtime::EditorComponentAppExt`，调用 `app.register_editor_component_as::<TreasureChest>("example.TreasureChest")`。工程通过 `run` 连接「工程 3D」后，选中场景中的一个摆放，在属性栏「自定义组件」中添加、编辑并保存。每个摆放有自己的字段，运行时可用 Bevy 查询读取。[宝箱示例](examples/support/treasure_chest.rs) · [注册、支持的字段和运行时行为](docs/editor-components.md)
 
+### 读取角色动画事件和设置一维混合
+
+编辑器将单点和区间事件写入 GLB 的 `animations[i].extras.feathriseEvents`。安装角色动画控制器插件的工程可在控制器更新后读取实际有姿势贡献的状态通知。
+
+```rust
+use bevy::prelude::*;
+use feathrise_runtime::{AnimationEventNotification, character_animation::ControllerSet};
+
+fn read_animation(mut events: MessageReader<AnimationEventNotification>) {
+    for event in events.read() {
+        info!("{:?} {} {:?} x{}", event.actor, event.marker.name, event.phase, event.repetitions);
+    }
+}
+
+fn install(app: &mut App) {
+    app.add_systems(PostUpdate, read_animation.after(ControllerSet));
+}
+```
+
+`event.marker.params` 保留作者填写的 JSON。阶段为 `Point`、`Begin`、`End` 或 `Interrupted`。区间内停播或失去贡献时应处理 `Interrupted`。倒放时 `Begin` 也表示进入区间。跨过多轮时按 `repetitions` 处理合并的次数。直接操作 Bevy 的 `AnimationPlayer` 不会产生这类通知。
+
+在状态机混合规则选择一维空间并设置浮点参数，例如 `speed`。当行走和奔跑同时参与这条规则，阈值分别为 2、6 且覆盖同一区域时，在角色的 `ControllerInputs` 上调用 `inputs.set_float("speed", 3.0)`，可在 `ControllerStatus::blend_samples` 读到行走 75% 和奔跑 25% 的贡献。两种组件均从 `feathrise_runtime::character_animation` 导入。
+
+`ControllerStatus::active_mixing_rules` 返回实际生效的规则 ID。不同层允许使用相同 ID，可用 `active_mixing_rule_indices` 在当前已采用的控制器定义的 `groups` 中定位各条规则。切换版本后需重新读取下标。
+
+旧控制器 JSON 省略 `blend_space` 时继续按固定权重混合。Rust 代码直接构造 `StateGroup` 时，固定权重组补上 `blend_space: None`。一维组使用 `Some(BlendSpace1D { parameter, thresholds })`，阈值和成员按数组下标一一对应。
+
 ### 用按键触发一段演出
 
 `minimal_project` 自带一段 3 秒的[工作室镜头](examples/minimal_project/assets/cinematics/studio.cinematic.json)。要用 `C` 键播放它，在 `examples/minimal_project/assets/project_rules.json` 中添加以下配置。已有规则时，将新条目加入原有的 `rules` 数组。

@@ -27,6 +27,18 @@ pub struct StateGroup {
     pub name: String,
     pub layer: LayerKind,
     pub members: Vec<GroupMember>,
+    /// 有轴时由浮点输入决定相邻成员的贡献。旧规则仍用成员的固定权重和混合方式。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_space: Option<BlendSpace1D>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlendSpace1D {
+    /// 复用控制器的浮点参数 ID，未上报时取该参数默认值。
+    pub parameter: String,
+    /// 与 members 一一对应，允许按作者顺序保存；准备动画图时才按阈值排邻居。
+    pub thresholds: Vec<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -238,7 +250,8 @@ impl ControllerDefinition {
     pub fn target_has_clip(&self, kind: LayerKind, id: &str) -> bool {
         self.state(kind, id).is_some_and(|state| state.clip.is_some())
             || self.group(kind, id).is_some_and(|group| group.members.iter()
-                .any(|member| member.weight != 0. && self.state(member.layer, &member.state).is_some_and(|state| state.clip.is_some())))
+                .any(|member| (group.blend_space.is_some() || member.weight != 0.)
+                    && self.state(member.layer, &member.state).is_some_and(|state| state.clip.is_some())))
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -283,6 +296,23 @@ impl ControllerDefinition {
             let ids = targets.get_mut(&group.layer).ok_or("状态组的播放轨不存在")?;
             if !valid_identity(&group.id, &group.name) || !ids.insert(group.id.as_str()) || group.members.is_empty() {
                 return Err(format!("状态组身份、名称或成员无效：{}", group.id));
+            }
+            if let Some(space) = &group.blend_space {
+                if !matches!(parameters.get(space.parameter.as_str()), Some(Value::Float(_))) {
+                    return Err(format!("一维混合空间 {} 需要浮点参数 {}", group.name, space.parameter));
+                }
+                if group.members.len() < 2 || space.thresholds.len() != group.members.len()
+                    || space.thresholds.iter().any(|x| !x.is_finite()) {
+                    return Err(format!("一维混合空间 {} 至少需要两个成员，每个成员须有一个有限阈值", group.name));
+                }
+                let mut sorted = space.thresholds.clone();
+                sorted.sort_unstable_by(f32::total_cmp);
+                if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+                    return Err(format!("一维混合空间 {} 的阈值不能重复", group.name));
+                }
+                if group.members.iter().any(|member| member.blend != GroupBlend::Blend) {
+                    return Err(format!("一维混合空间 {} 只允许权重混合，不能使用加法成员", group.name));
+                }
             }
             let mut members = HashSet::new();
             for member in &group.members {

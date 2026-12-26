@@ -1,6 +1,7 @@
 //! 骨架身份、后台剪辑重定向和共享动画图。只有完整候选能写入正式播放器。
 
 mod groups;
+pub(super) mod events;
 pub(super) mod stride;
 pub(super) mod mixing;
 
@@ -59,6 +60,7 @@ impl Rig {
 
 pub(super) struct SourceClip {
     reference: ClipRef,
+    events: Option<Arc<[super::AnimationEventMarker]>>,
     handle: Handle<AnimationClip>,
     converted_handle: Handle<AnimationClip>,
     source_root: Option<String>,
@@ -83,6 +85,7 @@ pub(super) fn capture_sources(
     clips: &Assets<AnimationClip>,
     server: &AssetServer,
     nodes: Option<&Assets<bevy::gltf::GltfNode>>,
+    worlds: Option<&Assets<bevy::world_serialization::WorldAsset>>,
 ) -> Result<Option<Vec<SourceClip>>, String> {
     let mut ready = Vec::with_capacity(references.len());
     for reference in references {
@@ -105,14 +108,21 @@ pub(super) fn capture_sources(
         let Some(clip) = clips.get(handle) else {
             return Ok(None);
         };
-        ready.push((reference, handle, gltf, clip));
+        let events = if let (Some(worlds), Some(scene)) = (worlds, gltf.default_scene.as_ref().or(gltf.scenes.first())) {
+            let Some(scene) = worlds.get(scene) else { return Ok(None); };
+            super::AnimationEventTracks::from_asset(scene)
+                .map(|tracks| tracks.clip(&reference.name)).transpose()
+                .map_err(|error| format!("{} 的动作 {}：{error}", reference.path, reference.name))?.flatten()
+        } else { None };
+        ready.push((reference, handle, gltf, clip, events));
     }
     // 所有句柄都就绪后才复制一份短时冻结输入。任务挂起时沿用上一张图。
     Ok(Some(
         ready
             .into_iter()
-            .map(|(reference, handle, gltf, clip)| SourceClip {
+            .map(|(reference, handle, gltf, clip, events)| SourceClip {
                 reference: reference.clone(),
+                events,
                 handle: handle.clone(),
                 converted_handle: clips.reserve_handle(),
                 source_root: detect_anim_root_name(gltf),
@@ -125,6 +135,7 @@ pub(super) fn capture_sources(
 
 pub(super) struct Computed {
     compiled: Arc<Compiled>,
+    events: events::EventNodes,
     clips: Vec<(Handle<AnimationClip>, AnimationClip)>,
     graph: AnimationGraph,
     states: Vec<Vec<Nodes>>,
@@ -182,6 +193,7 @@ pub(super) fn compute(
             }
         }
     }
+    let event_tracks = events::compile(&sources);
     let handles = sources
         .into_iter()
         .map(|mut source| {
@@ -234,9 +246,9 @@ pub(super) fn compute(
             }
         }
     }
-    groups::assemble(&mut graph, &compiled, &rig, masks, &handles, &mut states, &mut durations)?;
-    let mixing = mixing::assemble(&mut graph, &compiled, &rig, masks, &handles)?;
+    let mixing = mixing::assemble(&mut graph, &compiled, &rig, masks, &handles, &mut states, &mut durations)?;
     Ok(Computed {
+        events: events::bind(&compiled, &states, &mixing, event_tracks),
         compiled,
         clips,
         graph,
@@ -293,6 +305,7 @@ fn install_masks(
 
 pub(super) struct Prepared {
     pub compiled: Arc<Compiled>,
+    pub events: events::EventNodes,
     pub graph: Handle<AnimationGraph>,
     pub states: Vec<Vec<Nodes>>,
     pub durations: Vec<Vec<f32>>,
@@ -302,7 +315,8 @@ pub(super) struct Prepared {
 #[derive(Default)]
 pub(super) struct Nodes {
     pub cycle_distance: Option<f32>,
-    pub group: Vec<groups::Sample>,
+    /// SDK 兼容按组 ID 点播。与成员同时播放的规则共用同一批区域节点和插值。
+    pub blend_rule: Option<usize>,
     pub normal: Option<AnimationNodeIndex>,
     pub lower: Option<AnimationNodeIndex>,
     pub upper: Option<AnimationNodeIndex>,
@@ -321,6 +335,7 @@ impl Computed {
                 .expect("预留重定向剪辑句柄仍由采用候选持有");
         }
         Prepared {
+            events: self.events,
             graph: graphs.add(self.graph),
             compiled: self.compiled,
             states: self.states,
@@ -359,7 +374,7 @@ fn assemble(
                 };
                 layer_states.push(Nodes {
                     cycle_distance: None,
-                    group: Vec::new(),
+                    blend_rule: None,
                     // 主体单独播放时始终显示完整动作；遮罩仅用于它作为叠加时。
                     normal: Some(graph.add_clip_with_mask(clip.clone(), if layer.kind.is_primary() { 0 } else { mask }, 1.0, root)),
                     lower: (upper_mask != 0)
@@ -435,6 +450,7 @@ mod tests {
         let mut clips = Assets::<AnimationClip>::default();
         let source = SourceClip {
             reference: clip_ref,
+            events: None,
             handle: clips.add(clip.clone()),
             converted_handle: clips.reserve_handle(),
             source_root: Some("Library".into()),

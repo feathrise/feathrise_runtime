@@ -2,20 +2,23 @@
 
 mod definition;
 mod evaluate;
+mod messages;
 mod playback;
 mod prepare;
 mod rig_player;
 mod runtime;
 
 pub use definition::{
-    ClipRef, Condition, ConditionTest, ControllerDefinition, Layer, LayerKind, Mask, Parameter,
+    BlendSpace1D, ClipRef, Condition, ConditionTest, ControllerDefinition, Layer, LayerKind, Mask, Parameter,
     State, StateGroup, GroupMember, GroupMask, GroupBlend, Transition, Value,
 };
 pub use evaluate::{ActionStateWindow, ControllerInputs, LayerStatus};
+pub use feathrise_scene_content::animation_events::{AnimationEventMarker, AnimationEventTracks};
+pub use messages::{AnimationEventNotification, AnimationEventPhase};
 pub use prepare::stride::resolve_humanoid_legs;
 pub use rig_player::resolve_controller_player;
 pub use runtime::{
     ActionStatus, ActionWindow, AnimationControllerPlugin, ControllerAction, ControllerAsset,
-    ControllerBinding, ControllerSamplingSet, ControllerSet, ControllerStatus, MemberStatus,
+    BlendSampleStatus, ControllerBinding, ControllerSamplingSet, ControllerSet, ControllerStatus, MemberStatus,
     OverlayStatus, controller_playback_stopped, start_controller_playback, stop_controller_playback,
 };

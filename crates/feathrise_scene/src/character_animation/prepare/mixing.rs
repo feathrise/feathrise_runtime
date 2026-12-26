@@ -8,23 +8,30 @@ pub(in super::super) type StateKey = (usize, usize);
 pub(in super::super) struct Contribution {
     pub sample: groups::Sample,
     pub additive: bool,
+    /// 作者文档中的成员下标，独立于区域的阈值排序。
+    pub member: usize,
 }
 
 pub(in super::super) struct Rule {
     pub members: Vec<StateKey>,
     pub regions: Vec<Arc<[Contribution]>>,
+    pub parameter: Option<usize>,
 }
 
 #[derive(Default)]
 pub(in super::super) struct Mixing {
-    pub regions: usize,
+    /// 仅用于兼容两层点播时扣除动作层的贡献；区域内的上下身归属一致。
+    pub regions: Vec<Mask>,
     pub defaults: HashMap<StateKey, Vec<Arc<[Contribution]>>>,
     pub rules: Vec<Rule>,
     pub by_state: HashMap<StateKey, Vec<usize>>,
+    /// 主体和动作层独立点播也能构成联播。按层顺序预建索引，未命中时保留旧两层求值。
+    pub layer_pairs: HashSet<[StateKey; 2]>,
 }
 
 pub(super) fn assemble(graph: &mut AnimationGraph, compiled: &Compiled, rig: &Rig,
-    masks: Option<(u64, u64)>, handles: &HashMap<ClipRef, (Handle<AnimationClip>, f32)>) -> Result<Mixing, String> {
+    masks: Option<(u64, u64)>, handles: &HashMap<ClipRef, (Handle<AnimationClip>, f32)>,
+    states: &mut [Vec<Nodes>], durations: &mut [Vec<f32>]) -> Result<Mixing, String> {
     let key = |kind, id: &str| {
         let layer = compiled.source.layers.iter().position(|layer| layer.kind == kind).unwrap();
         (layer, compiled.layers[layer].state_index(id).unwrap())
@@ -41,7 +48,10 @@ pub(super) fn assemble(graph: &mut AnimationGraph, compiled: &Compiled, rig: &Ri
     // 两根骨骼只有在所有配置范围里的归属都相同，才共用一个区域。
     // 自定义交集也在后台拆好，避免帧内组合遮罩或指数枚举状态组合。
     let mut regions: Vec<Vec<bool>> = vec![vec![true; rig.bones.len()]];
-    for allowed in defaults.iter().map(|(_, _, allowed)| allowed).chain(rules.iter().flatten().map(|(_, _, allowed)| allowed)) {
+    let upper = (masks.is_some() && !rules.is_empty())
+        .then(|| groups::allowed(&GroupMask::UpperBody, graph, rig, masks)).transpose()?;
+    for allowed in defaults.iter().map(|(_, _, allowed)| allowed)
+        .chain(rules.iter().flatten().map(|(_, _, allowed)| allowed)).chain(&upper) {
         let count = regions.len();
         for index in 0..count {
             let inside: Vec<_> = regions[index].iter().zip(allowed).map(|(a, b)| *a && *b).collect();
@@ -53,45 +63,73 @@ pub(super) fn assemble(graph: &mut AnimationGraph, compiled: &Compiled, rig: &Ri
     }
     let exclusions = regions.iter().map(|region| groups::exclusion(graph, rig, region)).collect::<Result<Vec<_>, _>>()?;
     let root = super::blend_root(graph);
-    // 旧组节点可能已装配外层 Add；新混合规则复用同一个 Add 根，保留旧图节点身份。
+    // 固定权重、按参数插值和旧组点播共用区域节点；加法在普通混合之外计算。
     let additive = rules.iter().flatten().any(|(_, member, _)| member.blend == GroupBlend::Add);
-    let add_root = if additive && graph.root == root {
+    // 旧技能图的普通混合根可能是子节点。加法仍须包住整张图，不能交给父 Blend 归一化。
+    let add_root = if additive {
         let old = graph.root;
         let new = graph.add_additive_blend(1., old);
         graph.remove_edge(old, new); graph.add_edge(new, old); graph.root = new; new
     } else { graph.root };
-    let mut result = Mixing { regions: regions.len(), ..default() };
-    let mut sample = |source, clip: &ClipRef, looping, weight, region, additive| {
-        handles.get(clip).map(|(handle, duration)| Contribution { additive, sample: groups::Sample {
+    let body = regions.iter().map(|region| match &upper {
+        Some(upper) if upper.iter().zip(region).any(|(a, b)| *a && *b) => Mask::UpperBody,
+        Some(_) => Mask::LowerBody,
+        None => Mask::FullBody,
+    }).collect();
+    let mut result = Mixing { regions: body, ..default() };
+    let mut sample = |source, clip: &ClipRef, looping, weight, region, additive, member| {
+        handles.get(clip).map(|(handle, duration)| Contribution { additive, member, sample: groups::Sample {
             source, node: graph.add_clip_with_mask(handle.clone(), exclusions[region], 1., if additive { add_root } else { root }),
             duration: *duration, looping, weight,
         } })
     };
+    let regional_action = compiled.authored.groups.iter().any(|rule| rule.layer == super::super::definition::LayerKind::Action);
     for (key, state, allowed) in defaults {
+        // 普通主体单播使用完整动作。只有动作层需要局部扣除时才补齐叠加遮罩之外的区域。
+        let primary = regional_action && compiled.source.layers[key.0].kind.is_primary();
         let entries = regions.iter().enumerate().map(|(index, region)| {
-            let contribution = region.iter().zip(&allowed).any(|(a, b)| *a && *b)
+            let enabled = region.iter().zip(&allowed).any(|(a, b)| *a && *b);
+            let weight = if enabled { f32::from(state.mask.weight()) / 100. } else { 0. };
+            let contribution = (primary || enabled)
                 .then(|| state.clip.as_ref()).flatten()
-                .and_then(|clip| sample(key, clip, state.looping, f32::from(state.mask.weight()) / 100., index, false));
+                .and_then(|clip| sample(key, clip, state.looping, weight, index, false, 0));
             Arc::from(contribution.into_iter().collect::<Vec<_>>())
         }).collect();
         result.defaults.insert(key, entries);
     }
-    for members in rules {
+    for (index, members) in rules.into_iter().enumerate() {
+        let rule = &compiled.authored.groups[index];
+        let axis = rule.blend_space.as_ref();
         let keys: Vec<_> = members.iter().map(|(key, _, _)| *key).collect();
-        let regions = regions.iter().enumerate().map(|(region, bones)| {
-            let members: Vec<_> = members.iter().filter(|(_, member, allowed)| member.weight != 0.
-                && bones.iter().zip(allowed).any(|(a, b)| *a && *b)).collect();
-            let total: f32 = members.iter().filter(|(_, member, _)| member.blend == GroupBlend::Blend
-                && compiled.authored.state(member.layer, &member.state).unwrap().clip.is_some()).map(|(_, member, _)| member.weight).sum();
-            let contributions: Vec<_> = members.into_iter().filter_map(|(key, member, _)| {
-                let clip = compiled.authored.state(member.layer, &member.state)?.clip.as_ref()?;
-                let additive = member.blend == GroupBlend::Add;
-                sample(*key, clip, member.looping, if additive { member.weight } else { member.weight / total }, region, additive)
+        if let [a, b] = keys.as_slice() && a.0 != b.0 {
+            result.layer_pairs.insert([*a.min(b), *a.max(b)]);
+        }
+        let regions: Vec<Arc<[Contribution]>> = regions.iter().enumerate().map(|(region, bones)| {
+            let mut contributions: Vec<_> = members.iter().enumerate().filter_map(|(i, (key, member, allowed))| {
+                if (axis.is_none() && member.weight == 0.) || !bones.iter().zip(allowed).any(|(a, b)| *a && *b) {
+                    return None;
+                }
+                let clip = compiled.source.layers[key.0].states[key.1].clip.as_ref()?;
+                sample(*key, clip, member.looping, member.weight, region, member.blend == GroupBlend::Add, i)
             }).collect();
+            // 只给覆盖本区域的样本排邻居，局部遮罩不会导致该部位在两点之间丢失姿势。
+            if let Some(axis) = axis {
+                contributions.sort_unstable_by(|a, b| axis.thresholds[a.member].total_cmp(&axis.thresholds[b.member]));
+            } else {
+                // 多个有限 f32 权重相加仍可溢出，归一化后再降回播放器精度。
+                let total: f64 = contributions.iter().filter(|c| !c.additive).map(|c| f64::from(c.sample.weight)).sum();
+                for c in contributions.iter_mut().filter(|c| !c.additive) {
+                    c.sample.weight = (f64::from(c.sample.weight) / total) as f32;
+                }
+            }
             Arc::from(contributions)
         }).collect();
         for key in &keys { result.by_state.entry(*key).or_default().push(result.rules.len()); }
-        result.rules.push(Rule { members: keys, regions });
+        let (layer, state) = key(rule.layer, &rule.id);
+        states[layer][state].blend_rule = Some(index);
+        durations[layer][state] = regions.iter().flat_map(|points| points.iter()).map(|p| p.sample.duration).fold(0., f32::max);
+        let parameter = axis.map(|axis| compiled.authored.parameters.iter().position(|p| p.id == axis.parameter).unwrap());
+        result.rules.push(Rule { members: keys, regions, parameter });
     }
     Ok(result)
 }

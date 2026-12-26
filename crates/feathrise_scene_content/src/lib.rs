@@ -36,6 +36,7 @@ mod courtyard_presets; // 全局院落组合预设及显式成员原型。
 mod distribution; // 编辑器和运行时共享的确定性植被散布纯函数。
 mod loaders; // 接管场景复合JSON和水域原始R8加载器。
 pub mod gltf_source; // 场景与独立动画宿主共用加载器和来源身份。
+pub mod animation_events; // 动画文件作者和播放端共享的通知格式、时间校验及来源。
 mod placement_glb; // Blender 和 Feathrise 共享同一个摆放源。
 mod local_light;
 pub use local_light::{LocalLightParameters, RectLightParameters, SceneLocalLight};

@@ -29,6 +29,33 @@ To extend the editor, use the standalone `feathrise_plugin_api` package. Its nat
 
 Import `feathrise_runtime::EditorComponentAppExt` and call `app.register_editor_component_as::<TreasureChest>("example.TreasureChest")` in your plugin’s `build` method. Connect Project 3D through `run`, select a placement, and use **Inspector → Custom Components** (自定义组件). Apply the fields and save the scene. Each placement stores its own values. Query the registered component on active placement roots at runtime. [Treasure chest example](examples/support/treasure_chest.rs)
 
+### Read animation events and set a 1D blend parameter
+
+The editor stores points and intervals in the GLB's `animations[i].extras.feathriseEvents`. Projects using the character animation controller plugin can read notifications from states contributing to the pose after the controller update.
+
+```rust
+use bevy::prelude::*;
+use feathrise_runtime::{AnimationEventNotification, character_animation::ControllerSet};
+
+fn read_animation(mut events: MessageReader<AnimationEventNotification>) {
+    for event in events.read() {
+        info!("{:?} {} {:?} x{}", event.actor, event.marker.name, event.phase, event.repetitions);
+    }
+}
+
+fn install(app: &mut App) {
+    app.add_systems(PostUpdate, read_animation.after(ControllerSet));
+}
+```
+
+`event.marker.params` holds the author's JSON. Handle `Point`, `Begin`, `End` and `Interrupted`. A stop or a lost contribution can interrupt an active interval. During reverse playback, `Begin` still means entering an interval. Use `repetitions` to account for multiple loops in a single update. Direct playback through Bevy's `AnimationPlayer` does not emit these messages.
+
+For a 1D blend rule with a float parameter named `speed`, set the walk and run thresholds to 2 and 6. When both states participate over the same region, calling `inputs.set_float("speed", 3.0)` on the actor's `ControllerInputs` gives 75% walk and 25% run in `ControllerStatus::blend_samples`. Import both components from `feathrise_runtime::character_animation`.
+
+`ControllerStatus::active_mixing_rules` lists the IDs of rules contributing to the pose. IDs may repeat across layers. To distinguish them, use `active_mixing_rule_indices` to look up entries in the active controller definition's `groups` array. Read the indices again whenever the definition changes.
+
+Existing controller JSON without `blend_space` keeps fixed weights. When constructing `StateGroup` directly in Rust, use `blend_space: None` for fixed weights. For a 1D group, use `Some(BlendSpace1D { parameter, thresholds })` with one threshold per member in the same order.
+
 ### Trigger a Cinematic with a Keypress
 
 The `minimal_project` example includes a three-second [studio camera shot](examples/minimal_project/assets/cinematics/studio.cinematic.json). To play it with `C`, create `examples/minimal_project/assets/project_rules.json` with the following contents. If the file exists, append the rule to its `rules` array.
