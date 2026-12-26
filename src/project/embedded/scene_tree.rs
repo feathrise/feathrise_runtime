@@ -10,10 +10,10 @@ use bevy::{
     tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
 };
 use feathrise_atmosphere::{WorldCelestialLight, time::components::CelestialVisual};
+use feathrise_character::character_animation::{ControllerInputs, ControllerStatus, LayerKind, Value};
 use feathrise_editor_protocol::{MAX_PREVIEW_BYTES, Message, Mode, PreviewKind};
 use feathrise_scene::{
     MeshLodAuxiliary, ScenePlacementInstance, SubsceneInstance, TerrainObjectInstance,
-    character_animation::{ControllerInputs, ControllerStatus, LayerKind, Value},
 };
 use feathrise_scene_core::view::PrimarySceneView;
 use serde::{Deserialize, Serialize};

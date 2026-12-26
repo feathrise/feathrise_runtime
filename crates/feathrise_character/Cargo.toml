@@ -1,0 +1,14 @@
+[package]
+name = "feathrise_character"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/feathrise/feathrise_runtime"
+description = "Shared character animation, retargeting, rig and wearable support for Bevy"
+
+[dependencies]
+bevy = { workspace = true }
+feathrise_scene_content = { workspace = true } # 复用 GLB 来源、事件和骨架定义，独立角色预览无需安装场景插件。
+feathrise_scene_core = { workspace = true } # 剧情接管播放器时，控制器让出同一实例的播放权。
+serde = { workspace = true }
+serde_json = { workspace = true }

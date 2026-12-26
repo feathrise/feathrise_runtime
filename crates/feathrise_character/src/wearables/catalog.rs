@@ -9,7 +9,6 @@ use bevy::{
 use feathrise_scene_content::{
     gltf_source::{EmbeddedNodeIndex, EmbeddedPrimitive},
     humanoid::{self, Bindings, JointRole},
-    wearables::{Garment, InvalidGarment, rest_matches},
 };
 use std::{collections::HashSet, sync::atomic::{AtomicU64, Ordering}};
 
@@ -21,6 +20,7 @@ struct Source(Arc<Catalog>);
 /// 根上的表只含真实节点和一个渲染图元，换装帧不再枚举实例或遍历节点树。
 #[derive(Component, Clone, Reflect)]
 #[reflect(Component)]
+#[type_path = "feathrise_scene::wearables::catalog"]
 pub(super) struct InstanceNodes {
     pub revision: u64,
     #[entities]

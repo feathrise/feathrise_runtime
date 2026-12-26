@@ -6,10 +6,9 @@ use feathrise_scene_core::residency::SceneResidencyAppExt;
 mod collision_layers;
 pub use collision_layers::CollisionSensorOwner;
 mod application;
-pub mod animation_retarget; // SDK作者预览与游戏共享跨GLB骨架映射和骨长保护，不依赖应用角色类型。
-pub mod character_animation; // 角色控制器的作者数据、规则求值和实际骨骼播放共用一套接口。
+// 旧场景入口与独立角色宿主共用类型身份，插件去重、资产句柄和系统集均跨入口生效。
+pub use feathrise_character::{animation_retarget, character_animation, wearables};
 pub mod author_view;
-pub mod wearables;
 pub mod paint_surface; // 只读地形种植、地表和体素编辑几何。
 pub use application::{SceneViewLayers, ScenePhysicsPolicy, SceneApplicationHooks, SceneApplicationStartupStatus, SceneApplicationSet, SceneCollisionParticipant, SceneRuntimeObserver, VegetationInteractionSource, WaterInteractionSource};
 pub use scenes::dynamic_scene::sources::SceneRuntimeCatalog;
@@ -188,9 +187,7 @@ impl Plugin for GameScenePlugin {
         shared::mesh_lod::install(app); // 全图静态网格LOD持有全局信用，不随单个地形上下文重复注册。
         #[cfg(any(feature = "test_panel", feature = "author_view"))]
         shared::large_scene::terrain_backfaces::install(app); // 全局覆盖不随任何父/子场景实例资源切换。
-        if !app.is_plugin_added::<character_animation::AnimationControllerPlugin>() {
-            app.add_plugins(character_animation::AnimationControllerPlugin);
-        }
+        character_animation::AnimationControllerPlugin::install(app);
         app.add_plugins((
             shared::portal_data::ScenePortalDataPlugin, // 先加载场景目录并为所有玩法场景安装JSON传送图热更新。
             shared::placement_data::ScenePlacementDataPlugin, // 复用同一目录加载每图显式GLB/GLTF实例。

@@ -97,6 +97,31 @@ fn animation_events_real_glb_skip_wrap_pause_and_stop() {
 }
 
 #[test]
+fn animation_events_close_once_when_cinematic_takes_over_or_actor_despawns() {
+    for takeover in [false, true] {
+        let (mut app, actor, player) = fixture(true, false);
+        app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().step(0.375);
+        app.update();
+        assert!(take(&mut app).iter().any(|event| event.phase == Begin));
+
+        // 演出接管和对象销毁都能结束动作，同一条拖尾区间只能收到一次中断。
+        if takeover {
+            app.world_mut().entity_mut(actor).insert(CinematicAnimationOwner);
+        } else {
+            app.world_mut().entity_mut(actor).despawn();
+        }
+        let closed = take(&mut app);
+        assert_eq!(closed.len(), 1);
+        assert_eq!((closed[0].actor, closed[0].player, closed[0].phase), (actor, player, Interrupted));
+        if takeover {
+            app.world_mut().entity_mut(actor).despawn();
+        }
+        app.update();
+        assert!(take(&mut app).is_empty());
+    }
+}
+
+#[test]
 fn animation_events_reverse_restart_and_remove() {
     let (mut app, actor, _) = fixture(true, false);
     let step = |app: &mut App, id, seconds| {

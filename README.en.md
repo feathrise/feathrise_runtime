@@ -29,6 +29,12 @@ To extend the editor, use the standalone `feathrise_plugin_api` package. Its nat
 
 Import `feathrise_runtime::EditorComponentAppExt` and call `app.register_editor_component_as::<TreasureChest>("example.TreasureChest")` in your plugin’s `build` method. Connect Project 3D through `run`, select a placement, and use **Inspector → Custom Components** (自定义组件). Apply the fields and save the scene. Each placement stores its own values. Query the registered component on active placement roots at runtime. [Treasure chest example](examples/support/treasure_chest.rs)
 
+### Play character animations without a map
+
+For a standalone character preview, depend on [`feathrise_character`](crates/feathrise_character/src/lib.rs). After adding Bevy's asset and animation plugins and before loading the first model, call `character_animation::AnimationControllerPlugin::install(app)`. For clothing, also call `wearables::WearablesPlugin::install(app)`. Both plugins share glTF node identity. Each call reuses an existing plugin, including one installed through the SDK or the original `feathrise_scene` exports.
+
+Once the model instance is ready, use `character_animation::resolve_controller_player` to find its player and `ControllerBinding::new` to bind the controller asset. Scene placements handle this automatically.
+
 ### Read animation events and set a 1D blend parameter
 
 The editor stores points and intervals in the GLB's `animations[i].extras.feathriseEvents`. Projects using the character animation controller plugin can read notifications from states contributing to the pose after the controller update.
@@ -183,6 +189,7 @@ feathrise_runtime/
   crates/
     feathrise_scene_core/      Scene state, views, input, and instance residency
     feathrise_scene_content/   Scene formats, GLB placements, and asset definitions
+    feathrise_character/       Animation controllers, retargeting, clothing, and sockets
     feathrise_scene/           Instances, subscenes, collision, LOD, and hot reload
     feathrise_project_rules/   Variables, location events, and triggers
     feathrise_cinematic/       Timelines, playback, and frame capture contracts

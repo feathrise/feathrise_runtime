@@ -5,7 +5,7 @@ use bevy::{
     prelude::*,
     tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
 };
-use feathrise_scene::animation_retarget::{detect_anim_root_name, retarget_clip};
+use feathrise_character::animation_retarget::{detect_anim_root_name, retarget_clip};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
