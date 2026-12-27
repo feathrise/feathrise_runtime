@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::blend_graph::{self, BlendGraph};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -18,6 +19,9 @@ pub struct ControllerDefinition {
     /// 混合规则按列表顺序取优先级，所有成员正在播放时匹配。沿用 groups 字段以兼容旧资产和调用方。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<StateGroup>,
+    /// 独立于优先级列表保存共享图。无图的旧控制器不增加 JSON 字段。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blend_graphs: Vec<BlendGraph>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -318,7 +322,7 @@ impl BlendSpace {
 impl ControllerDefinition {
     /// 新文档从真正的空状态机开始；首个状态和入口都由作者显式创建。
     pub fn empty() -> Self {
-        Self { schema_version: 1, preview_model: None, upper_body_root: None, parameters: Vec::new(), layers: Vec::new(), groups: Vec::new() }
+        Self { schema_version: 1, preview_model: None, upper_body_root: None, parameters: Vec::new(), layers: Vec::new(), groups: Vec::new(), blend_graphs: Vec::new() }
     }
 
     pub fn state(&self, kind: LayerKind, id: &str) -> Option<&State> {
@@ -408,6 +412,7 @@ impl ControllerDefinition {
                 }
             }
         }
+        blend_graph::validate(self, &states_by_layer)?;
         for layer in &self.layers {
             if !layer.initial.is_empty() && !targets[&layer.kind].contains(layer.initial.as_str()) {
                 return Err(format!("动画层缺少默认目标 {}", layer.initial));
@@ -447,6 +452,7 @@ impl ControllerDefinition {
             preview_model: None,
             upper_body_root: None,
             groups: Vec::new(),
+            blend_graphs: Vec::new(),
             parameters: vec![
                 Parameter {
                     id: "speed".into(),

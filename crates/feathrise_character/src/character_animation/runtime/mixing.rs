@@ -46,18 +46,22 @@ impl Frame<'_> {
         points: &[Contribution], output: &mut NodeOutput, remaining: f32) -> f32 {
         let mut covered = 0.;
         let mut contributing = false;
-        let mut emit = |point: &Contribution, scale: f32, axis: Option<(usize, f32, Option<f32>)>| {
+        let mut emit = |point: &Contribution, scale: f32, total: f64, axis: Option<(usize, f32, Option<f32>)>| {
             let sample = &point.sample;
             let (_, envelope) = self.members.sample(sample.source);
-            let weight = scale * envelope;
-            let applied = remaining * weight;
-            if applied == 0. { return; }
-            output.add(Some(sample.node), NodeTime::Member(sample.source, sample.looping), applied);
-            contributing |= applied.abs() > f32::EPSILON;
-            if !point.additive { covered += weight; }
-            if let Some((rule, value, direction_degrees)) = axis {
-                self.samples.push(BlendSampleStatus { rule, member: point.member, region, value,
-                    direction_degrees, weight: applied, support_phase: None });
+            for (node, factor, additive) in point.channels() {
+                let value = f64::from(scale) * f64::from(factor);
+                let weight = if additive { value as f32 } else if total > 0. { (value / total) as f32 } else { 0. };
+                let weight = weight * envelope;
+                let applied = remaining * weight;
+                if applied == 0. { continue; }
+                output.add(Some(node), NodeTime::Member(sample.source, sample.looping), applied);
+                contributing |= applied.abs() > f32::EPSILON;
+                if !additive { covered += weight; }
+                if let Some((rule, value, direction_degrees)) = axis {
+                    self.samples.push(BlendSampleStatus { rule, member: point.member, region, value, additive,
+                        direction_degrees, weight: applied, support_phase: None });
+                }
             }
         };
         if let Some(rule) = rule && let Some(index) = prepared.mixing.rules[rule].parameter {
@@ -69,10 +73,24 @@ impl Frame<'_> {
             let axis = definition.groups[rule].blend_space.as_ref().unwrap();
             let value = read(index);
             let direction = prepared.mixing.rules[rule].direction.map(read);
-            sample_space(axis, points, |point| point.member, value, direction,
-                |point, weight| emit(point, weight, Some((rule, value, direction))));
+            let receipt = Some((rule, value, direction));
+            if prepared.mixing.plans.get(rule).is_some_and(Option::is_some) {
+                // 速度与方向各取两个邻居。只归一化本次实际采到的普通姿势，增量保留符号和幅度。
+                let mut neighbours = [None; 4];
+                let mut count = 0;
+                let mut total = 0.;
+                sample_space(axis, points, |point| point.member, value, direction, |point, weight| {
+                    neighbours[count] = Some((point, weight));
+                    count += 1;
+                    if !point.additive { total += f64::from(weight) * f64::from(point.sample.weight); }
+                });
+                for (point, weight) in neighbours.into_iter().flatten() { emit(point, weight, total, receipt); }
+            } else {
+                sample_space(axis, points, |point| point.member, value, direction,
+                    |point, weight| emit(point, weight, 1., receipt));
+            }
         } else {
-            for point in points { emit(point, point.sample.weight, None); }
+            for point in points { emit(point, 1., 1., None); }
         }
         // 直接点播和联播以相同的实际贡献判定生效，跨区域只回执一次。
         if contributing && let Some(rule) = rule && !self.effective.contains(&rule) { self.effective.push(rule); }
@@ -81,8 +99,8 @@ impl Frame<'_> {
 }
 
 /// 只在本骨骼区域的可用点中查找。二维先沿用一维速度插值，再在每个等速切片上找圆周邻居。
-pub(super) fn sample_space<T>(axis: &BlendSpace, points: &[T], member: impl Fn(&T) -> usize, value: f32,
-    direction: Option<f32>, mut emit: impl FnMut(&T, f32)) {
+pub(super) fn sample_space<'a, T>(axis: &BlendSpace, points: &'a [T], member: impl Fn(&T) -> usize, value: f32,
+    direction: Option<f32>, mut emit: impl FnMut(&'a T, f32)) {
     let speed = |point: &T| f64::from(axis.thresholds[member(point)]);
     neighbours(points, speed, f64::from(value), false, |point, radial| {
         let (Some(angles), Some(heading)) = (&axis.direction, direction) else {
@@ -99,8 +117,8 @@ pub(super) fn sample_space<T>(axis: &BlendSpace, points: &[T], member: impl Fn(&
 }
 
 /// 非循环轴取端点，循环轴在最后一点与首点的下一圈之间插值。单点区域只提交一次。
-fn neighbours<T>(points: &[T], coordinate: impl Fn(&T) -> f64, value: f64, circular: bool,
-    mut emit: impl FnMut(&T, f32)) {
+fn neighbours<'a, T>(points: &'a [T], coordinate: impl Fn(&T) -> f64, value: f64, circular: bool,
+    mut emit: impl FnMut(&'a T, f32)) {
     let n = points.len();
     if n == 0 { return; }
     let right = points.partition_point(|point| coordinate(point) < value);

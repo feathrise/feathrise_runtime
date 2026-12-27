@@ -42,7 +42,7 @@ fn targets(body: &Skeleton, start: usize) -> Vec<(Vec<String>, AnimationTargetId
     }).collect()
 }
 
-fn previously_animated(root: &str, twist: f32, wrapper: Transform) -> Skeleton {
+pub(crate) fn previously_animated(root: &str, twist: f32, wrapper: Transform) -> Skeleton {
     let rig = body(twist);
     let mut nodes: Vec<_> = rig.nodes().iter().map(|node| json!({
         "name":node.name, "children":[], "translation":node.rest.translation.to_array(),

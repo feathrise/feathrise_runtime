@@ -64,6 +64,7 @@ impl MemberClocks {
         for (i, sample) in samples.iter().enumerate() {
             let Some(id) = &prepared.mixing.rules[sample.rule].sync_group else { continue; };
             self.record_group_driver(samples, i);
+            if sample.additive || sample.weight <= 0. { continue; }
             // 零速待机可以不标脚。只要规则还在贡献，就保留组相位以供起步。
             if let Some(phase) = self.phases.get_mut(id) { phase.seen = true; }
             else { self.phases.insert(id.clone(), Phase { seen: true, ..default() }); }
@@ -106,6 +107,7 @@ impl MemberClocks {
         }
         for i in 0..samples.len() {
             let sample = &samples[i];
+            if sample.additive { continue; }
             let key = source(sample);
             let Some(clock) = self.entries.get_mut(&key) else { continue; };
             let Some(driver) = clock.driver else { continue; };

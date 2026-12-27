@@ -167,6 +167,8 @@ pub struct BlendSampleStatus {
     pub direction_degrees: Option<f32>,
     /// 同步后的支撑相位，左脚为 0、右脚为 0.5。独立时钟不报告相位。
     pub support_phase: Option<f32>,
+    /// 同一成员可同时走普通和增量通道。只有普通通道参与步频。
+    pub additive: bool,
     pub weight: f32,
 }
 
@@ -771,6 +773,10 @@ impl Active {
     ) -> Self {
         let source = &prepared.compiled.source;
         let previous = previous.filter(|previous| previous.player == player);
+        // 只比较已绑定图的可达运算，忽略图名、节点布局与未使用的库图。
+        let groups_unchanged = previous.is_some_and(|previous|
+            previous.prepared.compiled.authored.groups == prepared.compiled.authored.groups
+                && previous.prepared.mixing.plans == prepared.mixing.plans);
         let sources_unchanged = previous.is_some_and(|previous| previous.key.rig == key.rig && previous.key.base == key.base
             && previous.key.sources.iter().all(|(id, version)| {
                 key.sources.binary_search_by_key(id, |(id, _)| *id).ok()
@@ -795,7 +801,6 @@ impl Active {
                 {
                     let old = &previous.clocks[index];
                     let old_layer = &previous.prepared.compiled.source.layers[index];
-                    let groups_unchanged = previous.prepared.compiled.authored.groups == prepared.compiled.authored.groups;
                     if sources_unchanged && groups_unchanged && let Some(preserved) = old.remap(old_layer, layer, compiled) {
                         return preserved;
                     }
@@ -1397,6 +1402,7 @@ impl NodeOutput {
 
 #[cfg(test)]
 mod tests {
+    mod blend_graph;
     mod directional;
     mod fixtures;
     mod humanoid;

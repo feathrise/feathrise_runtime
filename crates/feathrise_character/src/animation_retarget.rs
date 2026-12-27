@@ -10,7 +10,7 @@ use bevy::{
 use std::{any::TypeId, collections::HashMap, sync::Arc};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod fields;
 pub use fields::{BaseGraphClips, DrivenFields};
 

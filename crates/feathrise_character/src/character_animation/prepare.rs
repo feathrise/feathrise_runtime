@@ -176,31 +176,22 @@ pub(super) fn compute(
         }
     }
     let event_tracks = events::compile(&sources);
-    let additive = channels::additive_sources(&compiled);
     let mut handles = HashMap::new();
     let mut candidates = Vec::with_capacity(sources.len());
+    let mut external = Vec::new();
     for mut source in sources {
-        let describe = |error: &str| format!("{} 的动作 {}：{error}", source.reference.path, source.reference.name);
-        let mut fields = DrivenFields::default();
-        let mut contribution = None;
-        let converted = if native(&source) {
-            if let Some(target) = rig.skeleton() {
-                validate_native_clip(&source.clip, target).map_err(|error| describe(&error))?;
-            }
-            !strides.is_empty() && walking.contains(&source.reference)
-                && source.legs.as_ref().is_some_and(|rest| rest.fill_rest(&mut source.clip))
-        } else {
-            let origin = source.skeleton.as_ref().ok_or_else(|| describe("缺少动作来源的静置骨架，无法适配"))?;
-            let target = rig.skeleton().ok_or_else(|| describe("缺少角色的静置骨架，无法适配"))?;
-            (source.clip, fields) = adapt(source.clip, origin, target, rig.targets(), false,
-                additive.contains(&source.reference).then_some(&mut contribution))
-                .map_err(|error| describe(&error))?;
-            true
-        };
-        // 先按真实节点和区域组图，确定本片段实际可以写入的部位后才决定是否需要派生副本。
+        let local = native(&source);
+        if local && let Some(target) = rig.skeleton() {
+            validate_native_clip(&source.clip, target).map_err(|error|
+                format!("{} 的动作 {}：{error}", source.reference.path, source.reference.name))?;
+        }
+        let converted = !local || (!strides.is_empty() && walking.contains(&source.reference)
+            && source.legs.as_ref().is_some_and(|rest| rest.fill_rest(&mut source.clip)));
+        // 重定向保持片段时长。先用预留句柄组图，区域展开后才知道哪些外部动作实际需要增量版。
         let handle = if converted { source.provider.reserve_handle().typed() } else { source.handle.clone() };
         handles.insert(source.reference.clone(), (handle, source.clip.duration()));
-        candidates.push((source, fields, converted, contribution));
+        if local { candidates.push((source, DrivenFields::default(), converted, None)); }
+        else { external.push(source); }
     }
     let (mut states, mut durations) = assemble(&mut graph, &compiled, masks, &handles, preview_overlays, has_lower_action);
     for (layer, nodes) in compiled.source.layers.iter().zip(&mut states) {
@@ -214,6 +205,25 @@ pub(super) fn compute(
         }
     }
     let mixing = mixing::assemble(&mut graph, &compiled, &rig, masks, &handles, &mut states, &mut durations)?;
+    if !external.is_empty() {
+        // 同一叶可能同时走普通与增量通道。两条通道共享一次重定向，增量在补静置前分流。
+        let additive: HashSet<_> = mixing.rule_points().filter(|point| point.additive || point.extra.is_some())
+            .filter_map(|point| {
+                let (layer, state) = point.sample.source;
+                compiled.source.layers[layer].states[state].clip.as_ref()
+            }).collect();
+        for mut source in external {
+            let describe = |error: &str| format!("{} 的动作 {}：{error}", source.reference.path, source.reference.name);
+            let origin = source.skeleton.as_ref().ok_or_else(|| describe("缺少动作来源的静置骨架，无法适配"))?;
+            let target = rig.skeleton().ok_or_else(|| describe("缺少角色的静置骨架，无法适配"))?;
+            let mut contribution = None;
+            let fields;
+            (source.clip, fields) = adapt(source.clip, origin, target, rig.targets(), false,
+                additive.contains(&source.reference).then_some(&mut contribution))
+                .map_err(|error| describe(&error))?;
+            candidates.push((source, fields, true, contribution));
+        }
+    }
     let direct = compiled.source.layers.iter().zip(&states).flat_map(|(layer, nodes)| {
         // 主体单播始终使用完整姿势。动作层的零权重状态仍可被规则引用，但直接播放不会写入。
         layer.states.iter().zip(nodes).map(move |(state, node)| (node, layer.kind.is_primary() || state.mask.weight() != 0))

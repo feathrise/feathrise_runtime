@@ -92,10 +92,12 @@ impl MemberClocks {
                 let nodes = &prepared.states[layer][state];
                 if nodes.normal.is_some() { self.include((layer, state), clock.times[state], running); }
                 if let Some(rule) = nodes.blend_rule {
-                    // 阈值之外的成员也保留时钟，反向推回参数时不会从首帧重播。
+                    // 参数邻点和图的默认底姿势都可能来自静态零权重成员，点播与联播共用其时钟。
                     let group = &prepared.compiled.authored.groups[rule];
-                    for (&source, member) in prepared.mixing.rules[rule].members.iter().zip(&group.members) {
-                        if (group.blend_space.is_some() || member.weight != 0.) && prepared.states[source.0][source.1].normal.is_some() {
+                    let space = &prepared.mixing.rules[rule];
+                    for (&source, member) in space.members.iter().zip(&group.members) {
+                        if (group.blend_space.is_some() || !space.fallback.is_empty() || member.weight != 0.)
+                            && prepared.states[source.0][source.1].normal.is_some() {
                             self.include(source, 0., running);
                         }
                     }
@@ -182,7 +184,10 @@ impl MemberClocks {
         let sample = &samples[index];
         let slot = self.group_drivers.entry(sample.rule).or_insert(index);
         let old = &samples[*slot];
-        if sample.weight.total_cmp(&old.weight).then_with(|| old.member.cmp(&sample.member)).is_gt() {
+        // 普通贡献优先。纯增量只借用成员实际经过的区间，不让增量改变步频。
+        if old.additive.cmp(&sample.additive)
+            .then_with(|| sample.weight.abs().total_cmp(&old.weight.abs()))
+            .then_with(|| old.member.cmp(&sample.member)).is_gt() {
             *slot = index;
         }
     }
