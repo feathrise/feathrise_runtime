@@ -968,7 +968,7 @@ fn play_controllers(
                 && graphs.contains(&active.prepared.graph)
                 && let Some(mut rig) = pose.filter(|rig| rig.managed == Some(active.player))
             {
-                rig.sampled = Some(0.);
+                rig.sampled = (!inputs.preview_stopped() || !active.output.previous.is_empty()).then_some(0.);
                 // 等稿间仅外层实例换代也会新建姿势组件。previous 只含原图已送入播放器的非零节点。
                 rig.baked = active.output.previous.iter().any(|node| active.prepared.baked.contains(node));
             }
@@ -1141,8 +1141,10 @@ fn play_controllers(
         }
         status.publish_mixing_rules(&prepared.compiled.authored);
         if let Some(mut rig) = pose.filter(|rig| rig.managed == Some(binding.player)) {
+            // 全停且没有技能或联播输出时让姿势系统复位。暂停、只停一层和未点播的空图仍保留约束。
+            let stopped = inputs.preview_stopped() && !output.next.iter().any(|(_, _, weight)| *weight != 0.);
+            rig.sampled = (!stopped).then_some(delta.unwrap_or(0.));
             // apply 会清空取样队列。负权重 Add 同样贡献姿势，不能再对该片段运行一次文件约束。
-            rig.sampled = Some(delta.unwrap_or(0.));
             rig.baked = output.has_baked(&prepared.baked);
         }
         output.apply(&mut player, prepared, members);

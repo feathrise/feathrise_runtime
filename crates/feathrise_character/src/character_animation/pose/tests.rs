@@ -571,30 +571,80 @@ fn frozen_baked_nodes_survive_an_outer_instance_swap_while_the_draft_is_pending(
     paused_draft(true);
 }
 
-fn paused_draft(baked: bool) {
-    use crate::animation_retarget::BaseGraphClips;
-    use crate::character_animation::{ActionWindow, AnimationControllerPlugin, ControllerAction, ControllerAsset,
-        ControllerBinding, ControllerDefinition, ControllerInputs, ControllerRig, ControllerRigNode};
-    use bevy::{animation::{AnimationPlugin, AnimationTargetId}, ecs::system::RunSystemOnce,
-        world_serialization::{WorldAsset, WorldAssetRoot, WorldInstance, WorldSerializationPlugin}};
-    use std::time::{Duration, Instant};
+fn preview_player(plan: Arc<Plan>, drive: Drive) -> (App, Entity, Entity) {
+    use crate::character_animation::AnimationControllerPlugin;
+    use bevy::{animation::{AnimationPlugin, AnimationTargetId},
+        world_serialization::{WorldAsset, WorldAssetRoot, WorldSerializationPlugin}};
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default(), WorldSerializationPlugin, TransformPlugin, AnimationPlugin, AnimationControllerPlugin))
         .init_asset::<Gltf>();
-    let plan = head();
     let world = app.world_mut();
-    let [outer, replacement] = [(); 2].map(|_| {
-        world.resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(World::new()))
-    });
+    let outer = world.resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(World::new()));
     let ancestor = world.spawn((Transform::IDENTITY, WorldAssetRoot(outer))).id();
     let root = world.spawn((Transform::IDENTITY, ChildOf(ancestor))).id();
     let player = world.spawn((Name::new("头"), AnimationTargetId::from_name(&Name::new("头")),
         AnimationPlayer::default(), Transform::IDENTITY, EmbeddedNodeIndex(0), ChildOf(root),
         plan.skeleton().clone())).id();
-    let drive = Drive { weight: 1., target: Some(Vec3::Y), blend_seconds: if baked { 0. } else { 1. }, ..default() };
     world.entity_mut(root).insert(RigLayout {
         source: RigSource { plan, defaults: vec![drive].into() }, nodes: vec![player],
     });
+    (app, ancestor, player)
+}
+
+#[test]
+fn preview_stop_clears_spring_motion_but_pausing_or_stopping_one_layer_does_not() {
+    use crate::character_animation::{ControllerAsset, ControllerBinding, ControllerDefinition, ControllerInputs, LayerKind};
+    use std::time::{Duration, Instant};
+    let spring = Rule::point(0, RigKind::Spring { stiffness: 80., damping: 8. });
+    let plan = Arc::new(Plan::new(head().skeleton().clone(), vec![spring], vec![None]).unwrap());
+    let (mut app, _, player) = preview_player(plan, Drive { weight: 1., target: Some(Vec3::Y), ..default() });
+    let graph = app.world_mut().resource_mut::<Assets<ControllerAsset>>()
+        .add(ControllerAsset::new(ControllerDefinition::empty()).unwrap());
+    let mut inputs = ControllerInputs::default();
+    inputs.set_preview_clock(true);
+    inputs.set_paused(true);
+    let actor = app.world_mut().spawn((ControllerBinding::new(graph, player), inputs)).id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.world().get::<PoseRig>(actor).is_none() {
+        app.update();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let position = |app: &App| app.world().get::<Transform>(player).unwrap().translation;
+    let first = position(&app);
+    assert!(first.abs_diff_eq(Vec3::Y, 1e-5));
+    app.world_mut().get_mut::<PoseRig>(actor).unwrap().inputs[0].target = Some(PoseTarget::Model(Vec3::X));
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().step(0.1);
+    app.update();
+    let moving = position(&app);
+    assert!(moving.x > 0. && moving.x < 1.);
+    app.update();
+    assert!(position(&app).abs_diff_eq(moving, 1e-5));
+    // 作者点播只启用一层。另一层停止时，即使空图没有动画节点也必须保留程序化姿势。
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_preview_layer_stopped(LayerKind::Action, true);
+    app.update();
+    assert!(position(&app).abs_diff_eq(moving, 1e-5));
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_preview_layer_stopped(LayerKind::Base, true);
+    app.update();
+    assert!(position(&app).abs_diff_eq(Vec3::ZERO, 1e-5), "全停后仍残留上帧的弹簧位移");
+    app.world_mut().get_mut::<PoseRig>(actor).unwrap().inputs[0].target = Some(PoseTarget::Model(Vec3::Y));
+    let mut inputs = app.world_mut().get_mut::<ControllerInputs>(actor).unwrap();
+    inputs.set_preview_layer_stopped(LayerKind::Base, false);
+    inputs.step(0.1);
+    app.update();
+    assert!(position(&app).abs_diff_eq(first, 1e-5), "重播首帧应与初次绑定一致");
+}
+
+fn paused_draft(baked: bool) {
+    use crate::animation_retarget::BaseGraphClips;
+    use crate::character_animation::{ActionWindow, ControllerAction, ControllerAsset,
+        ControllerBinding, ControllerDefinition, ControllerInputs, ControllerRig, ControllerRigNode};
+    use bevy::{ecs::system::RunSystemOnce, world_serialization::{WorldAsset, WorldAssetRoot, WorldInstance}};
+    use std::time::{Duration, Instant};
+    let drive = Drive { weight: 1., target: Some(Vec3::Y), blend_seconds: if baked { 0. } else { 1. }, ..default() };
+    let (mut app, ancestor, player) = preview_player(head(), drive);
+    let world = app.world_mut();
+    let replacement = world.resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(World::new()));
     let draft = |world: &mut World| world.resource_mut::<Assets<ControllerAsset>>()
         .add(ControllerAsset::new(ControllerDefinition::empty()).unwrap());
     let first = draft(world);

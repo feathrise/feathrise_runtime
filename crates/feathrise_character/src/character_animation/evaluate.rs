@@ -158,6 +158,9 @@ impl ControllerInputs {
     pub(super) fn preview_layer_stopped(&self, layer: LayerKind) -> bool {
         self.preview_clock && self.preview_stopped_layers[usize::from(layer == LayerKind::Action)]
     }
+    pub(super) fn preview_stopped(&self) -> bool {
+        self.preview_clock && self.preview_stopped_layers == [true; 2]
+    }
     /// 旧动作层可从作者组合中移除，主体状态和旧文档均不受影响。
     pub fn set_preview_action_disabled(&mut self, disabled: bool) {
         self.preview_action_disabled = disabled;
