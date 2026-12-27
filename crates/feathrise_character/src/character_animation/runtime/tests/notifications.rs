@@ -135,6 +135,44 @@ fn blend_graph_default_and_shared_channels_tick_and_emit_once_per_state() {
 }
 
 #[test]
+fn paused_host_window_follows_its_base_graph_revision_only() {
+    let (mut app, actor, player) = fixture(true, false);
+    let mut clip = AnimationClip::default();
+    clip.set_duration(1.);
+    let clip = app.world_mut().resource_mut::<Assets<AnimationClip>>().add(clip);
+    let mut graph = AnimationGraph::new();
+    let node = graph.add_clip(clip, 1., graph.root);
+    let base = app.world_mut().resource_mut::<Assets<AnimationGraph>>().add(graph);
+    let rebuild = |app: &mut App| {
+        let old = app.world().get::<AnimationGraphHandle>(player).unwrap().0.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while app.world().get::<AnimationGraphHandle>(player).is_none_or(|g| g.0.id() == old) {
+            app.update();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+    app.world_mut().get_mut::<ControllerBinding>(actor).unwrap().base_graph = Some(base.clone());
+    rebuild(&mut app);
+    app.world_mut().entity_mut(actor).insert(ControllerAction {
+        window: Some(ActionWindow { id: 3, node, seconds: 0.375, upper_body_only: false, blend_in: 0., blend_out: 0. }),
+        allow_adoption: true,
+    });
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().step(0.125);
+    app.update();
+    let seek = |app: &App| app.world().get::<AnimationPlayer>(player).unwrap().animation(node).map(|a| a.seek_time());
+    assert_eq!(seek(&app), Some(0.375));
+    // 只更换主体动作来源，暂停中的技能没有新一步来重发条块。
+    let source = app.world().get::<Active>(actor).unwrap().key.sources[0].0;
+    app.world_mut().write_message(AssetEvent::<Gltf>::Modified { id: source });
+    rebuild(&mut app);
+    assert_eq!(seek(&app), Some(0.375));
+    app.world_mut().write_message(AssetEvent::<AnimationGraph>::Modified { id: base.id() });
+    rebuild(&mut app);
+    assert_eq!(seek(&app), None, "基图自身换代后不能沿用旧技能节点");
+}
+
+#[test]
 fn paused_draft_reopens_only_live_intervals_on_the_same_action_window() {
     let (mut app, actor, _) = configured(true, false, &[], false, |doc, _| {
         let mut upper = doc.layers[0].states[0].clone();

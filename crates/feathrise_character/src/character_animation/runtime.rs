@@ -839,22 +839,25 @@ impl Active {
     ) -> Self {
         let source = &prepared.compiled.source;
         let previous = previous.filter(|previous| previous.player == player);
-        let sources_unchanged = previous.is_some_and(|previous| previous.key.rig == key.rig && previous.key.base == key.base
-            && previous.key.sources.iter().all(|(id, version)| {
+        let same_rig_and_base = previous.is_some_and(|old| old.key.rig == key.rig && old.key.base == key.base);
+        let sources_unchanged = same_rig_and_base && previous.is_some_and(|old| {
+            old.key.sources.iter().all(|(id, version)| {
                 key.sources.binary_search_by_key(id, |(id, _)| *id).ok()
                     .is_none_or(|index| key.sources[index].1 == *version)
-            }));
+            })
+        });
         let members = previous.filter(|_| sources_unchanged)
             .map_or_else(MemberClocks::default, |previous| previous.members.preserve(&previous.prepared, &prepared));
         let events = previous.filter(|_| sources_unchanged)
             .map_or_else(notifications::Cursors::default, |old| old.events.preserve(&old.prepared, &prepared));
-        let action = previous.filter(|_| sources_unchanged).and_then(|old| {
-            // 宿主节点只在同一代技能基图内有效。作者条块则按稳定状态重新定位。
-            if old.action.legacy && (key.base.is_none() || old.key.published_base != key.published_base) {
-                return None;
+        let action = previous.filter(|old| {
+            // 技能归宿主基图管理，主体 GLB 热更新不能抹掉暂停中的条块。作者动作仍核对来源。
+            if old.action.legacy {
+                same_rig_and_base && key.base.is_some() && old.key.published_base == key.published_base
+            } else {
+                sources_unchanged
             }
-            old.action.preserve(&old.prepared, &prepared)
-        }).unwrap_or_default();
+        }).and_then(|old| old.action.preserve(&old.prepared, &prepared)).unwrap_or_default();
         let clocks = source
             .layers
             .iter()
