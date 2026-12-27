@@ -1,5 +1,5 @@
 //! 工作姿势只覆盖修改过的局部通道。提交前检查整名角色的候选，卸装或删掉播放器后仍能恢复。
-use super::PoseRig;
+use super::{PoseInput, PoseRig, PoseTarget};
 use bevy::{ecs::system::SystemParam, prelude::*, world_serialization::{InstanceId, WorldInstance}};
 use crate::{humanoid::retarget::Skeleton, rig::JointProjection};
 use feathrise_scene_content::gltf_source::EmbeddedNodeIndex;
@@ -34,6 +34,22 @@ struct Sample {
     // 仅为追溯归属读过的父节点不要求带 Transform，也不占用它的变换通道。
     local: Option<Transform>,
     valid: bool,
+}
+
+/// 仅保留成功提交的外部来源链。目标点移动时连续积分，实体或任一祖先换代时仅重启对应行。
+#[derive(Clone, Default)]
+pub(super) struct SpringSlot {
+    accepted: Option<PoseTarget>,
+    origins: Vec<(Entity, Origin)>,
+    pub(super) continuous: bool,
+}
+
+/// 放置实体和外部目标均已通过 world 的完整性检查。只复用已采集的父链，不再查一遍实体层级。
+fn origin_chain(
+    reads: &HashMap<(Entity, Entity), Sample>, actor: Entity, start: Entity,
+) -> impl Iterator<Item = (Entity, Origin)> + '_ {
+    let item = move |id| (id, reads[&(actor, id)].origin.clone());
+    std::iter::successors(Some(item(start)), move |(_, origin)| origin.parent.map(item))
 }
 
 struct Change {
@@ -118,22 +134,35 @@ impl WorkingPose<'_, '_> {
         Ok(())
     }
 
+    fn origins_current(&self, origins: &[(Entity, Origin)]) -> bool {
+        !origins.is_empty() && origins.iter().all(|(node, origin)|
+            self.sources.get(*node).is_ok_and(|current| origin.matches(current))
+        )
+    }
+
+    pub(super) fn spring_input(&self, input: PoseInput, active: bool, slot: &mut SpringSlot) {
+        use PoseTarget::{Model, World};
+        slot.continuous = active && match (slot.accepted, input.target) {
+            (None, None) | (Some(Model(_)), Some(Model(_))) | (Some(World(_)), Some(World(_))) => true,
+            (Some(PoseTarget::Entity(a)), Some(PoseTarget::Entity(b))) => a == b && self.origins_current(&slot.origins),
+            _ => false,
+        };
+    }
+
     /// 主骨与弹簧使用同一次身份核对。仅在首次绑定或实例换代时重建历史归属，普通动画和位移不触发。
     pub(super) fn check_history(&self, actor: Entity, rig: &mut PoseRig) {
-        if !rig.origins.is_empty() && rig.origins.iter().all(|(node, origin)|
-            self.sources.get(*node).is_ok_and(|current| origin.matches(current))
-        ) { return; }
+        if self.origins_current(&rig.origins) { return; }
 
         rig.history = default();
         rig.clock = crate::rig::Clock::Reset;
         rig.reset = true;
         rig.origins.clear();
         // required 已含文件内全部依赖父骨。world(placement) 已检查外层链完整、无环。
-        let origin = |id| &self.writes.reads[&(actor, id)].origin;
-        let outer = std::iter::successors(Some(rig.placement), |&node| origin(node).parent);
-        for id in rig.nodes.iter().map(|&(_, node, _)| node).chain(outer) {
-            rig.origins.push((id, origin(id).clone()));
+        let reads = &self.writes.reads;
+        for &(_, id, _) in &rig.nodes {
+            rig.origins.push((id, reads[&(actor, id)].origin.clone()));
         }
+        rig.origins.extend(origin_chain(reads, actor, rig.placement));
     }
 
     pub fn parent(&self, node: Entity) -> Option<Entity> {
@@ -254,7 +283,12 @@ pub(super) fn commit(
         if !owners.contains(actor) { failed.insert(actor); }
     }
     for &actor in solving.iter() {
-        if !rigs.get(actor).is_ok_and(|rig| rig.pending) { failed.insert(actor); }
+        // 主骨换目标也会使依赖它的挂件失效。逐行核对输入，不重新读取零权重行的动态目标。
+        let valid = rigs.get(actor).is_ok_and(|rig| rig.pending && !rig.baked
+            && rig.inputs.len() == rig.solved_inputs.len()
+            && rig.pose.plan().rules().iter().enumerate().all(|(i, rule)|
+                !rule.enabled || rig.inputs[i] == rig.solved_inputs[i]));
+        if !valid { failed.insert(actor); }
     }
     for (&(actor, node), sample) in reads.iter() {
         if !sources.get(node).is_ok_and(|current| sample.origin.matches(current))
@@ -276,6 +310,17 @@ pub(super) fn commit(
             let rig = &mut *rig;
             if rig.pending && !failed.contains(&actor) {
                 rig.pose.publish(&mut rig.history);
+                // 预检成功后才接替旧目标。连续播放复用上次的来源链，不逐帧复制祖先快照。
+                for (i, slot) in rig.springs.iter_mut().enumerate() {
+                    if slot.continuous || !matches!(rig.pose.plan().rules()[i].kind, crate::rig::RigKind::Spring { .. }) {
+                        continue;
+                    }
+                    slot.accepted = if rig.drives[i].weight > 0. { rig.solved_inputs[i].target } else { None };
+                    slot.origins.clear();
+                    if let Some(PoseTarget::Entity(target)) = slot.accepted {
+                        slot.origins.extend(origin_chain(reads, actor, target));
+                    }
+                }
                 rig.reset = false;
             } else if rig.error.is_none() {
                 rig.error = Some("本帧依赖或归属在提交前发生变化，保留上次成功历史".into());

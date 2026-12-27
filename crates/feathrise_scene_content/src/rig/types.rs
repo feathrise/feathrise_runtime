@@ -27,11 +27,41 @@ pub struct RigConstraint {
     pub kind: RigKind,
 }
 
+/// 弹簧共用的身体碰撞体。端点是当前 GLB 的节点编号，半径按模型空间计，不修改玩法碰撞。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BodyCollider {
+    pub start: usize,
+    /// 无末端时是球，两个端点重合时胶囊同样退化为球。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<usize>,
+    pub radius: f32,
+}
+
+impl BodyCollider {
+    pub(super) fn endpoints(self) -> impl Iterator<Item = usize> {
+        std::iter::once(self.start).chain(self.end)
+    }
+
+    pub(super) fn validate(self, node_count: usize) -> Result<(), String> {
+        if self.endpoints().any(|i| i >= node_count) {
+            return Err("身体碰撞体的端点已失效".into());
+        }
+        if !self.radius.is_finite() || self.radius <= 0. {
+            return Err("身体碰撞体半径必须为正有限数".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RigDefinition {
     pub constraints: Vec<RigConstraint>,
     pub controllers: Vec<usize>,
+    // 旧配方缺少此字段时按原弹簧求解，空列表不改变旧 JSON 的字段集合。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colliders: Vec<BodyCollider>,
 }
 
 impl RigDefinition {
@@ -43,6 +73,7 @@ impl RigDefinition {
     pub fn references(&self, contains: impl Fn(usize) -> bool) -> bool {
         self.constraints.iter().any(|c| contains(c.node) || contains(c.target)
             || matches!(c.kind, RigKind::TwoBoneIk { pole: Some(i) } if contains(i)))
+            || self.colliders.iter().copied().flat_map(BodyCollider::endpoints).any(contains)
     }
 }
 

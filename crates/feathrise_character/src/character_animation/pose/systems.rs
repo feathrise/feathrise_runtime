@@ -65,14 +65,20 @@ fn run(
         let rule = &plan.rules()[i];
         let spring = matches!(rule.kind, crate::rig::RigKind::Spring { .. });
         if !rule.enabled || spring != (phase == Phase::Secondary) { continue; }
+        rig.solved_inputs[i] = *input;
         // 已退出的目标不再属于本帧读集。保留时长，从最后一次成功显示姿势淡回正在播放的 FK。
         *drive = if input.weight == 0. {
             Drive { blend_seconds: input.blend_seconds, ..default() }
         } else {
-            resolve(*input, actor, &rig.driven, work, inverse)
+            // 副手之后允许挂点跟随主骨，只排除本阶段会反馈到自身的受控链。
+            let excluded = if spring { &rig.spring_nodes } else { &rig.driven };
+            resolve(*input, actor, excluded, work, inverse)
         };
+        // 退出到零权重时不读取动态目标。旧来源和速度只在成功发布后失效。
+        if spring { work.spring_input(*input, drive.weight > 0., &mut rig.springs[i]); }
     }
-    rig.pose.solve(&rig.drives, &rig.history, rig.clock, phase)?;
+    rig.pose.solve_with_continuity(&rig.drives, &rig.history, rig.clock, phase,
+        &|row| rig.springs[row].continuous)?;
     for &(i, joint, _) in &rig.nodes {
         let local = rig.pose.local[i];
         if work.local(actor, joint) != Some(local) && !work.stage(actor, joint, local) {
@@ -87,7 +93,7 @@ fn resolve(input: PoseInput, actor: Entity, driven: &std::collections::HashSet<E
     let mut point = |target| match target {
         PoseTarget::Model(value) => Some(value),
         PoseTarget::World(value) => Some(inverse.transform_point3(value)),
-        // 内部受控节点必须用静态目标边表达依赖，禁止动态目标经自身后代反馈。
+        // 同阶段受控节点必须用静态目标边表达依赖，禁止动态目标经自身后代反馈。
         PoseTarget::Entity(entity) => Some(inverse.transform_point3(
             work.world_except(actor, entity, Some(driven))?.translation(),
         )),

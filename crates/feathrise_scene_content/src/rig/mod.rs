@@ -12,9 +12,12 @@ mod types;
 mod tests;
 
 pub use contact::{ContactSolution, solve_contact};
-pub use graph::{Plan, channels, dependencies, driven, preserve_chains, validate};
+pub use graph::{
+    Plan, channels, channels_with_colliders, dependencies, dependencies_with_colliders, driven,
+    preserve_chains, validate, validate_with_colliders,
+};
 pub use limits::{AXES, JointLimit, KEY as LIMIT_KEY, RotationLimit};
 pub use solve::{History, Pose};
 pub use source::{JointProjection, RigLayout, RigSource};
 pub use transform::{checked_trs, decompose, pose_chain};
-pub use types::{Clock, Drive, Phase, RigConstraint, RigDefinition, RigKind, Rule};
+pub use types::{BodyCollider, Clock, Drive, Phase, RigConstraint, RigDefinition, RigKind, Rule};

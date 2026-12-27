@@ -190,18 +190,45 @@ fn rig_layout_keeps_asset_identity_and_remaps_only_required_nodes() {
 }
 
 #[test]
+fn spring_feedback_is_rejected_even_before_fading_in() {
+    for (enabled, invalid) in [(true, true), (false, false)] {
+        let (app, handle) = load_fixture_with(false, true, |doc| {
+            doc["nodes"][1]["extras"] = json!({});
+            doc["nodes"][1]["scale"] = json!([1,1,1]);
+            doc["nodes"][1]["children"] = json!([2,6,7]);
+            doc["nodes"].as_array_mut().unwrap().extend([
+                json!({"name":"Hair","children":[8]}),
+                json!({"name":"Goal"}), json!({"name":"Contact"}),
+            ]);
+            doc["extras"]["feathriseRig"] = json!({
+                "controllers":[], "colliders":[{"start":2,"end":8,"radius":0.1}],
+                "constraints":[{"node":6,"target":7,"enabled":enabled,"weight":0.,
+                    "kind":{"type":"spring","stiffness":100.,"damping":16.}}]
+            });
+        });
+        let gltf = app.world().resource::<Assets<Gltf>>().get(&handle).unwrap();
+        let scenes = app.world().resource::<Assets<WorldAsset>>();
+        let asset = scenes.get(gltf.default_scene.as_ref().unwrap()).unwrap();
+        assert_eq!(crate::rig::RigSource::from_asset(asset).is_none(), invalid);
+    }
+}
+
+#[test]
 fn rig_baked_before_event_filter() {
     for scene_host in [true, false] {
         let (app, handle) = load_fixture_with(false, scene_host, |doc| {
             doc["nodes"][1]["extras"] = json!({});
             doc["nodes"][1]["scale"] = json!([1,1,1]);
-            doc["nodes"][1]["children"] = json!([2, 6, 7]);
+            doc["nodes"][1]["children"] = json!([2, 6, 7, 8]);
             doc["nodes"].as_array_mut().unwrap().extend([
                 json!({"name":"Hair","translation":[0.,1.,0.]}),
                 json!({"name":"HairGoal","translation":[0.,1.,0.2]}),
+                json!({"name":"NeckSpace","children":[9]}),
+                json!({"name":"HeadContact","translation":[0.,1.,0.]}),
             ]);
             doc["extras"]["feathriseRig"] = json!({
                 "controllers": [],
+                "colliders":[{"start":9,"end":2,"radius":0.1}],
                 "constraints": [{"node":6, "target":7, "enabled":true, "weight":1.,
                     "kind":{"type":"spring", "stiffness":90., "damping":9.}}]
             });
@@ -223,6 +250,9 @@ fn rig_baked_before_event_filter() {
         for i in [1, 2, 6, 7] { assert!(pose.source_node(i).is_some()); }
         let source = crate::rig::RigSource::from_asset(asset).unwrap();
         assert!(source.plan.has_secondary());
+        for i in [1, 2, 6, 7, 8, 9] {
+            assert!(source.plan.required().any(|node| node == i), "碰撞端点或其父级 {i} 未进入实例映射");
+        }
         let baked = EmbeddedBakedRigClips::from_asset(asset).unwrap();
         assert_eq!([0, 1, 2, 3, 4].map(|i| baked.contains(i)), [true, false, true, true, false]);
         let is_baked = |clip| EmbeddedBakedRigClips::is_baked(asset, gltf, clip);
