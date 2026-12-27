@@ -110,6 +110,12 @@ impl<T: Copy> WeaponPoints<T> {
         if let Some(error) = &self.error { return Err(error.clone()); }
         Ok(self.grip)
     }
+
+    /// 离线试播与装配共用三处挂点的唯一性检查，不能在副握把重名时任选其一。
+    pub fn checked_off_hand(&self) -> Result<Option<T>, String> {
+        self.checked_grip()?;
+        Ok(self.off_hand)
+    }
 }
 
 impl WeaponPoints<Entity> {

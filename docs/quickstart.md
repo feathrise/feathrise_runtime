@@ -140,6 +140,12 @@ wearables::WearablesPlugin::install(&mut app); // 需要换装时安装。
 
 控制器准备外部 GLB 动作时会读取目标文件保存的人形映射。自建动画图也可使用 `feathrise_character::animation_retarget`。原先调用 `detect_anim_root_name` 和 `retarget_clip` 的工程改用 `adapt_clip(clip, source, target, rig.targets(), false)`。从来源 GLB 的场景资产调用 `Skeleton::from_asset` 取得 `source`。用 `character_animation::ControllerRig::try_capture` 捕获当前播放器，从 `rig.skeleton()` 取得目标静置快照 `target`，由 `rig.targets()` 提供实际路径和 `AnimationTargetId`。同文件动作保留原变换。跨骨架适配只转移原地旋转，使用目标自身的骨长。找不到唯一目标或缺少必要部位时返回错误，调用方应保留上一份可用的图。
 
+##### 按手脚末端修正人形姿势
+
+开发版的 `feathrise_scene_content::humanoid::retarget::contact` 提供模型空间的末端校正。调用方加载角色、武器和动作，建立 `Mapping` 后按各自模型的节点编号调用 `Limb::bind`。输入上臂、前臂、手腕或大腿、膝、踝的三个关节和可选挂点名。用 `Limb::mount` 取得当前末端矩阵。把当前帧局部变换、目标变换和关节限位函数传给 `Limb::solve`，读取返回的实际末端矩阵 `after`、残差 `residual`、骨长边界 `clamped` 和限位 `limited`。
+
+将武器 Scene0 的节点名和模型空间静置矩阵传给 `Grip::read`。主手求解后调用 `grip.off_hand(result.after)`，用返回的变换解副手。主握把 `Socket_Grip` 必须唯一。没有 `Socket_OffHand` 时返回 `Ok(None)`，可保留原副手姿势。若分阶段调用 `rig::Pose::solve`，在同一帧的 `Phase::Primary` 后修正手脚，再执行 `Phase::Secondary`，全部成功后才发布历史。接触接口自身不播放动作，也不安装运行时系统。
+
 ##### 速度、方向和落脚同步
 
 在控制器定义中为二维混合规则设置两个不同的浮点参数 ID。速度采样值非负，每档可用多个方向，零速最多一个待机点。角度相对角色朝向，正前方为 0°，向右为正，−22.5° 与 337.5° 等价。先让规则成员同时播放，例如用 `ControllerInputs::set_next` 指定主体状态，再用 `set_overlays` 传入其余成员的层与状态 ID。在绑定实体的 `ControllerInputs` 上按实际参数 ID 更新输入。

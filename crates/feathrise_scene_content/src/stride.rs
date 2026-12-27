@@ -45,6 +45,11 @@ impl Gait {
     }
 }
 
+/// 脚踝和根运动按同一比例判定闭环。位移和静置腿长须位于同一空间。
+pub fn cycle_closed(displacement: Vec3, leg_length: f32) -> bool {
+    leg_length.is_finite() && leg_length > 0. && displacement.length() <= leg_length * 0.01
+}
+
 /// rest 的每条腿按大腿根、膝、踝排序，必须与采样点处于相同的米制空间。
 pub fn measure(samples: &[[Vec3; 2]], rest: [[Vec3; 3]; 2]) -> Option<Gait> {
     let mut lengths = [0.; 2];
@@ -85,7 +90,7 @@ pub fn measure(samples: &[[Vec3; 2]], rest: [[Vec3; 3]; 2]) -> Option<Gait> {
         speeds.sort_unstable_by(f32::total_cmp);
         let distance = speeds.get(speeds.len() / 2).copied().unwrap_or_default();
         let moving = distance.is_finite() && distance > lengths[i] * 0.05;
-        let closed = samples[0][i].distance(samples[steps][i]) <= lengths[i] * 0.01;
+        let closed = cycle_closed(samples[0][i] - samples[steps][i], lengths[i]);
         reliable &= moving && closed;
         distances[i] = distance;
 
@@ -144,6 +149,14 @@ pub fn measure(samples: &[[Vec3; 2]], rest: [[Vec3; 3]; 2]) -> Option<Gait> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_tolerance_scales_with_the_leg_and_includes_the_boundary() {
+        assert!(cycle_closed(Vec3::X * 0.01, 1.));
+        assert!(!cycle_closed(Vec3::X * 0.01_f32.next_up(), 1.));
+        assert!(cycle_closed(Vec3::Z * 0.001, 0.84));
+        assert!(!cycle_closed(Vec3::Z * 0.001, 0.05));
+    }
 
     fn legs() -> [[Vec3; 3]; 2] {
         [0.1, -0.1].map(|x| [0.9, 0.45, 0.].map(|height| Vec3::new(x, height, 0.)))
