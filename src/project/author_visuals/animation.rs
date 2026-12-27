@@ -8,7 +8,7 @@ use bevy::{
     tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
 };
 use feathrise_character::{
-    animation_retarget::{InvalidSkeleton, Skeleton, adapt_clip},
+    animation_retarget::{DrivenFields, InvalidSkeleton, Skeleton, adapt_graph_clip},
     character_animation::{ControllerNodeView, ControllerRig},
     humanoid::JointRole,
 };
@@ -34,6 +34,7 @@ struct Node {
 }
 struct Prepared {
     players: Vec<Entity>,
+    driven: Arc<DrivenFields>,
     target: Skeleton,
     clip: AnimationClip,
     graph: Option<(Handle<AnimationGraph>, AnimationNodeIndex)>,
@@ -44,6 +45,8 @@ type Output = Result<Prepared, String>;
 pub(super) struct Work {
     epoch: u64,
     source: Option<AssetId<AnimationClip>>,
+    // 重载待机只换剪辑，身体仍在原地。模型实例换代时另行撤销这份写入记录。
+    previous: Option<Arc<DrivenFields>>,
     nodes: Vec<Node>,
     frozen: Option<Arc<Vec<Node>>>,
     ready: Option<Output>,
@@ -81,6 +84,7 @@ fn invalidate_work(work: &mut Work) {
 
 pub(super) fn reset_skeleton(work: &mut Work) {
     invalidate_work(work);
+    work.previous = None;
     let retired = (std::mem::take(&mut work.nodes), work.frozen.take());
     if !retired.0.is_empty() || retired.1.is_some() {
         retire(retired);
@@ -237,6 +241,7 @@ pub(super) fn prepare(
             prepared.installed += 1;
         }
         if prepared.installed == prepared.players.len() {
+            work.previous = Some(prepared.driven);
             work.installed = true;
             return Ok(true);
         }
@@ -282,7 +287,8 @@ pub(super) fn prepare(
     };
     work.source = Some(key.source);
     let body = state.body;
-    let task = AsyncComputeTaskPool::get().spawn(async move { build(nodes, body, clip, skeleton) });
+    let previous = work.previous.clone();
+    let task = AsyncComputeTaskPool::get().spawn(async move { build(nodes, body, clip, skeleton, previous.as_deref()) });
     world
         .resource_mut::<Jobs>()
         .pending
@@ -290,7 +296,8 @@ pub(super) fn prepare(
     Ok(false)
 }
 
-fn build(nodes: Arc<Vec<Node>>, body: Entity, clip: AnimationClip, source: Skeleton) -> Output {
+fn build(nodes: Arc<Vec<Node>>, body: Entity, clip: AnimationClip, source: Skeleton,
+    previous: Option<&DrivenFields>) -> Output {
     let lookup: HashMap<_, _> = nodes
         .iter()
         .enumerate()
@@ -344,8 +351,9 @@ fn build(nodes: Arc<Vec<Node>>, body: Entity, clip: AnimationClip, source: Skele
         targets.extend_from_slice(rig.targets());
     }
     let target = target.ok_or("作者模型缺少身体动画根")?;
-    let clip = adapt_clip(clip, &source, &target, &targets, false)?;
-    Ok(Prepared { players, target, clip, graph: None, installed: 0 })
+    let (mut clip, driven) = adapt_graph_clip(clip, &source, &target, &targets, false)?;
+    if let Some(old) = previous { old.complete(&mut clip, &target, |_| true); }
+    Ok(Prepared { players, target, driven: Arc::new(driven), clip, graph: None, installed: 0 })
 }
 
 #[cfg(test)]
@@ -402,8 +410,14 @@ mod tests {
                 ConstantCurve::new(Interval::EVERYWHERE, Quat::IDENTITY),
             ),
         );
+        let nodes = Arc::new(work.nodes);
+        let mut push = AnimationClip::default();
+        push.add_curve_to_target(expected, AnimatableCurve::new(animated_field!(Transform::translation),
+            ConstantCurve::new(Interval::EVERYWHERE, Vec3::X)));
+        let old = build(nodes.clone(), wrapper, push, skeleton("Player"), None).unwrap();
+        assert_eq!(old.clip.sample_clamped(animated_field!(Transform::translation), expected, 0.), Some(Vec3::X));
         let task = AsyncComputeTaskPool::get()
-            .spawn(async move { build(Arc::new(work.nodes), wrapper, clip, skeleton("巨剑_待机_05")) });
+            .spawn(async move { build(nodes, wrapper, clip, skeleton("巨剑_待机_05"), Some(&old.driven)) });
         let mut task = task;
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let output = loop {
@@ -416,6 +430,7 @@ mod tests {
         assert_eq!(output.as_ref().unwrap().players, [player], "武器播放器不接管身体待机");
         let mapped = &output.as_ref().unwrap().clip;
         assert!(mapped.curves().contains_key(&expected));
+        assert_eq!(mapped.sample_clamped(animated_field!(Transform::translation), expected, 0.), Some(Vec3::ZERO));
         assert!(!mapped.curves().contains_key(&wrong));
         let source = AssetId::<AnimationClip>::default();
         let prefab = Arc::new(feathrise_scene_content::author_visuals::AuthorPrefab {
@@ -450,7 +465,7 @@ mod tests {
         };
         // 同一实体重载同名、同姿势的文件时，即使值摘要相等也不能登记上一代的图。
         state.animation_work.ready = Some(Ok(Prepared {
-            players: vec![player], target: skeleton("Player"), clip: AnimationClip::default(),
+            players: vec![player], driven: default(), target: skeleton("Player"), clip: AnimationClip::default(),
             graph: None, installed: 0,
         }));
         assert!(prepare(&mut world, root, &mut state).unwrap_err().contains("静置骨架"));
@@ -500,7 +515,7 @@ mod tests {
                 animated_field!(Transform::rotation), ConstantCurve::new(Interval::EVERYWHERE, Quat::IDENTITY),
             ));
         }
-        let prepared = build(Arc::new(work.nodes), body, clip, rig).unwrap();
+        let prepared = build(Arc::new(work.nodes), body, clip, rig, None).unwrap();
         assert_eq!(prepared.players.len(), 2);
         assert_eq!(prepared.clip.curves().len(), 2);
     }

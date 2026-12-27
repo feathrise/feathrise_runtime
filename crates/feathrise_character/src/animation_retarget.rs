@@ -11,6 +11,8 @@ use std::{any::TypeId, collections::HashMap, sync::Arc};
 
 #[cfg(test)]
 mod tests;
+mod fields;
+pub use fields::{BaseGraphClips, DrivenFields};
 
 fn record_tracks(tracks: &mut Vec<Track>, node: usize, curves: &[VariableCurve]) -> Option<usize> {
     let mut rotation = None;
@@ -33,12 +35,33 @@ pub(crate) fn validate_native_clip(clip: &AnimationClip, rig: &Skeleton) -> Resu
 
 /// 由控制器、作者预览及游戏动画图的准备任务调用。只消费当前候选，失败时不会发布半张图。
 pub fn adapt_clip(
-    mut clip: AnimationClip,
+    clip: AnimationClip,
     source: &Skeleton,
     target: &Skeleton,
     targets: &[(Vec<String>, AnimationTargetId)],
     partial_bones: bool,
 ) -> Result<AnimationClip, String> {
+    Ok(adapt_graph_clip(clip, source, target, targets, partial_bones)?.0)
+}
+
+/// 组图时同时交付转换后实际写入的字段。独立试播不需要收集跨片段信息。
+pub fn adapt_graph_clip(
+    clip: AnimationClip,
+    source: &Skeleton,
+    target: &Skeleton,
+    targets: &[(Vec<String>, AnimationTargetId)],
+    partial_bones: bool,
+) -> Result<(AnimationClip, DrivenFields), String> {
+    adapt(clip, source, target, targets, partial_bones, None)
+}
+
+pub(crate) fn adapt(
+    mut clip: AnimationClip, source: &Skeleton, target: &Skeleton,
+    targets: &[(Vec<String>, AnimationTargetId)], partial_bones: bool,
+    additive: Option<&mut Option<AnimationClip>>,
+) -> Result<(AnimationClip, DrivenFields), String> {
+    let mut fields = DrivenFields::default();
+    let mut fill = Vec::new();
     let mut channels = HashMap::new();
     let mut tracks = Vec::new();
     let mut rotation_slots = HashMap::new();
@@ -83,7 +106,10 @@ pub fn adapt_clip(
                         clip.add_variable_curve_to_target(id, curves.swap_remove(slot));
                     }
                 }
-                if !source.same_asset(target) { restore_rest_fields(&mut clip, id, target, to); }
+                if !source.same_asset(target) {
+                    fields.record(&clip, id, to);
+                    fill.push((id, to, None));
+                }
             }
             rest_helpers
         }
@@ -107,54 +133,38 @@ pub fn adapt_clip(
                     }).collect();
                     let curve = MappedRotation { pair: pair.clone(), inputs };
                     clip.add_curve_to_target(id, AnimatableCurve::new(field, curve));
+                    fields.record(&clip, id, pair.target);
+                    fill.push((id, pair.target, None));
                 } else {
-                    // A/T 姿势修正也会影响缺轨关节。常量轨让前一动作的残留转动退出混合。
+                    // A/T 姿势校正也可能改变无键关节。仅普通混合需要这个绝对姿势。
                     let rotation = pair.rotation(|node| source.local()[node].rotation);
-                    clip.add_curve_to_target(id, AnimatableCurve::new(
-                        field, ConstantCurve::new(Interval::EVERYWHERE, rotation),
-                    ));
+                    fill.push((id, pair.target, Some(rotation)));
                 }
-                restore_rest_fields(&mut clip, id, target, pair.target);
             }
             mapping.rest_helpers
         }
     };
     // 同源动作可能转动过包装根或内部辅助骨。跨文件的两种路径都按目标自己的静置 TRS 复位。
     for node in restore {
-        let id = bind(node)?;
-        restore_rest_fields(&mut clip, id, target, node);
+        fill.push((bind(node)?, node, None));
     }
-    Ok(clip)
-}
-
-/// Bevy 缺轨时会保留前一动作写下的字段。只补目标曾动画化且本次未写的分量，不能覆盖已保留的原轨。
-fn restore_rest_fields(clip: &mut AnimationClip, id: AnimationTargetId, target: &Skeleton, node: usize) {
-    let (mut translation, mut scale) = target.animated_fields(node);
-    let mut rotation = target.nodes()[node].animated_rotation;
-    for curve in clip.curves().get(&id).into_iter().flatten() {
-        match property(curve) {
-            Property::Translation => translation = false,
-            Property::Rotation => rotation = false,
-            Property::Scale => scale = false,
-            Property::Other => {}
+    // 加法层只取真实输入。所有绝对姿势补偿都在分流之后追加，包括未打键的静置旋转。
+    if let Some(additive) = additive {
+        *additive = Some(clip.clone());
+    }
+    for (id, node, rotation) in fill {
+        if let Some(rotation) = rotation {
+            clip.add_curve_to_target(id, AnimatableCurve::new(
+                animated_field!(Transform::rotation), ConstantCurve::new(Interval::EVERYWHERE, rotation),
+            ));
+            let rest = target.local()[node].rotation;
+            if !rotation.abs_diff_eq(rest, 1e-6) && !rotation.abs_diff_eq(-rest, 1e-6) {
+                fields.record(&clip, id, node);
+            }
         }
+        fields::restore_embedded(&mut clip, id, target, node);
     }
-    let rest = &target.local()[node];
-    if rotation {
-        clip.add_curve_to_target(id, AnimatableCurve::new(
-            animated_field!(Transform::rotation), ConstantCurve::new(Interval::EVERYWHERE, rest.rotation),
-        ));
-    }
-    if translation {
-        clip.add_curve_to_target(id, AnimatableCurve::new(
-            animated_field!(Transform::translation), ConstantCurve::new(Interval::EVERYWHERE, rest.translation),
-        ));
-    }
-    if scale {
-        clip.add_curve_to_target(id, AnimatableCurve::new(
-            animated_field!(Transform::scale), ConstantCurve::new(Interval::EVERYWHERE, rest.scale),
-        ));
-    }
+    Ok((clip, fields))
 }
 
 /// 保留 Bevy 已读取的原曲线。跨多个子骨复用同一条辅助轨，不把 STEP 或三次曲线离散化。

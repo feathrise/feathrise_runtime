@@ -26,6 +26,7 @@ use super::AnimationEventNotification;
 use super::evaluate::{ActionStateWindow, Compiled, ControllerInputs, LayerClock, LayerStatus, NO_STATE, RequestBlocker, sample_time};
 use super::playback::Blend;
 use super::prepare::{self, Computed, Prepared, Rig, RigNode};
+use crate::animation_retarget::{BaseGraphClips, DrivenFields};
 use members::MemberClocks;
 use authoring_stop::ControllerPlaybackStopped;
 pub use authoring_stop::{controller_playback_stopped, start_controller_playback, stop_controller_playback};
@@ -149,6 +150,7 @@ pub struct ControllerStatus {
     /// 正式技能条块由应用拥有，单独暴露真实条块及其当前混合权重。
     pub external_action: Option<ActionStatus>,
     owner: Option<Entity>,
+    base: Option<AssetId<AnimationGraph>>,
     revision: Option<u64>,
     last_request_blocker: Option<RequestBlocker>,
     last_action_request_blocker: Option<RequestBlocker>,
@@ -187,6 +189,10 @@ impl ControllerStatus {
     }
     pub fn owns(&self, player: Entity) -> bool {
         self.owner == Some(player)
+    }
+    /// 技能节点号仅在控制器已采用的那一张宿主图内有效。等待后台换图时仍回执原图。
+    pub fn uses_base_graph(&self, graph: &Handle<AnimationGraph>) -> bool {
+        self.ready() && self.base == Some(graph.id())
     }
     /// 回执只代表已完整采用的定义，发送新绑定不等于新图已经就绪。
     pub fn uses_definition(&self, asset: &ControllerAsset) -> bool {
@@ -304,6 +310,7 @@ fn wake_rig(event: On<Add<bevy::animation::AnimationTargetId>>, mut commands: Co
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct GraphKey {
+    previous: Option<Arc<DrivenFields>>,
     revision: u64,
     rig: Arc<Rig>,
     base: Option<(AssetId<AnimationGraph>, u64)>,
@@ -363,6 +370,12 @@ struct Active {
     preview_restart: u64,
     output: NodeOutput,
     events: notifications::Cursors,
+}
+
+/// 只有沿用同一播放器和实际骨架时才可能遗留旧图的外部变换。它也决定新图能否共享缓存。
+fn previous_fields(active: Option<&Active>, player: Entity, rig: &Rig) -> Option<Arc<DrivenFields>> {
+    let old = active.filter(|old| old.player == player && old.key.rig.as_ref() == rig)?;
+    (!old.prepared.driven.is_empty()).then(|| Arc::clone(&old.prepared.driven))
 }
 
 #[derive(Component)]
@@ -534,6 +547,7 @@ fn prepare_actors(
         &mut AnimationPlayer,
         Option<&AnimationGraphHandle>,
         Option<&PlaybackOwner>,
+        Option<&BaseGraphClips>,
     ), Without<WaitingForTargets>>,
     rigs: Query<RigNode<'_>>,
 ) {
@@ -581,7 +595,7 @@ fn prepare_actors(
         if cinematic || action.is_some_and(|action| !action.allow_adoption) {
             continue;
         }
-        let Ok((mut player, graph, owner)) = players.get_mut(binding.player) else {
+        let Ok((mut player, graph, owner, base_clips)) = players.get_mut(binding.player) else {
             continue;
         };
         if owner.is_some_and(|owner| owner.entity != entity) {
@@ -611,6 +625,7 @@ fn prepare_actors(
                 .map(|clip| (clip.path.clone(), sources.server.load(clip.path.clone())))
                 .collect();
             pending.key = Some(GraphKey {
+                previous: previous_fields(active, binding.player, &rig),
                 revision: asset.revision,
                 base,
                 rig: Arc::new(rig),
@@ -622,6 +637,7 @@ fn prepare_actors(
             let sources = preparation.source_key(&pending.sources);
             let key = pending.key.as_mut().unwrap();
             if key.sources != sources {
+                key.previous = previous_fields(active, binding.player, &key.rig);
                 key.sources = sources;
                 pending.invalid = None;
             }
@@ -675,13 +691,20 @@ fn prepare_actors(
                 Ok(Some(clips)) => {
                     let key = key.clone();
                     let rig = Arc::clone(&key.rig);
+                    let previous = key.previous.clone();
                     let compiled = Arc::clone(&asset.compiled);
                     let preview_overlays = asset.preview_overlays;
-                    let base_graph = base_graph.cloned();
+                    // 同一播放器上的技能与控制器会交替取样。只接入当前基图及同一代真实骨架的冻结输入。
+                    let base_graph = base_graph.map(|graph| {
+                        let clips = base_clips.filter(|clips| {
+                            Some(clips.graph.id()) == key.base.map(|(id, _)| id) && clips.rig == rig
+                        });
+                        (graph.clone(), clips.cloned())
+                    });
                     preparation.task = Some((
                         key,
                         AsyncComputeTaskPool::get().spawn(async move {
-                            prepare::compute(compiled, rig, clips, base_graph, preview_overlays)
+                            prepare::compute(compiled, rig, clips, base_graph, preview_overlays, previous.as_deref())
                         }),
                     ));
                 }
@@ -698,9 +721,8 @@ fn prepare_actors(
         if preparation.unthreaded.contains(&prepared.graph.id()) {
             continue;
         }
-        let fallback = owner
-            .and_then(|owner| owner.fallback.clone())
-            .or_else(|| binding.base_graph.clone())
+        let fallback = binding.base_graph.clone()
+            .or_else(|| owner.and_then(|owner| owner.fallback.clone()))
             .or_else(|| {
                 owner
                     .is_none()
@@ -720,6 +742,7 @@ fn prepare_actors(
         ));
         commands.entity(entity).insert(play);
         status.owner = Some(binding.player);
+        status.base = key.base.map(|(id, _)| id);
         status.revision = Some(asset.revision);
         status.layers = layers;
         status.members.clear();
@@ -1447,12 +1470,12 @@ mod tests {
         let sources = prepare::capture_sources(&asset.references, &HashMap::from([("fixture.glb".into(), file)]),
             world.resource::<Assets<Gltf>>(), world.resource::<Assets<AnimationClip>>(), world.resource::<AssetServer>(), None, None, None)
             .unwrap().unwrap();
-        let computed = prepare::compute(Arc::clone(&asset.compiled), Arc::clone(&rig), sources, base, true).unwrap();
+        let computed = prepare::compute(Arc::clone(&asset.compiled), Arc::clone(&rig), sources, base.map(|graph| (graph, None)), true, None).unwrap();
         let prepared = world.resource_scope(|world, mut graphs: Mut<Assets<AnimationGraph>>| {
             Arc::new(computed.publish(&mut graphs, &mut world.resource_mut::<Assets<AnimationClip>>()))
         });
         world.entity_mut(player).insert(AnimationGraphHandle(prepared.graph.clone()));
-        let key = GraphKey { revision: asset.revision, rig, base: None, sources: Vec::new() };
+        let key = GraphKey { previous: None, revision: asset.revision, rig, base: None, sources: Vec::new() };
         let controller = world.resource_mut::<Assets<ControllerAsset>>().add(asset);
         let mut active = Active::new(player, key, prepared, None);
         let status = ControllerStatus { layers: active.layer_status(), ..default() };
@@ -1820,8 +1843,8 @@ mod tests {
             }).collect()).collect();
             let durations = compiled.source.layers.iter().map(|layer| layer.states.iter().map(|_| 1.).collect()).collect();
             let graph = world.resource_mut::<Assets<AnimationGraph>>().add(graph);
-            let prepared = Arc::new(Prepared { compiled, graph, states, durations, mixing: default(), events: default() });
-            let key = GraphKey { revision: asset.revision, rig: Arc::clone(&rig), base: None, sources: Vec::new() };
+            let prepared = Arc::new(Prepared { driven: default(), compiled, graph, states, durations, mixing: default(), events: default() });
+            let key = GraphKey { previous: None, revision: asset.revision, rig: Arc::clone(&rig), base: None, sources: Vec::new() };
             let controller = world.resource_mut::<Assets<ControllerAsset>>().add(asset);
             (controller, Active::new(player, key, prepared, previous))
         };

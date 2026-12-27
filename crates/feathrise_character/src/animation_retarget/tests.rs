@@ -315,3 +315,28 @@ fn switching_from_a_native_turn_restores_wrapper_hips_and_partial_arm_in_world_s
         }
     }
 }
+
+#[test]
+fn unkeyed_swing_is_an_absolute_writer_and_never_an_additive_contribution() {
+    let source = body(0.);
+    let mut nodes = source.nodes().to_vec();
+    nodes[ARM].animated_rotation = false;
+    nodes[ARM].rest.rotation = Quat::from_rotation_z(-0.65);
+    nodes[1].animated_rotation = true;
+    let target = Skeleton::new(nodes, serde_json::Value::Null).unwrap();
+    let paths = targets(&target, 0);
+    let arm = paths[ARM].1;
+    let mut hip = AnimationClip::default();
+    hip.add_curve_to_target(paths[1].1, AnimatableCurve::new(animated_field!(Transform::rotation),
+        ConstantCurve::new(Interval::EVERYWHERE, Quat::from_rotation_y(0.2))));
+    let mut additive = None;
+    let (absolute, fields) = adapt(hip.clone(), &source, &target, &paths, false, Some(&mut additive)).unwrap();
+    let rotation = |clip: &AnimationClip| clip.sample_clamped(animated_field!(Transform::rotation), arm, 0.);
+    assert!(rotation(&additive.unwrap()).is_none());
+    assert!(rotation(&absolute).unwrap().abs_diff_eq(Quat::IDENTITY, 1e-5));
+    let mut native = adapt_clip(hip, &target, &target, &paths, false).unwrap();
+    assert!(rotation(&native).is_none());
+    assert!(fields.complete(&mut native, &target, |_| true));
+    assert_eq!(rotation(&native), Some(target.local()[ARM].rotation));
+    assert!(!native.curves().contains_key(&paths[2].1), "未驱动的脊柱不得补轨");
+}

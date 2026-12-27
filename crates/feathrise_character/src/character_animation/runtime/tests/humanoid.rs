@@ -166,3 +166,62 @@ fn malformed_model_never_uses_a_procedural_fallback() {
     let status = app.world().get::<ControllerStatus>(actor).unwrap();
     assert!(status.error.as_deref().unwrap().contains("缺少已加载的静置骨架"));
 }
+
+#[test]
+fn axis_threshold_restores_hips_when_a_zero_static_weight_member_expands_its_mask() {
+    // 外部 A 默认只覆盖上身，在一维空间的阈值 0 却能驱动全身。目标 GLB 和 B 都没有髋轨。
+    let data = [0_f32, 1., 2.,1.,0., 2.,1.,0., 0.,0.,0.,1., 0.,0.,0.,1.];
+    let binary: Vec<_> = data.into_iter().flat_map(f32::to_le_bytes).collect();
+    let mut doc = json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+        "nodes":[{"name":"Rig","children":[1]},{"name":"Hips","translation":[0,1,0],"children":[2]},
+                 {"name":"Spine","children":[3]},{"name":"LeftArm","translation":[1,0,0]}],
+        "buffers":[{"byteLength":binary.len()}],
+        "bufferViews":[{"buffer":0,"byteLength":8},{"buffer":0,"byteOffset":8,"byteLength":24},
+                       {"buffer":0,"byteOffset":32,"byteLength":32}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+                     {"bufferView":1,"componentType":5126,"count":2,"type":"VEC3"},
+                     {"bufferView":2,"componentType":5126,"count":2,"type":"VEC4"}],
+        "animations":[{"name":"A","samplers":[{"input":0,"output":1}],
+            "channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]},
+            {"name":"B","samplers":[{"input":0,"output":2}],
+            "channels":[{"sampler":0,"target":{"node":3,"path":"rotation"}}]}]
+    });
+    let (mut app, _model) = fixtures::load_glb(doc.clone(), binary);
+    doc["animations"].as_array_mut().unwrap().remove(0);
+    doc["scenes"][0]["nodes"] = json!([0, 4]);
+    doc["nodes"].as_array_mut().unwrap().push(json!({"name":"Body","mesh":0,"skin":0}));
+    doc["meshes"] = json!([{"primitives":[]}]);
+    doc["skins"] = json!([{"joints":[1,2,3]}]);
+    let body = Skeleton::from_json(&doc).unwrap();
+    let world = app.world_mut();
+    let player = world.spawn((Name::new("Rig"), AnimationPlayer::default(), body.clone(), Transform::IDENTITY)).id();
+    let mut parent = player;
+    let [hip, ..] = [1, 2, 3].map(|i| {
+        let path = body.path(i);
+        parent = world.spawn((Name::new(path.last().unwrap().clone()), path.iter().collect::<AnimationTargetId>(),
+            AnimatedBy(player), body.local()[i], ChildOf(parent))).id();
+        parent
+    });
+    let mut definition = ControllerDefinition::humanoid_template();
+    let clip = |name: &str| Some(ClipRef { path: "motion.glb".into(), name: name.into() });
+    definition.layers[1].states[1].clip = clip("A");
+    definition.layers[0].states[1].clip = clip("B");
+    let member = |layer, id: &str| GroupMember { layer, state: id.into(), mask: GroupMask::FullBody,
+        weight: 0., blend: GroupBlend::Blend, looping: true };
+    definition.groups.push(StateGroup {
+        id: "motion".into(), name: "移动".into(), layer: LayerKind::Movement,
+        members: vec![member(LayerKind::Action, "attack"), member(LayerKind::Movement, "walk")],
+        blend_space: Some(BlendSpace1D { parameter: "speed".into(), thresholds: vec![0., 2.] }),
+    });
+    let actor = fixtures::bind(&mut app, player, definition, &[]);
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_next("motion");
+    for (index, speed) in [(0, 0.), (1, 2.)] {
+        app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_float("speed", speed);
+        step_composition(&mut app, actor, None);
+        let samples = &app.world().get::<ControllerStatus>(actor).unwrap().blend_samples;
+        assert!(!samples.is_empty() && samples.iter().all(|p| p.member == index && p.weight == 1.), "{samples:?}");
+        let expected = if index == 0 { Vec3::new(2., 1., 0.) } else { Vec3::Y };
+        assert_eq!(app.world().get::<Transform>(hip).unwrap().translation, expected);
+    }
+}
