@@ -175,6 +175,25 @@ mod tests {
     }
 
     #[test]
+    fn plain_and_legacy_hands_share_both_socket_fallbacks() {
+        for (socket, role) in [(RIGHT_HAND, "RightHand"), (LEFT_HAND, "LeftHand")] {
+            let legacy = format!("mixamorig:{role}");
+            for name in [role, legacy.as_str()] {
+                let mut body = Bindings::default();
+                body.insert(1, name, None);
+                let targets = [role, legacy.as_str(), socket];
+                for target in targets {
+                    assert_eq!(resolve(target, &body), Some((1, false)));
+                }
+                body.insert(2, socket, None);
+                for target in targets {
+                    assert_eq!(resolve(target, &body), Some((2, true)));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn repeated_weapon_points_invalidate_the_whole_layout() {
         let mut world = World::new();
         let root = world.spawn_empty().id();

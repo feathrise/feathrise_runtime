@@ -2,12 +2,18 @@
 
 use super::{AuthorPrefabError, AuthorPrefabReady, Preparing};
 use bevy::{
+    animation::{AnimatedBy, AnimationTargetId},
     prelude::*,
+    world_serialization::WorldAsset,
     tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
 };
-use feathrise_character::animation_retarget::{detect_anim_root_name, retarget_clip};
+use feathrise_character::{
+    animation_retarget::{InvalidSkeleton, Skeleton, adapt_clip},
+    character_animation::{ControllerNodeView, ControllerRig},
+    humanoid::JointRole,
+};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::Instant,
 };
@@ -21,13 +27,19 @@ struct Node {
     entity: Entity,
     parent: Option<Entity>,
     name: Option<String>,
-    player: bool,
+    player: Option<Result<Skeleton, String>>,
+    target: Option<AnimationTargetId>,
+    owner: Option<Entity>,
+    role: Option<String>,
 }
 struct Prepared {
-    player: Entity,
+    players: Vec<Entity>,
+    target: Skeleton,
     clip: AnimationClip,
+    graph: Option<(Handle<AnimationGraph>, AnimationNodeIndex)>,
+    installed: usize,
 }
-type Output = Result<VecDeque<Prepared>, String>;
+type Output = Result<Prepared, String>;
 #[derive(Default)]
 pub(super) struct Work {
     epoch: u64,
@@ -81,9 +93,22 @@ pub(super) fn capture(world: &World, entity: Entity, work: &mut Work) -> Result<
     }
     work.nodes.push(Node {
         entity,
-        parent: world.get::<ChildOf>(entity).map(ChildOf::parent),
+        // 每件附件都是独立的模型根。身体的待机动作只交给身体实例中的播放器。
+        parent: if world.get::<super::ModelOwner>(entity).is_some() {
+            None
+        } else {
+            world.get::<ChildOf>(entity).map(ChildOf::parent)
+        },
         name: world.get::<Name>(entity).map(ToString::to_string),
-        player: world.get::<AnimationPlayer>(entity).is_some(),
+        player: world.get::<AnimationPlayer>(entity).map(|_| {
+            if let Some(error) = world.get::<InvalidSkeleton>(entity) {
+                return Err(error.0.clone());
+            }
+            world.get::<Skeleton>(entity).cloned().ok_or_else(|| "作者模型缺少骨架快照".to_owned())
+        }),
+        target: world.get::<AnimationTargetId>(entity).copied(),
+        owner: world.get::<AnimatedBy>(entity).map(|owner| owner.0),
+        role: world.get::<JointRole>(entity).map(|role| role.0.clone()),
     });
     Ok(())
 }
@@ -184,30 +209,34 @@ pub(super) fn prepare(
     }
     if let Some(output) = work.ready.take() {
         let mut prepared = output?;
-        // 大模型的多播放器图按4份/帧登记；整个root继续隐藏，全部安装后才原子发布Ready。
-        for _ in 0..4 {
-            let Some(prepared) = prepared.pop_front() else {
-                break;
-            };
-            if world.get::<AnimationPlayer>(prepared.player).is_none() {
-                return Err("重定向完成时真实动画根已失效".into());
-            }
+        // 同一实体换了模型也必须拒绝旧结果。登记前和跨帧续装前均复核全组，避免发布半套播放器。
+        if prepared.players.iter().any(|&player| {
+            world.get::<AnimationPlayer>(player).is_none() || world.get::<InvalidSkeleton>(player).is_some()
+                || world.get::<Skeleton>(player).is_none_or(|s| !s.same_asset(&prepared.target))
+        }) {
+            return Err("重定向完成时真实动画根或静置骨架已失效".into());
+        }
+        let (graph, node) = prepared.graph.get_or_insert_with(|| {
             let clip = world
                 .resource_mut::<Assets<AnimationClip>>()
-                .add(prepared.clip);
+                .add(std::mem::take(&mut prepared.clip));
             let (graph, node) = AnimationGraph::from_clip(clip);
-            let graph = world.resource_mut::<Assets<AnimationGraph>>().add(graph);
+            (world.resource_mut::<Assets<AnimationGraph>>().add(graph), node)
+        });
+        // 各播放器共用一张不可变图和一份剪辑，原先每帧四个播放器的安装预算保持有效。
+        for &player in prepared.players.iter().skip(prepared.installed).take(4) {
             world
-                .entity_mut(prepared.player)
-                .insert(AnimationGraphHandle(graph));
+                .entity_mut(player)
+                .insert(AnimationGraphHandle(graph.clone()));
             world
-                .get_mut::<AnimationPlayer>(prepared.player)
+                .get_mut::<AnimationPlayer>(player)
                 .unwrap()
                 .stop_all()
-                .play(node)
+                .play(*node)
                 .repeat();
+            prepared.installed += 1;
         }
-        if prepared.is_empty() {
+        if prepared.installed == prepared.players.len() {
             work.installed = true;
             return Ok(true);
         }
@@ -232,7 +261,11 @@ pub(super) fn prepare(
         .get(animation.name.as_str())
         .cloned()
         .ok_or_else(|| format!("待机剪辑不存在：{}", animation.name))?;
-    let source_root = detect_anim_root_name(gltf);
+    let scene = gltf.default_scene.as_ref().or(gltf.scenes.first()).ok_or("待机动作缺少来源场景")?;
+    let Some(asset) = world.resource::<Assets<WorldAsset>>().get(scene) else {
+        return Ok(false);
+    };
+    let skeleton = Skeleton::from_asset(asset)?.clone();
     let Some(clip) = world.resource::<Assets<AnimationClip>>().get(&source) else {
         return Ok(false);
     };
@@ -248,7 +281,8 @@ pub(super) fn prepare(
         source: source.id(),
     };
     work.source = Some(key.source);
-    let task = AsyncComputeTaskPool::get().spawn(async move { build(nodes, clip, source_root) });
+    let body = state.body;
+    let task = AsyncComputeTaskPool::get().spawn(async move { build(nodes, body, clip, skeleton) });
     world
         .resource_mut::<Jobs>()
         .pending
@@ -256,14 +290,13 @@ pub(super) fn prepare(
     Ok(false)
 }
 
-fn build(nodes: Arc<Vec<Node>>, clip: AnimationClip, source_root: Option<String>) -> Output {
+fn build(nodes: Arc<Vec<Node>>, body: Entity, clip: AnimationClip, source: Skeleton) -> Output {
     let lookup: HashMap<_, _> = nodes
         .iter()
         .enumerate()
         .map(|(i, n)| (n.entity, i))
         .collect();
     let mut children: HashMap<Entity, Vec<Entity>> = HashMap::new();
-    let mut players = Vec::new();
     for (index, node) in nodes.iter().enumerate() {
         if lookup[&node.entity] != index {
             continue;
@@ -271,57 +304,64 @@ fn build(nodes: Arc<Vec<Node>>, clip: AnimationClip, source_root: Option<String>
         if let Some(parent) = node.parent {
             children.entry(parent).or_default().push(node.entity);
         }
-        if node.player {
-            players.push(node.entity);
+    }
+    let mut players = Vec::new();
+    let mut pending = vec![body];
+    let mut visited = HashSet::new();
+    while let Some(entity) = pending.pop() {
+        if !visited.insert(entity) { return Err("作者模型的节点父链已改变".into()); }
+        let index = lookup.get(&entity).ok_or("作者模型根已失效")?;
+        if let Some(skeleton) = &nodes[*index].player {
+            skeleton.as_ref().map_err(Clone::clone)?;
+            players.push(entity);
+        } else if let Some(children) = children.get(&entity) {
+            pending.extend(children.iter().copied());
         }
     }
     if players.is_empty() || players.len() > MAX_PLAYERS {
         return Err("作者模型的动画播放器数应在1至32之间".into());
     }
-    let mut result = VecDeque::with_capacity(players.len());
-    for player in players {
-        let model_root = nodes[lookup[&player]]
-            .name
-            .as_ref()
-            .ok_or_else(|| "真实动画根缺少节点名称".to_string())?;
-        let mut paths = Vec::new();
-        let mut path = Vec::new();
-        let mut stack = vec![(player, true)];
-        // 迭代遍历从真实播放器开始，Scene0/作者包装不进入目标哈希，也不依赖系统栈深度。
-        while let Some((entity, entering)) = stack.pop() {
-            let node = &nodes[lookup[&entity]];
-            if !entering {
-                if node.name.is_some() {
-                    path.pop();
-                }
-                continue;
-            }
-            if let Some(name) = &node.name {
-                path.push(name.clone());
-                paths.push(path.clone());
-            }
-            stack.push((entity, false));
-            if let Some(children) = children.get(&entity) {
-                stack.extend(children.iter().rev().map(|child| (*child, true)));
-            }
+    // 一个 GLB 可以有多个动画根。先收齐同一身体的目标，再一次性校验整段，避免把兄弟根的轨道判为缺失。
+    let mut target: Option<Skeleton> = None;
+    let mut targets = Vec::new();
+    for &player in &players {
+        let rig = ControllerRig::from_nodes(player, |entity| {
+            let node = &nodes[*lookup.get(&entity)?];
+            Some(ControllerNodeView {
+                name: node.name.as_deref(),
+                target: node.target,
+                owner: node.owner,
+                children: children.get(&entity).map_or(&[], Vec::as_slice),
+                role: node.role.as_deref(),
+                skeleton: node.player.as_ref().and_then(|source| source.as_ref().ok()),
+            })
+        }).ok_or("作者模型播放器没有有效动画目标")?;
+        let skeleton = rig.skeleton().ok_or("作者模型缺少骨架快照")?;
+        if target.as_ref().is_some_and(|body| !body.same_asset(skeleton)) {
+            return Err("作者模型含不同代次或不同来源的动画根".into());
         }
-        let mapped = if let Some(source_root) = &source_root {
-            retarget_clip(clip.clone(), model_root, &paths, source_root)
-        } else {
-            clip.clone()
-        };
-        result.push_back(Prepared {
-            player,
-            clip: mapped,
-        });
+        target.get_or_insert_with(|| skeleton.clone());
+        targets.extend_from_slice(rig.targets());
     }
-    Ok(result)
+    let target = target.ok_or("作者模型缺少身体动画根")?;
+    let clip = adapt_clip(clip, &source, &target, &targets, false)?;
+    Ok(Prepared { players, target, clip, graph: None, installed: 0 })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bevy::animation::animated_field;
+
+    fn skeleton(root: &str) -> Skeleton {
+        Skeleton::from_json(&serde_json::json!({
+            "asset":{"version":"2.0"}, "scenes":[{"nodes":[0,2]}],
+            "nodes":[{"name":root,"children":[1]}, {"name":"mixamorig:Hips"},
+                     {"name":"Body","mesh":0,"skin":0}],
+            "skins":[{"joints":[1]}], "meshes":[{"primitives":[]}],
+            "animations":[{"channels":[{"target":{"node":1,"path":"rotation"}}]}]
+        })).unwrap()
+    }
 
     #[test]
     fn local_idle_uses_real_player_root_and_rejects_hot_reload_late_result() {
@@ -332,6 +372,7 @@ mod tests {
         let player = world
             .spawn((
                 Name::new("Player"),
+                skeleton("Player"),
                 AnimationPlayer::default(),
                 ChildOf(wrapper),
             ))
@@ -339,8 +380,12 @@ mod tests {
         let bone = world
             .spawn((Name::new("mixamorig:Hips"), ChildOf(player)))
             .id();
+        let id: AnimationTargetId = ["Player", "mixamorig:Hips"].into_iter().collect();
+        world.entity_mut(bone).insert((id, AnimatedBy(player)));
+        let attachment = world.spawn((super::super::ModelOwner(root), ChildOf(bone))).id();
+        let other = world.spawn((AnimationPlayer::default(), ChildOf(attachment))).id();
         let mut work = Work::default();
-        for entity in [root, wrapper, player, bone] {
+        for entity in [root, wrapper, player, bone, attachment, other] {
             capture(&world, entity, &mut work).unwrap();
         }
         let source: bevy::animation::AnimationTargetId =
@@ -358,7 +403,7 @@ mod tests {
             ),
         );
         let task = AsyncComputeTaskPool::get()
-            .spawn(async move { build(Arc::new(work.nodes), clip, Some("巨剑_待机_05".into())) });
+            .spawn(async move { build(Arc::new(work.nodes), wrapper, clip, skeleton("巨剑_待机_05")) });
         let mut task = task;
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let output = loop {
@@ -368,7 +413,8 @@ mod tests {
             assert!(Instant::now() < deadline, "本地待机后台映射未完成");
             std::thread::yield_now();
         };
-        let mapped = &output.as_ref().unwrap()[0].clip;
+        assert_eq!(output.as_ref().unwrap().players, [player], "武器播放器不接管身体待机");
+        let mapped = &output.as_ref().unwrap().clip;
         assert!(mapped.curves().contains_key(&expected));
         assert!(!mapped.curves().contains_key(&wrong));
         let source = AssetId::<AnimationClip>::default();
@@ -381,9 +427,11 @@ mod tests {
             },
             garments: vec![],
             attachments: vec![],
-            idle: None,
+            idle: Some(feathrise_scene_content::author_visuals::AuthorAnimation {
+                asset: "idle.glb".into(), name: "idle".into(),
+            }),
         });
-        world.entity_mut(root).insert(Preparing {
+        let mut state = Preparing {
             prefab,
             layers: bevy::camera::visibility::RenderLayers::layer(31),
             body: wrapper,
@@ -399,7 +447,15 @@ mod tests {
                 source: Some(source),
                 ..default()
             },
-        });
+        };
+        // 同一实体重载同名、同姿势的文件时，即使值摘要相等也不能登记上一代的图。
+        state.animation_work.ready = Some(Ok(Prepared {
+            players: vec![player], target: skeleton("Player"), clip: AnimationClip::default(),
+            graph: None, installed: 0,
+        }));
+        assert!(prepare(&mut world, root, &mut state).unwrap_err().contains("静置骨架"));
+        assert!(world.get::<AnimationGraphHandle>(player).is_none());
+        world.entity_mut(root).insert(state);
         let key = Key {
             root,
             epoch: 0,
@@ -417,7 +473,35 @@ mod tests {
         );
         assert!(world.get::<AuthorPrefabReady>(root).is_none());
         world.despawn(root);
-        accept(&mut world, key, Ok(VecDeque::new())); // 关闭后迟到结果同样不能重建根。
+        accept(&mut world, key, Err("模型已关闭".into())); // 关闭后迟到结果同样不能重建根。
         assert!(world.get_entity(root).is_err());
+    }
+
+    #[test]
+    fn sibling_players_validate_the_body_once_and_share_all_targets() {
+        let rig = Skeleton::from_json(&serde_json::json!({
+            "asset":{"version":"2.0"}, "scenes":[{"nodes":[0,1]}],
+            "nodes":[{"name":"A"},{"name":"B"}],
+            "animations":[{"channels":[{"target":{"node":0,"path":"rotation"}},
+                                       {"target":{"node":1,"path":"rotation"}}]}]
+        })).unwrap();
+        let mut world = World::new();
+        let body = world.spawn_empty().id();
+        let mut work = Work::default();
+        capture(&world, body, &mut work).unwrap();
+        let mut clip = AnimationClip::default();
+        for name in ["A", "B"] {
+            let id: AnimationTargetId = [name].into_iter().collect();
+            let player = world.spawn((Name::new(name), AnimationPlayer::default(),
+                ChildOf(body), rig.clone(), id)).id();
+            world.entity_mut(player).insert(AnimatedBy(player));
+            capture(&world, player, &mut work).unwrap();
+            clip.add_curve_to_target(id, AnimatableCurve::new(
+                animated_field!(Transform::rotation), ConstantCurve::new(Interval::EVERYWHERE, Quat::IDENTITY),
+            ));
+        }
+        let prepared = build(Arc::new(work.nodes), body, clip, rig).unwrap();
+        assert_eq!(prepared.players.len(), 2);
+        assert_eq!(prepared.clip.curves().len(), 2);
     }
 }

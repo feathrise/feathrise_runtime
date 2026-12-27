@@ -381,7 +381,7 @@ fn poll_preparation(
     mut source_errors: MessageReader<AssetLoadFailedEvent<Gltf>>,
     controllers: Res<Assets<ControllerAsset>>,
     requests: Query<(&ControllerBinding, &Pending)>,
-    players: Query<(), With<AnimationPlayer>>,
+    snapshots: Query<RigNode<'_>, With<AnimationPlayer>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
     mut clips: ResMut<Assets<AnimationClip>>,
 ) {
@@ -431,7 +431,7 @@ fn poll_preparation(
             || !requests.iter().any(|(binding, pending)| {
                 pending.key.as_ref() == Some(&key)
                     && pending.player == Some(binding.player)
-                    && players.contains(binding.player)
+                    && Rig::snapshot(binding.player, &snapshots).is_ok_and(|current| key.rig.matches_snapshot(current))
                     && binding.base_graph.as_ref().map(Handle::id) == key.base.map(|(id, _)| id)
                     && controllers
                         .get(&binding.controller)
@@ -559,7 +559,16 @@ fn prepare_actors(
         } else {
             (None, None)
         };
-        if active.is_some_and(|active| {
+        // 同一实体的模型热换也会改变骨架。只比对冻结身份，候选变化后才重采集整条子树。
+        let current = match Rig::snapshot(binding.player, &rigs) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                if status.error.as_deref() != Some(error) { status.error = Some(error.to_owned()); }
+                continue;
+            }
+        };
+        let rig_changed = pending.key.as_ref().is_some_and(|key| !key.rig.matches_snapshot(current));
+        if !rig_changed && active.is_some_and(|active| {
             active.player == binding.player
                 && active.key.revision == asset.revision
                 && active.key.base == base
@@ -579,7 +588,7 @@ fn prepare_actors(
             status.error = Some("该动画播放器已绑定给其他角色".into());
             continue;
         }
-        if pending.player != Some(binding.player)
+        if rig_changed || pending.player != Some(binding.player)
             || pending
                 .key
                 .as_ref()

@@ -7,6 +7,8 @@ pub use components::{
 };
 use components::RestNodeIndex;
 use crate::animation_events::{self, AnimationEventTracks};
+use crate::humanoid::retarget::{InvalidSkeleton, Skeleton, SourceSkeleton};
+mod single_rotation;
 
 use bevy::{
     asset::LoadContext,
@@ -35,6 +37,8 @@ impl Plugin for GltfSourceIdentityPlugin {
         app.init_resource::<GltfExtensionHandlers>()
             .register_type::<EmbeddedNodeIndex>()
             .register_type::<crate::humanoid::JointRole>()
+            .register_type::<Skeleton>()
+            .register_type::<InvalidSkeleton>()
             .register_type::<crate::wearables::Garment>()
             .register_type::<crate::wearables::InvalidGarment>()
             .register_type::<crate::sockets::WeaponLayout>()
@@ -51,6 +55,8 @@ impl Plugin for GltfSourceIdentityPlugin {
 struct RecordSourceNodes {
     animation_names: Option<Arc<[String]>>,
     events: AnimationEventTracks,
+    skeleton: Option<Result<Skeleton, String>>,
+    single_rotations: single_rotation::SingleRotations,
     rest_nodes: RestNodeIndex,
     sockets: crate::sockets::WeaponPoints<Entity>,
 }
@@ -61,6 +67,13 @@ impl GltfExtensionHandler for RecordSourceNodes {
     }
 
     fn on_root(&mut self, context: &mut LoadContext<'_>, file: &gltf::Gltf, _: &GltfLoaderSettings) {
+        // 从原加载任务冻结骨架。纯动作即使没有网格，也需要未插帧的祖先和静置骨长。
+        if file.skins().next().is_some() || file.animations().next().is_some() {
+            self.skeleton = Some(Skeleton::from_gltf(file));
+            if let Some(Ok(skeleton)) = &self.skeleton {
+                self.single_rotations = single_rotation::SingleRotations::read(file, skeleton);
+            }
+        }
         let glb = context.path().path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("glb"));
         if glb && file.meshes().next().is_some() {
             self.animation_names = Some(file.animations().enumerate().map(|(index, clip)| {
@@ -71,6 +84,8 @@ impl GltfExtensionHandler for RecordSourceNodes {
     }
 
     fn on_animation(&mut self, _: &mut LoadContext<'_>, animation: &gltf::Animation, clip: &mut AnimationClip) {
+        // 单键样条和骨骼来源均先于事件筛选，未写事件的片段也要使用正确的旋转值。
+        self.single_rotations.apply(animation.index(), clip);
         // 作者设定的结束帧可以长于最后一枚键，静止尾段的事件依然有效。
         let name = animation.name();
         if let Some(name) = name { Arc::make_mut(&mut self.events.clips).remove(name); } // 与 Bevy 重名时选最后一段一致。
@@ -89,6 +104,12 @@ impl GltfExtensionHandler for RecordSourceNodes {
     fn on_gltf_node(&mut self, _: &mut LoadContext<'_>, node: &gltf::Node, entity: &mut EntityWorldMut) {
         // 文件层级中的真实索引不依赖节点名称；World 实例复制后仍可用于来源核验。
         entity.insert(EmbeddedNodeIndex(node.index()));
+        // 原生播放器从文件根开始，纯蒙皮角色的播放器也可能建在髋上方的具名节点。
+        match &self.skeleton {
+            Some(Ok(rig)) if rig.can_host_player(node.index()) => { entity.insert(rig.clone()); }
+            Some(Err(error)) => { entity.insert(InvalidSkeleton(error.clone())); }
+            _ => {}
+        }
         if let Some(name) = node.name() { self.sockets.record(name, entity.id()); }
         if let Some(raw) = node.extras()
             && let Ok(extras) = serde_json::from_str(raw.get())
@@ -120,6 +141,7 @@ impl GltfExtensionHandler for RecordSourceNodes {
         }
         // 纯骨架文件也可能是动作来源，事件不依赖是否具有可见模型。
         if !self.events.clips.is_empty() { root.insert(self.events.clone()); }
+        if let Some(source) = &self.skeleton { root.insert(SourceSkeleton(source.clone())); }
         // 同文件各场景有自己的源实体表。直接读源组件使变换与形态和实际加载结果一致。
         root.insert(std::mem::take(&mut self.rest_nodes));
     }

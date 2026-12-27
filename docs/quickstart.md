@@ -136,6 +136,8 @@ wearables::WearablesPlugin::install(&mut app); // 需要换装时安装。
 
 使用 `feathrise_scene::GameScenePlugin` 的工程已自动安装控制器，并为配置了控制器的场景摆放绑定播放器。`feathrise_scene` 和 `feathrise_runtime` 下原有的 `character_animation`、`wearables` 模块仍导出相同类型。在同一个 `App` 上重复调用 `install` 会复用已安装的插件。
 
+控制器准备外部 GLB 动作时会读取目标文件保存的人形映射。自建动画图也可使用 `feathrise_character::animation_retarget`。原先调用 `detect_anim_root_name` 和 `retarget_clip` 的工程改用 `adapt_clip(clip, source, target, rig.targets(), false)`。从来源 GLB 的场景资产调用 `Skeleton::from_asset` 取得 `source`。用 `character_animation::ControllerRig::try_capture` 捕获当前播放器，从 `rig.skeleton()` 取得目标静置快照 `target`，由 `rig.targets()` 提供实际路径和 `AnimationTargetId`。同文件动作保留原变换。跨骨架适配只转移原地旋转，使用目标自身的骨长。找不到唯一目标或缺少必要部位时返回错误，调用方应保留上一份可用的图。
+
 ### 生成网格和检查蒙皮属性
 
 当前源码可用 `use feathrise_runtime::mesh;` 导入网格工具，无需注册场景插件。直接接入子包时，几何校验、面角展开和蒙皮检查只需 `feathrise_mesh_core`。需要生成 Bevy `Mesh` 时使用 `feathrise_mesh`，它也导出同一套基础接口。使用发行版时，请先确认所用版本提供相应模块或子包。处理 GLB 时，工程需自行加载文件，从 `Assets<Mesh>` 取得网格，并按需装配材质、骨架和场景实例。

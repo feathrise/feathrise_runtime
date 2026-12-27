@@ -3,6 +3,7 @@ use super::*;
 use crate::character_animation::{State, assign_humanoid_masks, resolve_humanoid_leg_entities};
 use bevy::world_serialization::WorldAsset;
 use feathrise_scene_content::humanoid::JointRole;
+use crate::animation_retarget::{InvalidSkeleton, Skeleton};
 use serde_json::json;
 
 fn gait_model(cycles: usize) -> (App, Entity, Handle<Gltf>) {
@@ -110,4 +111,58 @@ fn manual_leg_assignment_and_spine_ambiguity_are_shared_with_host_graph() {
     assert!(legs.is_none() && masks.is_err() && graph.mask_groups.is_empty());
     world.entity_mut(spine).insert(JointRole("Spine".into()));
     assert_eq!(world.run_system_once(inspect).unwrap().1, Ok(true));
+}
+
+#[test]
+fn replacing_a_snapshot_on_the_same_player_rejects_an_obsolete_job() {
+    let (mut app, player, _model) = gait_model(1);
+    let actor = fixtures::bind(&mut app, player, ControllerDefinition::empty(), &[]);
+    let original = app.world().get::<Skeleton>(player).unwrap().clone();
+    let initial = app.world().get::<Active>(actor).unwrap().key.clone();
+    assert!(initial.rig.skeleton().unwrap().same_asset(&original));
+
+    // 同一个播放器换了静置姿态，其他身份都保持相同。结果返回前再切回原快照。
+    let other = Skeleton::from_json(&json!({
+        "asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],
+        "nodes":[{"name":"Rig","children":[1]},{"name":"pelvis","translation":[0.,1.,0.]}],
+    })).unwrap();
+    app.world_mut().entity_mut(player).insert(other);
+    // 在发起准备与帧末轮询之间切回原快照，避免小任务在同帧完成。
+    app.world_mut().run_system_once(prepare_actors).unwrap();
+    let stale = app.world().get::<Pending>(actor).unwrap().key.clone().unwrap();
+    assert_ne!(stale, initial);
+    assert!(app.world().resource::<Preparation>().task.is_some());
+    app.world_mut().entity_mut(player).insert(original);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.world().resource::<Preparation>().task.is_some() {
+        app.update();
+        assert!(Instant::now() < deadline, "过期骨架任务未归还工作槽");
+        std::thread::yield_now();
+    }
+    let state = app.world().resource::<Preparation>();
+    assert!(!state.cache.contains_key(&stale));
+    assert!(!state.completed.as_ref().is_some_and(|(key, _)| key == &stale));
+    assert_eq!(app.world().get::<Active>(actor).unwrap().key, initial);
+}
+
+#[test]
+fn malformed_model_never_uses_a_procedural_fallback() {
+    let (mut app, player, _model) = gait_model(1);
+    let actor = fixtures::bind(&mut app, player, ControllerDefinition::empty(), &[]);
+    let old = app.world().get::<Active>(actor).unwrap().key.clone();
+    let reason = "角色文件中的人形映射方案格式不受支持";
+    app.world_mut().entity_mut(player).remove::<Skeleton>().insert(InvalidSkeleton(reason.into()));
+    app.update();
+    assert_eq!(app.world().get::<ControllerStatus>(actor).unwrap().error.as_deref(), Some(reason));
+    assert_eq!(app.world().get::<Active>(actor).unwrap().key, old);
+    let captured = app.world_mut().run_system_once(move |nodes: Query<RigNode<'_>>| {
+        let masks = assign_humanoid_masks(&mut AnimationGraph::new(), player, &nodes, 0, 1);
+        (Rig::try_capture(player, &nodes), masks)
+    }).unwrap();
+    assert_eq!(captured.0.unwrap_err(), reason);
+    assert_eq!(captured.1.unwrap_err(), reason);
+    app.world_mut().entity_mut(player).remove::<InvalidSkeleton>();
+    app.update();
+    let status = app.world().get::<ControllerStatus>(actor).unwrap();
+    assert!(status.error.as_deref().unwrap().contains("缺少已加载的静置骨架"));
 }
