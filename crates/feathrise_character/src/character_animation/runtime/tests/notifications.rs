@@ -5,10 +5,10 @@ use crate::character_animation::{AnimationEventPhase::*, State};
 use serde_json::json;
 
 fn fixture(events: bool, blend_space: bool) -> (App, Entity, Entity) {
-    fixture_with_markers(events, blend_space, &[])
+    fixture_with_markers(events, blend_space, &[], false)
 }
 
-fn fixture_with_markers(events: bool, blend_space: bool, extra: &[serde_json::Value]) -> (App, Entity, Entity) {
+fn fixture_with_markers(events: bool, blend_space: bool, extra: &[serde_json::Value], sync: bool) -> (App, Entity, Entity) {
     let binary: Vec<u8> = [0.0_f32, 0.5, 0., 0., 0., 1., 0., 0.].into_iter().flat_map(f32::to_le_bytes).collect();
     let mut document = json!({
         "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}],
@@ -45,12 +45,23 @@ fn fixture_with_markers(events: bool, blend_space: bool, extra: &[serde_json::Va
         definition.parameters.push(Parameter { id: "speed".into(), name: "速度".into(), default: Value::Float(0.) });
         definition.groups.push(StateGroup {
             id: "move".into(), name: "移动".into(), layer: LayerKind::Base,
-            blend_space: Some(BlendSpace1D { parameter: "speed".into(), thresholds: vec![0., 1.] }),
+            blend_space: Some(BlendSpace1D { parameter: "speed".into(), thresholds: vec![0., 1.], ..default() }),
             members: ["walk", "run"].map(|state| GroupMember {
                 layer: LayerKind::Base, state: state.into(), mask: GroupMask::FullBody,
                 weight: 1., blend: GroupBlend::Blend, looping: true,
             }).to_vec(),
         });
+    }
+    if sync {
+        definition.parameters[0].default = Value::Float(2.);
+        definition.parameters.push(Parameter { id: "heading".into(), name: "方向".into(), default: Value::Float(0.) });
+        let axis = definition.groups[0].blend_space.as_mut().unwrap();
+        axis.thresholds = vec![2., 6.];
+        axis.direction = Some(DirectionAxis { parameter: "heading".into(), degrees: vec![0., 0.] });
+        axis.sync = Some(FootSync { group: "gait".into(), markers: vec![
+            Some(FootMarkers { left: 0.125, right: 0.625 }),
+            Some(FootMarkers { left: 0.75, right: 0.25 }),
+        ] });
     }
     let world = app.world_mut();
     let player = world.spawn((Name::new("Rig"), AnimationPlayer::default())).id();
@@ -151,7 +162,7 @@ fn animation_events_reverse_restart_and_remove() {
 fn animation_events_reverse_exact_wrap_keeps_author_order_and_fires_end_once() {
     let (mut app, actor, _) = fixture_with_markers(true, false, &[
         json!({"start":0.25,"name":"脚步二"}), json!({"start":-0.0,"name":"起点二"}),
-    ]);
+    ], false);
     let mut step = |seconds| {
         let mut inputs = app.world_mut().get_mut::<ControllerInputs>(actor).unwrap();
         inputs.set_member_windows(&[(LayerKind::Base, ActionStateWindow {
@@ -242,4 +253,42 @@ fn animation_events_follow_real_blend_weight_per_state_not_per_region_or_clip() 
     assert_eq!(tick(&mut app, 1., 0.125), [("walk".into(), Interrupted, 1), ("run".into(), Point, 0)]);
     assert_eq!(tick(&mut app, 0.5, 0.125), [("walk".into(), Begin, 1)]);
     assert_eq!(tick(&mut app, 0.5, 0.125), [("walk".into(), End, 1), ("run".into(), End, 1)]);
+}
+
+#[test]
+fn directional_contacts_do_not_replay_offsets_or_duplicate_wraps_and_interruptions() {
+    let (mut app, actor, player) = fixture_with_markers(true, true, &[json!({"start":0.125,"name":"左脚"})], true);
+    app.update();
+    assert!(take(&mut app).is_empty());
+    let tick = |app: &mut App, speed, dt| {
+        let mut inputs = app.world_mut().get_mut::<ControllerInputs>(actor).unwrap();
+        inputs.set_float("speed", speed);
+        inputs.step(dt);
+        app.update();
+        take(app)
+    };
+    // 暂停准备已对齐到 0.125。首次真实推进交付同刻的左脚和随后 0.25 的脚步，不补发起点。
+    let first = tick(&mut app, 2., 0.1875);
+    assert_eq!(first.iter().map(|e| (e.phase, e.marker_index)).collect::<Vec<_>>(), [(Begin, 1), (Point, 4), (Point, 0)]);
+    app.update();
+    assert!(take(&mut app).is_empty());
+    // 跑步从 0.9375 跨过零点。两个骨骼区域共用一个游标，离场区间也只结清一次。
+    let switched = tick(&mut app, 6., 0.125);
+    assert_eq!(switched.iter().map(|e| (&*e.state, e.phase, e.marker_index)).collect::<Vec<_>>(),
+        [("walk", Interrupted, 1), ("run", Point, 3), ("run", Point, 2)]);
+    let jumped = tick(&mut app, 6., 3.25);
+    assert!(jumped.iter().all(|e| !e.reverse && &*e.state == "run"));
+    assert_eq!(jumped.iter().filter(|e| e.marker_index == 0).map(|e| e.repetitions).sum::<u64>(), 4);
+    assert!(jumped.iter().any(|e| e.repetitions == 2));
+    // 走路重入只消费本帧 0.6875 → 1.25。跑步区间中断一次，不补发走路失去权重期间的轮次。
+    let resumed = tick(&mut app, 2., 0.5625);
+    assert_eq!(resumed.iter().map(|e| (&*e.state, e.phase, e.marker_index)).collect::<Vec<_>>(), [
+        ("run", Interrupted, 1), ("walk", Point, 3), ("walk", Point, 2),
+        ("walk", Begin, 1), ("walk", Point, 4), ("walk", Point, 0),
+    ]);
+    stop_controller_playback(app.world_mut(), actor, player).unwrap();
+    let stopped = take(&mut app);
+    assert_eq!(stopped.iter().map(|e| (e.phase, e.marker_index)).collect::<Vec<_>>(), [(Interrupted, 1)]);
+    app.update();
+    assert!(take(&mut app).is_empty());
 }

@@ -9,7 +9,8 @@ mod rig_player;
 mod runtime;
 
 pub use definition::{
-    BlendSpace1D, ClipRef, Condition, ConditionTest, ControllerDefinition, Layer, LayerKind, Mask, Parameter,
+    BlendSpace, BlendSpace1D, DirectionAxis, FootMarkers, FootSync,
+    ClipRef, Condition, ConditionTest, ControllerDefinition, Layer, LayerKind, Mask, Parameter,
     State, StateGroup, GroupMember, GroupMask, GroupBlend, Transition, Value,
 };
 pub use evaluate::{ActionStateWindow, ControllerInputs, LayerStatus};

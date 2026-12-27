@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "parameters": [
+    {"id":"speed", "name":"速度", "default":{"kind":"float", "value":0}},
+    {"id":"heading", "name":"方向", "default":{"kind":"float", "value":0}}
+  ],
+  "layers": [{
+    "kind":"base", "initial":"walk",
+    "states": [
+      {"id":"walk", "name":"行走", "clip":{"path":"fixture.glb","name":"motion"}, "looping":true, "position":[0,0], "mask":"full_body"},
+      {"id":"run", "name":"奔跑", "clip":{"path":"fixture.glb","name":"skill"}, "looping":true, "position":[200,0], "mask":"full_body"},
+      {"id":"idle", "name":"待机", "clip":{"path":"fixture.glb","name":"motion"}, "looping":true, "position":[400,0], "mask":"full_body"}
+    ],
+    "transitions": [
+      {"id":"finish", "from":"walk", "to":"idle", "conditions":[], "blend_seconds":0, "exit_on_finish":true}
+    ]
+  }],
+  "groups": [{
+    "layer":"base", "id":"move", "name":"移动",
+    "members":[
+      {"layer":"base", "state":"walk", "mask":"full_body", "weight":1, "blend":"blend", "looping":true},
+      {"layer":"base", "state":"run", "mask":"full_body", "weight":1, "blend":"blend", "looping":true}
+    ],
+    "blend_space":{
+      "parameter":"speed", "thresholds":[2,6],
+      "direction":{"parameter":"heading", "degrees":[0,0]},
+      "sync":{"group":"gait", "markers":[{"left":0.875,"right":0.375},{"left":0.25,"right":0.625}]}
+    }
+  }]
+}

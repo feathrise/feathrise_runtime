@@ -169,7 +169,16 @@ fn malformed_model_never_uses_a_procedural_fallback() {
 
 #[test]
 fn axis_threshold_restores_hips_when_a_zero_static_weight_member_expands_its_mask() {
-    // 外部 A 默认只覆盖上身，在一维空间的阈值 0 却能驱动全身。目标 GLB 和 B 都没有髋轨。
+    check_axis_hips(false);
+}
+
+#[test]
+fn directional_axis_restores_hips_from_a_zero_percent_action() {
+    check_axis_hips(true);
+}
+
+fn check_axis_hips(directional: bool) {
+    // 外部 A 默认只覆盖上身或不直接输出，但在采样阈值 0 能驱动全身。目标 GLB 和 B 都没有髋轨。
     let data = [0_f32, 1., 2.,1.,0., 2.,1.,0., 0.,0.,0.,1., 0.,0.,0.,1.];
     let binary: Vec<_> = data.into_iter().flat_map(f32::to_le_bytes).collect();
     let mut doc = json!({
@@ -212,8 +221,14 @@ fn axis_threshold_restores_hips_when_a_zero_static_weight_member_expands_its_mas
     definition.groups.push(StateGroup {
         id: "motion".into(), name: "移动".into(), layer: LayerKind::Movement,
         members: vec![member(LayerKind::Action, "attack"), member(LayerKind::Movement, "walk")],
-        blend_space: Some(BlendSpace1D { parameter: "speed".into(), thresholds: vec![0., 2.] }),
+        blend_space: Some(BlendSpace1D { parameter: "speed".into(), thresholds: vec![0., 2.], ..default() }),
     });
+    if directional {
+        definition.layers[1].states[1].mask = Mask::FullBodyBlend { action_percent: 0 };
+        definition.parameters.push(Parameter { id: "heading".into(), name: "方向".into(), default: Value::Float(0.) });
+        definition.groups[0].blend_space.as_mut().unwrap().direction =
+            Some(DirectionAxis { parameter: "heading".into(), degrees: vec![0., 45.] });
+    }
     let actor = fixtures::bind(&mut app, player, definition, &[]);
     app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_next("motion");
     for (index, speed) in [(0, 0.), (1, 2.)] {

@@ -133,14 +133,18 @@ fn external_hip_then_arm_or_native_restores_only_written_fields_on_the_real_play
 fn masked_hip_is_not_a_writer_and_reloading_without_a_clears_its_old_channels_once() {
     let mut clips = Assets::<AnimationClip>::default();
     let rig = body(false);
-    let (masked, _) = build(&mut clips, &rig, Some(Mask::UpperBody), None, None, false);
     let hip = rig.targets()[0].1;
     let has_hip = |graph: &Computed, state: usize| {
         let node = graph.states[0][state].normal.unwrap();
         let AnimationNodeType::Clip(handle) = &graph.graph.graph[node].node_type else { panic!() };
         graph.clips.iter().any(|(h, clip)| h == handle && clip.curves().contains_key(&hip))
     };
-    assert!(!has_hip(&masked, 1) && !has_hip(&masked, 2));
+    for mask in [Mask::UpperBody, Mask::FullBodyBlend { action_percent: 0 }] {
+        let (masked, _) = build(&mut clips, &rig, Some(mask), None, None, false);
+        assert!(!has_hip(&masked, 1) && !has_hip(&masked, 2), "{mask:?}");
+    }
+    let (partial, _) = build(&mut clips, &rig, Some(Mask::FullBodyBlend { action_percent: 1 }), None, None, false);
+    assert!(has_hip(&partial, 1) && has_hip(&partial, 2));
     let (full, _) = build(&mut clips, &rig, Some(Mask::FullBody), None, None, false);
     let empty = compute(Arc::new(Compiled::new(ControllerDefinition::empty()).unwrap()),
         rig.clone(), vec![], None, true, Some(&full.driven)).unwrap();

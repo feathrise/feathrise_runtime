@@ -12,10 +12,17 @@ pub(in super::super) struct Contribution {
     pub member: usize,
 }
 
+pub(in super::super) type RegionLayers = Vec<(Option<usize>, Arc<[Contribution]>)>;
+
 pub(in super::super) struct Rule {
     pub members: Vec<StateKey>,
     pub regions: Vec<Arc<[Contribution]>>,
+    /// 主体参数组的默认姿势在后台按区域排好，未覆盖或淡出时直接取用。
+    pub fallback: Vec<RegionLayers>,
     pub parameter: Option<usize>,
+    pub direction: Option<usize>,
+    /// 组名随规则在后台准备。不同控制器实例的相位始终各自保存。
+    pub sync_group: Option<Arc<str>>,
 }
 
 #[derive(Default)]
@@ -27,6 +34,15 @@ pub(in super::super) struct Mixing {
     pub by_state: HashMap<StateKey, Vec<usize>>,
     /// 主体和动作层独立点播也能构成联播。按层顺序预建索引，未命中时保留旧两层求值。
     pub layer_pairs: HashSet<[StateKey; 2]>,
+}
+
+impl Mixing {
+    /// 点播和联播共用同一条区域优先级链。默认姿势按后加入的状态优先。
+    pub fn layers(&self, region: usize, active: &[StateKey], matched: &[usize]) -> RegionLayers {
+        matched.iter().map(|&index| (Some(index), &self.rules[index].regions[region]))
+            .chain(active.iter().rev().filter_map(|key| self.defaults.get(key).map(|nodes| (None, &nodes[region]))))
+            .filter(|(_, nodes)| !nodes.is_empty()).map(|(index, nodes)| (index, nodes.clone())).collect()
+    }
 }
 
 pub(super) fn assemble(graph: &mut AnimationGraph, compiled: &Compiled, rig: &Rig,
@@ -114,7 +130,12 @@ pub(super) fn assemble(graph: &mut AnimationGraph, compiled: &Compiled, rig: &Ri
             }).collect();
             // 只给覆盖本区域的样本排邻居，局部遮罩不会导致该部位在两点之间丢失姿势。
             if let Some(axis) = axis {
-                contributions.sort_unstable_by(|a, b| axis.thresholds[a.member].total_cmp(&axis.thresholds[b.member]));
+                contributions.sort_unstable_by(|a, b| {
+                    axis.thresholds[a.member].total_cmp(&axis.thresholds[b.member]).then_with(|| {
+                        let angle = |i| axis.direction.as_ref().map_or(0., |d| d.angle(i));
+                        angle(a.member).total_cmp(&angle(b.member))
+                    })
+                });
             } else {
                 // 多个有限 f32 权重相加仍可溢出，归一化后再降回播放器精度。
                 let total: f64 = contributions.iter().filter(|c| !c.additive).map(|c| f64::from(c.sample.weight)).sum();
@@ -128,8 +149,14 @@ pub(super) fn assemble(graph: &mut AnimationGraph, compiled: &Compiled, rig: &Ri
         let (layer, state) = key(rule.layer, &rule.id);
         states[layer][state].blend_rule = Some(index);
         durations[layer][state] = regions.iter().flat_map(|points| points.iter()).map(|p| p.sample.duration).fold(0., f32::max);
-        let parameter = axis.map(|axis| compiled.authored.parameters.iter().position(|p| p.id == axis.parameter).unwrap());
-        result.rules.push(Rule { members: keys, regions, parameter });
+        let find = |id: &str| compiled.authored.parameters.iter().position(|p| p.id == id).unwrap();
+        let parameter = axis.map(|axis| find(&axis.parameter));
+        let direction = axis.and_then(|axis| axis.direction.as_ref()).map(|axis| find(&axis.parameter));
+        let sync_group = axis.and_then(|axis| axis.sync.as_ref()).map(|sync| Arc::from(sync.group.as_str()));
+        let fallback = if axis.is_some() && rule.layer.is_primary() {
+            (0..regions.len()).map(|i| result.layers(i, &keys, &[])).collect()
+        } else { Vec::new() };
+        result.rules.push(Rule { members: keys, regions, fallback, parameter, direction, sync_group });
     }
     Ok(result)
 }

@@ -30,7 +30,7 @@ fn movement_space(doc: &mut ControllerDefinition) {
             layer: LayerKind::Base, state: id.into(), mask: GroupMask::FullBody, looping: true,
             blend: GroupBlend::Blend, weight: 1.,
         }).to_vec(),
-        blend_space: Some(BlendSpace1D { parameter: "speed".into(), thresholds: vec![6., 0., 2.] }),
+        blend_space: Some(BlendSpace1D { parameter: "speed".into(), thresholds: vec![6., 0., 2.], ..default() }),
     });
 }
 
@@ -376,7 +376,7 @@ fn additive_groups_keep_legacy_blend_root_and_add_outside_it() {
     let mut graph = AnimationGraph::new();
     let old = graph.root;
     let skills = graph.add_blend(1., old);
-    let (mut app, actor, bones) = composition_fixture_on(Some(graph), |doc| {
+    let (mut app, actor, bones) = composition_fixture_on(Some(graph), &[], |doc| {
         groups(doc);
         let members = &mut doc.groups[0].members;
         members[0].mask = GroupMask::FullBody;

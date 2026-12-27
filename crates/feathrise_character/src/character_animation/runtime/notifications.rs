@@ -77,13 +77,23 @@ impl Cursors {
             let layer = prepared.compiled.source.layers[key.0].kind;
             let cursor = self.playing.get_mut(&key).unwrap();
             let sample = action.windows.values().find(|window| window.node == index)
-                .map(|window| (window.seconds, Some(window.id), false, true))
+                .map(|window| (window.seconds, Some(window.id), false, true, None))
                 .or_else(|| members.event_sample(key, cursor.window));
-            let Some((seconds, window, advanced, running)) = sample else { continue; };
+            let Some((seconds, window, advanced, running, origin)) = sample else { continue; };
             // 暂停期间也会收到姿势回执。只有实际推进过的游标才有上次通知时间。
             // 从独立技能时钟交还状态时，仅恢复当前位置，不能把两个时钟的差值当成倒放。
             let source = Source { actor, player, layer, state: &node.state, track: &node.track,
                 window_id: window, looping: node.looping };
+            if advancing && running && let Some(origin) = origin {
+                // 加入同步组时，标记偏移不是一次快进或倒放。先恢复本帧起点，再消费真正走过的区间。
+                if cursor.seconds != Some(origin) {
+                    let first = cursor.seconds.is_none() && !advanced;
+                    cursor.interrupt(out);
+                    cursor.window = window;
+                    cursor.looping = node.looping;
+                    cursor.advance(&source, origin, true, first, out);
+                }
+            }
             cursor.sample(&source, (advancing && running).then_some(seconds), advanced, out);
         }
     }
@@ -100,7 +110,7 @@ impl Cursor {
         self.window = source.window_id;
         self.looping = source.looping;
         if let Some(seconds) = seconds.filter(|s| s.is_finite()) {
-            self.advance(source, seconds.max(0.), recovered, out);
+            self.advance(source, seconds.max(0.), recovered, true, out);
         }
     }
 
@@ -114,7 +124,8 @@ impl Cursor {
         }
     }
 
-    fn advance(&mut self, source: &Source, seconds: f32, recovered: bool, out: &mut MessageWriter<AnimationEventNotification>) {
+    fn advance(&mut self, source: &Source, seconds: f32, recovered: bool, include_point: bool,
+        out: &mut MessageWriter<AnimationEventNotification>) {
         let old = self.seconds.replace(seconds);
         if old == Some(seconds) { return; }
         let track = source.track;
@@ -150,7 +161,7 @@ impl Cursor {
             // 被遮罩期间仍走时钟。恢复时只打开当前区间，不补发已经错过的单点。
             let low = edges.partition_point(|edge| edge.latest_end <= end && edge.time < end);
             for edge in edges[low..].iter().take_while(|edge| edge.time <= end) {
-                if (edge.phase == Phase::Point && edge.time == end)
+                if (include_point && edge.phase == Phase::Point && edge.time == end)
                     || (edge.phase == Phase::Begin && edge.marker.end.is_some_and(|time| time > end)) {
                     emit(edge, last, 1);
                 }

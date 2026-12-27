@@ -1,7 +1,7 @@
 //! 活跃状态变化时缓存匹配结果；每个骨骼区域按规则顺序接管，未覆盖部分由后加入的状态补齐。
 
 use super::*;
-use super::super::prepare::mixing::{Contribution, StateKey};
+use super::super::prepare::mixing::{Contribution, RegionLayers, StateKey};
 use std::collections::BTreeSet;
 
 /// 直接点播组和按成员匹配规则共用同一处浮点输入、成员时钟和播放器回执。
@@ -18,12 +18,27 @@ impl Frame<'_> {
         let space = &prepared.mixing.rules[rule];
         if primary.is_none() { output.regional_action.resize(space.regions.len(), 0.); }
         for (region, points) in space.regions.iter().enumerate() {
-            if points.is_empty() { continue; }
             let remaining = primary.map_or(weight, |covered| weight * covered.remaining(prepared, output, region));
             if remaining == 0. { continue; }
-            let used = self.region(prepared, Some(rule), region, points, output, remaining);
-            // 动作层只扣除有实际贡献的区域，不能因手部遮罩误扣整片上半身。
-            if primary.is_none() { output.regional_action[region] += remaining * used; }
+            let used = if points.is_empty() { 0. } else {
+                self.region(prepared, Some(rule), region, points, output, remaining)
+            };
+            if primary.is_none() {
+                // 动作层只扣除实际覆盖量，空区和加法的底姿势留给主体。
+                output.regional_action[region] += remaining * used;
+            } else if let Some(defaults) = space.fallback.get(region) {
+                self.layers(prepared, region, defaults, output, remaining * (1. - used).clamp(0., 1.));
+            }
+        }
+    }
+
+    fn layers(&mut self, prepared: &Prepared, region: usize, layers: &RegionLayers,
+        output: &mut NodeOutput, mut remaining: f32) {
+        for (rule, points) in layers {
+            if remaining <= f32::EPSILON { break; }
+            let covered = self.region(prepared, *rule, region, points, output, remaining);
+            // 淡出只露出本层剩余的份额。加法增加贡献，不占用底层姿势。
+            remaining *= (1. - covered).clamp(0., 1.);
         }
     }
 
@@ -31,39 +46,31 @@ impl Frame<'_> {
         points: &[Contribution], output: &mut NodeOutput, remaining: f32) -> f32 {
         let mut covered = 0.;
         let mut contributing = false;
-        let mut emit = |point: &Contribution, scale: f32, axis: Option<(usize, f32)>| {
+        let mut emit = |point: &Contribution, scale: f32, axis: Option<(usize, f32, Option<f32>)>| {
             let sample = &point.sample;
-            let (seconds, envelope) = self.members.sample(sample.source);
+            let (_, envelope) = self.members.sample(sample.source);
             let weight = scale * envelope;
             let applied = remaining * weight;
             if applied == 0. { return; }
-            output.add(Some(sample.node), sample_time(seconds, sample.duration, sample.looping), applied);
+            output.add(Some(sample.node), NodeTime::Member(sample.source, sample.looping), applied);
             contributing |= applied.abs() > f32::EPSILON;
             if !point.additive { covered += weight; }
-            if let Some((rule, value)) = axis {
-                self.samples.push(BlendSampleStatus { rule, member: point.member, region, value, weight: applied });
+            if let Some((rule, value, direction_degrees)) = axis {
+                self.samples.push(BlendSampleStatus { rule, member: point.member, region, value,
+                    direction_degrees, weight: applied, support_phase: None });
             }
         };
         if let Some(rule) = rule && let Some(index) = prepared.mixing.rules[rule].parameter {
             let definition = &prepared.compiled.authored;
-            let Some(Value::Float(value)) = self.inputs.effective(&definition.parameters[index]) else {
-                unreachable!("加载时已校验一维混合空间只引用浮点参数");
+            let read = |index: usize| match self.inputs.effective(&definition.parameters[index]) {
+                Some(Value::Float(value)) => value,
+                _ => unreachable!("加载时已校验混合空间只引用浮点参数"),
             };
             let axis = definition.groups[rule].blend_space.as_ref().unwrap();
-            let threshold = |point: &Contribution| axis.thresholds[point.member];
-            // 区域在后台按阈值排好。每帧二分定位，只向实际相邻的一到两个节点提交姿势。
-            let right = points.partition_point(|point| threshold(point) < value);
-            let axis = Some((rule, value));
-            if right == 0 || right == points.len() {
-                emit(&points[right.min(points.len() - 1)], 1., axis);
-            } else {
-                let (a, b) = (&points[right - 1], &points[right]);
-                // 两个合法的相反极端 f32 相减也可能溢出，先提高精度再换算权重。
-                let lo = f64::from(threshold(a));
-                let t = ((f64::from(value) - lo) / (f64::from(threshold(b)) - lo)) as f32;
-                emit(a, 1. - t, axis);
-                emit(b, t, axis);
-            }
+            let value = read(index);
+            let direction = prepared.mixing.rules[rule].direction.map(read);
+            sample_space(axis, points, |point| point.member, value, direction,
+                |point, weight| emit(point, weight, Some((rule, value, direction))));
         } else {
             for point in points { emit(point, point.sample.weight, None); }
         }
@@ -73,10 +80,48 @@ impl Frame<'_> {
     }
 }
 
+/// 只在本骨骼区域的可用点中查找。二维先沿用一维速度插值，再在每个等速切片上找圆周邻居。
+pub(super) fn sample_space<T>(axis: &BlendSpace, points: &[T], member: impl Fn(&T) -> usize, value: f32,
+    direction: Option<f32>, mut emit: impl FnMut(&T, f32)) {
+    let speed = |point: &T| f64::from(axis.thresholds[member(point)]);
+    neighbours(points, speed, f64::from(value), false, |point, radial| {
+        let (Some(angles), Some(heading)) = (&axis.direction, direction) else {
+            emit(point, radial);
+            return;
+        };
+        let radius = speed(point);
+        let start = points.partition_point(|p| speed(p) < radius);
+        let end = points.partition_point(|p| speed(p) <= radius);
+        let angle = |p: &T| angles.angle(member(p));
+        neighbours(&points[start..end], angle, DirectionAxis::normalize(heading), true,
+            |p, angular| emit(p, radial * angular));
+    });
+}
+
+/// 非循环轴取端点，循环轴在最后一点与首点的下一圈之间插值。单点区域只提交一次。
+fn neighbours<T>(points: &[T], coordinate: impl Fn(&T) -> f64, value: f64, circular: bool,
+    mut emit: impl FnMut(&T, f32)) {
+    let n = points.len();
+    if n == 0 { return; }
+    let right = points.partition_point(|point| coordinate(point) < value);
+    if n == 1 || (!circular && (right == 0 || right == n)) || (right < n && coordinate(&points[right]) == value) {
+        emit(&points[right.min(n - 1)], 1.);
+        return;
+    }
+    let a = &points[if right == 0 { n - 1 } else { right - 1 }];
+    let b = &points[right % n];
+    // 先提高精度再相减，极端的两个有限 f32 也能安全插值。
+    let lo = coordinate(a) - if right == 0 { 360. } else { 0. };
+    let hi = coordinate(b) + if right == n { 360. } else { 0. };
+    let t = ((value - lo) / (hi - lo)) as f32;
+    if t < 1. { emit(a, 1. - t); }
+    if t > 0. { emit(b, t); }
+}
+
 #[derive(Default)]
 pub(super) struct MixPlan {
     active: Vec<StateKey>,
-    regions: Vec<Vec<(Option<usize>, Arc<[Contribution]>)>>,
+    regions: Vec<RegionLayers>,
 }
 
 impl MixPlan {
@@ -87,20 +132,10 @@ impl MixPlan {
             let graph = &prepared.mixing;
             let candidates: BTreeSet<_> = active.iter().flat_map(|key| graph.by_state.get(key).into_iter().flatten().copied()).collect();
             let matched: Vec<_> = candidates.into_iter().filter(|&index| graph.rules[index].members.iter().all(|key| active.contains(key))).collect();
-            self.regions = (0..graph.regions.len()).map(|region| {
-                matched.iter().map(|&index| (Some(index), &graph.rules[index].regions[region]))
-                    .chain(active.iter().rev().filter_map(|key| graph.defaults.get(key).map(|nodes| (None, &nodes[region]))))
-                    .filter(|(_, nodes)| !nodes.is_empty()).map(|(index, nodes)| (index, nodes.clone())).collect()
-            }).collect();
+            self.regions = (0..graph.regions.len()).map(|i| graph.layers(i, active, &matched)).collect();
         }
         for (index, region) in self.regions.iter().enumerate() {
-            let mut remaining = 1.0_f32;
-            for (rule, candidate) in region {
-                if remaining <= f32::EPSILON { break; }
-                let covered = frame.region(prepared, *rule, index, candidate, output, remaining);
-                // 时间轴淡出时露出低优先级动作；加法只增加贡献，不吞掉底层姿势。
-                remaining *= (1. - covered).clamp(0., 1.);
-            }
+            frame.layers(prepared, index, region, output, 1.);
         }
     }
 }

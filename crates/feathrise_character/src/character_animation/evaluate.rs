@@ -558,6 +558,8 @@ pub(super) struct LayerClock {
     pub state: usize,
     pub weights: Blend<usize>,
     pub times: Vec<f32>,
+    /// 每次进入同步组时由首个有贡献的样本定起点。成员可能早已在后台计时，零秒也可能是有效起点。
+    pub group_sampled: Vec<bool>,
     transition: Option<usize>,
     requested_transition: bool,
     preview_selection: Option<Arc<PreviewSelection>>,
@@ -570,6 +572,7 @@ impl LayerClock {
             state: layer.initial,
             weights: Blend::new((layer.initial != NO_STATE).then_some(layer.initial)),
             times: vec![0.0; count],
+            group_sampled: vec![false; count],
             transition: None,
             requested_transition: false,
             preview_selection: None,
@@ -578,7 +581,10 @@ impl LayerClock {
     }
     pub fn restore(&mut self, state: usize, seconds: f32) {
         self.state = state;
-        if let Some(time) = self.times.get_mut(state) { *time = seconds; }
+        if let Some(time) = self.times.get_mut(state) {
+            *time = seconds;
+            self.group_sampled[state] = seconds != 0.;
+        }
         self.weights = Blend::new((state != NO_STATE).then_some(state));
         self.transition = None;
         self.requested_transition = false;
@@ -600,10 +606,14 @@ impl LayerClock {
             None => None,
         };
         let mut times = vec![0.; next.states.len()];
+        let mut group_sampled = vec![false; next.states.len()];
         for (index, &seconds) in self.times.iter().enumerate() {
-            if let Some(index) = map(index) { times[index] = seconds; }
+            if let Some(new) = map(index) {
+                times[new] = seconds;
+                group_sampled[new] = self.group_sampled[index];
+            }
         }
-        Some(Self { state, weights, times, transition, requested_transition: self.requested_transition,
+        Some(Self { state, weights, times, group_sampled, transition, requested_transition: self.requested_transition,
             preview_selection: self.preview_selection.clone(), last_status_was_manual: self.last_status_was_manual })
     }
 
@@ -623,7 +633,7 @@ impl LayerClock {
         inputs: &ControllerInputs,
         delta: f32,
     ) -> Option<RequestBlocker> {
-        self.tick_with_nodes(compiled, index, durations, &[], inputs, delta)
+        self.tick_with_nodes(compiled, index, durations, &[], inputs, delta, |_| false)
     }
 
     pub fn tick_with_nodes(
@@ -634,12 +644,15 @@ impl LayerClock {
         nodes: &[super::prepare::Nodes],
         inputs: &ControllerInputs,
         delta: f32,
+        synchronized: impl Fn(usize) -> bool,
     ) -> Option<RequestBlocker> {
         let layer = &compiled.source.layers[index];
         let compiled_layer = &compiled.layers[index];
         let selection = inputs.preview_selection.as_ref().filter(|_| inputs.preview_clock);
         self.reset_preview(compiled_layer.initial, selection.is_some());
         for &(state, _) in self.weights.weights() {
+            // 淡出中的同步组也只按实际采样区间走时。反向切回时会继承该进度，不能先用墙钟判定播完。
+            if synchronized(state) { continue; }
             let cycle = nodes.get(state).and_then(|node| node.cycle_distance);
             self.times[state] += inputs.sample_step(cycle, durations[state], delta);
         }
@@ -750,6 +763,7 @@ impl LayerClock {
         // 新状态从零开始。反向切回尚有权重的状态时，保留该动作相位及当前混合权重。
         if !self.weights.weights().iter().any(|(state, weight)| *state == target && *weight > 0.0) {
             self.times[target] = 0.0;
+            self.group_sampled[target] = false;
         }
         self.state = target;
         self.transition = Some(rule);

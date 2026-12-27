@@ -133,7 +133,7 @@ pub struct ControllerStatus {
     pub active_mixing_rules: Vec<String>,
     /// 与 active_mixing_rules 一一对应，指向已采用定义的 groups。不同层允许同 ID，按索引区分。
     pub active_mixing_rule_indices: Vec<usize>,
-    /// 一维空间本次实际提交给播放器的非零贡献，按规则和骨骼区域区分。
+    /// 混合空间本次实际提交给播放器的非零贡献，按规则和骨骼区域区分。
     pub blend_samples: Vec<BlendSampleStatus>,
     pub member_window_error: Option<String>,
     /// 已实际采用的组合动作及其独立时钟，不把编辑器的点击请求冒充播放回执。
@@ -163,6 +163,10 @@ pub struct BlendSampleStatus {
     pub member: usize,
     pub region: usize,
     pub value: f32,
+    /// 保留作者输入的原始角度，只有查找邻居时才折回一圈。
+    pub direction_degrees: Option<f32>,
+    /// 同步后的支撑相位，左脚为 0、右脚为 0.5。独立时钟不报告相位。
+    pub support_phase: Option<f32>,
     pub weight: f32,
 }
 
@@ -901,7 +905,6 @@ fn play_controllers(
             let layer = &prepared.compiled.source.layers[index];
             if inputs.preview_layer_stopped(layer.kind) && clock.state != NO_STATE {
                 clock.restore(NO_STATE, 0.0);
-                clock.status(layer, &prepared.durations[index], &mut status.layers[index]);
                 status.publish_request(&prepared.compiled, layer.kind, None, None);
             }
         }
@@ -938,6 +941,7 @@ fn play_controllers(
                         &prepared.states[index],
                         &inputs,
                         delta,
+                        |state| members.was_synchronized(prepared, (index, state)),
                     );
                     // 两个已标定的循环换挡时保持同一只支撑脚。混合倒回仍有权重的状态时沿用原时钟。
                     let nodes = &prepared.states[index];
@@ -949,7 +953,6 @@ fn play_controllers(
                         let durations = &prepared.durations[index];
                         clock.times[clock.state] = (clock.times[previous] / durations[previous]).fract() * durations[clock.state];
                     }
-                    clock.status(layer, &prepared.durations[index], &mut status.layers[index]);
                     if layer.kind.is_primary() {
                         let requested = if inputs.manual_preview() { None } else { inputs.requested_state() };
                         status.publish_request(&prepared.compiled, layer.kind, requested, blocker);
@@ -975,16 +978,6 @@ fn play_controllers(
         preview.tick(prepared, &inputs);
         let overlays = if legacy_action || action_clock.active() { &[][..] } else { preview.samples.as_slice() };
         members.update(prepared, clocks, &inputs, delta, legacy_action || action_clock.active(), overlays, &mut status);
-        status.cycle_distance = None;
-        status.step_distance = None;
-        for (index, clock) in clocks.iter_mut().enumerate() {
-            if prepared.compiled.source.layers[index].kind == LayerKind::Movement {
-                let node = prepared.states[index].get(clock.state);
-                status.cycle_distance = node.and_then(|node| node.cycle_distance);
-                status.step_distance = node.and_then(|node| node.step_distance);
-            }
-            clock.status(&prepared.compiled.source.layers[index], &prepared.durations[index], &mut status.layers[index]);
-        }
         let status = &mut *status;
         status.reset_mixing_samples();
         let mut frame = mixing::Frame { inputs: &inputs, members, samples: &mut status.blend_samples,
@@ -992,12 +985,10 @@ fn play_controllers(
         let covered = if legacy_action || action_clock.active() {
             action_clock.output(output, graphs.get(&prepared.graph), &clips)
         } else {
-            preview.publish(prepared, &clocks, members, &inputs, &mut status.overlays);
             preview.output(prepared, clocks, &mut frame, output, !inputs.preview_action_disabled())
                 .unwrap_or_else(|| if inputs.preview_action_disabled() { ActionWeights::default() }
                     else { output_authored_action(prepared, clocks, &mut frame, output) })
         };
-        if legacy_action || action_clock.active() { status.overlays.clear(); }
         // 多状态组合已经按区域输出整份姿势，禁止再追加一份主体覆盖或污染权重。
         let composed = preview.composed && !legacy_action && !action_clock.active();
         for (index, layer) in prepared
@@ -1014,13 +1005,9 @@ fn play_controllers(
                     frame.group(prepared, rule, output, weight, Some(&covered));
                     continue;
                 }
-                let (seconds, timeline_weight) = members.sample((index, state));
+                let (_, timeline_weight) = members.sample((index, state));
                 let weight = weight * timeline_weight;
-                let time = sample_time(
-                    seconds,
-                    prepared.durations[index][state],
-                    layer.states[state].looping,
-                );
+                let time = NodeTime::Member((index, state), layer.states[state].looping);
                 if !output.regional_action.is_empty() {
                     if let Some(regions) = prepared.mixing.defaults.get(&(index, state)) {
                         for (region, point) in regions.iter().enumerate() {
@@ -1037,9 +1024,24 @@ fn play_controllers(
                 output.add(nodes.lower, time, weight * (upper - lower).max(0.0));
             }
         }
-        status.publish_mixing_rules(&prepared.compiled.authored);
+        // 权重确定后才知道哪些步态真的在播放。先校正独立时钟，再统一发布姿势、回执与事件。
+        members.synchronize(prepared, &inputs, delta, &mut status.blend_samples);
         events.publish(actor, binding.player, prepared, members, action_clock, output, delta.is_some(), &mut notifications);
-        output.apply(&mut player);
+        members.publish(prepared, clocks, status, delta.is_some());
+        if legacy_action || action_clock.active() { status.overlays.clear(); }
+        else { preview.publish(prepared, clocks, members, &inputs, &mut status.overlays); }
+        status.cycle_distance = None;
+        status.step_distance = None;
+        for (index, clock) in clocks.iter_mut().enumerate() {
+            if prepared.compiled.source.layers[index].kind == LayerKind::Movement {
+                let node = prepared.states[index].get(clock.state);
+                status.cycle_distance = node.and_then(|node| node.cycle_distance);
+                status.step_distance = node.and_then(|node| node.step_distance);
+            }
+            clock.status(&prepared.compiled.source.layers[index], &prepared.durations[index], &mut status.layers[index]);
+        }
+        status.publish_mixing_rules(&prepared.compiled.authored);
+        output.apply(&mut player, prepared, members);
     }
 }
 
@@ -1184,15 +1186,11 @@ fn output_authored_action(
             if node.is_none() {
                 continue;
             }
-            let (seconds, timeline_weight) = frame.members.sample((index, state));
+            let (_, timeline_weight) = frame.members.sample((index, state));
             let weight = covered.add(state_def.mask, weight * timeline_weight);
             output.add(
                 node,
-                sample_time(
-                    seconds,
-                    prepared.durations[index][state],
-                    state_def.looping,
-                ),
+                NodeTime::Member((index, state), state_def.looping),
                 weight,
             );
         }
@@ -1337,7 +1335,7 @@ impl ActionClock {
             let weight = covered.add(window.mask, weight);
             output.add(
                 Some(window.node),
-                sample_time(window.seconds, clip.duration(), window.looping),
+                NodeTime::Window(sample_time(window.seconds, clip.duration(), window.looping)),
                 weight,
             );
         }
@@ -1345,26 +1343,47 @@ impl ActionClock {
     }
 }
 
+/// 技能窗口拥有绝对取样时间，其余节点延迟到成员相位确定后才读取秒数。
+#[derive(Clone, Copy, PartialEq)]
+enum NodeTime {
+    Member(prepare::mixing::StateKey, bool),
+    Window(f32),
+}
+
 #[derive(Default)]
 struct NodeOutput {
     previous: Vec<AnimationNodeIndex>,
-    next: Vec<(AnimationNodeIndex, f32, f32)>,
+    next: Vec<(AnimationNodeIndex, NodeTime, f32)>,
+    slots: HashMap<AnimationNodeIndex, usize>,
     regional_action: Vec<f32>,
 }
 impl NodeOutput {
-    fn add(&mut self, node: Option<AnimationNodeIndex>, time: f32, weight: f32) {
+    fn add(&mut self, node: Option<AnimationNodeIndex>, time: NodeTime, weight: f32) {
         if let Some(node) = node.filter(|_| weight != 0.0) {
-            self.next.push((node, time, weight));
+            // 淡化两端可以共用区域默认节点。只合并同一成员、同一循环方式的贡献，技能窗口独立取样。
+            let slot = self.slots.entry(node).or_insert(self.next.len());
+            if let Some((_, source, total)) = self.next.get_mut(*slot)
+                && matches!(time, NodeTime::Member(..)) && *source == time {
+                *total += weight;
+            } else {
+                *slot = self.next.len();
+                self.next.push((node, time, weight));
+            }
         }
     }
-    fn apply(&mut self, player: &mut AnimationPlayer) {
+    fn apply(&mut self, player: &mut AnimationPlayer, prepared: &Prepared, members: &mut MemberClocks) {
         self.regional_action.clear();
         for node in self.previous.drain(..) {
-            if !self.next.iter().any(|(next, _, _)| node == *next) {
+            if !self.slots.contains_key(&node) {
                 player.stop(node);
             }
         }
+        self.slots.clear();
         for (node, time, weight) in self.next.drain(..) {
+            let time = match time {
+                NodeTime::Window(seconds) => seconds,
+                NodeTime::Member(key, looping) => sample_time(members.output_seconds(key), prepared.durations[key.0][key.1], looping),
+            };
             // SDK 统一负责播放时钟。暂停 Bevy 自增并直接取样，技能切换也不会触发 GLB 事件替代玩法。
             player
                 .play(node)
@@ -1378,6 +1397,7 @@ impl NodeOutput {
 
 #[cfg(test)]
 mod tests {
+    mod directional;
     mod fixtures;
     mod humanoid;
     mod members;
@@ -1404,10 +1424,11 @@ mod tests {
     }
 
     fn composition_fixture_with(configure: impl FnOnce(&mut ControllerDefinition)) -> (App, Entity, [Entity; 2]) {
-        composition_fixture_on(None, configure)
+        composition_fixture_on(None, &[], configure)
     }
 
-    fn composition_fixture_on(base: Option<AnimationGraph>, configure: impl FnOnce(&mut ControllerDefinition)) -> (App, Entity, [Entity; 2]) {
+    fn composition_fixture_on(base: Option<AnimationGraph>, extra: &[(String, Vec3)],
+        configure: impl FnOnce(&mut ControllerDefinition)) -> (App, Entity, [Entity; 2]) {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default(), AnimationPlugin))
             .add_message::<AnimationEventNotification>()
@@ -1425,26 +1446,27 @@ mod tests {
             Arc::new(Rig::capture(player, &nodes).unwrap())
         }).unwrap();
 
-        // 用随时间推进的基础姿势区分连续行走，与被蒙上的常量技能姿势形成明确对照。
-        let make_clip = |sample: fn(f32) -> Vec3| {
+        let mut gltf = Gltf {
+            scenes: Vec::new(), named_scenes: default(), meshes: Vec::new(), named_meshes: default(),
+            materials: Vec::new(), named_materials: default(), nodes: Vec::new(), named_nodes: default(),
+            skins: Vec::new(), named_skins: default(), default_scene: None, source: None,
+            animations: Vec::new(), named_animations: default(),
+        };
+        // 额外片段各有独立句柄与起点，沿用 motion 的一秒 Y 曲线和同一套真实关节取样。
+        let clips = [("motion", Vec3::ZERO, Vec3::Y), ("skill", Vec3::X * 4., Vec3::ZERO)];
+        for (name, start, rate) in clips.into_iter().chain(extra.iter().map(|(name, start)| (name.as_str(), *start, Vec3::Y))) {
             let mut clip = AnimationClip::default();
             for id in ids {
                 clip.add_curve_to_target(id, AnimatableCurve::new(
                     animated_field!(Transform::translation),
-                    FunctionCurve::new(Interval::new(0.0, 1.0).unwrap(), sample),
+                    FunctionCurve::new(Interval::new(0., 1.).unwrap(), move |time: f32| start + rate * time),
                 ));
             }
-            clip
-        };
-        let motion = world.resource_mut::<Assets<AnimationClip>>().add(make_clip(|time| Vec3::Y * time));
-        let skill = world.resource_mut::<Assets<AnimationClip>>().add(make_clip(|_| Vec3::X * 4.0));
-        let file = world.resource_mut::<Assets<Gltf>>().add(Gltf {
-            scenes: Vec::new(), named_scenes: default(), meshes: Vec::new(), named_meshes: default(),
-            materials: Vec::new(), named_materials: default(), nodes: Vec::new(), named_nodes: default(),
-            skins: Vec::new(), named_skins: default(), default_scene: None, source: None,
-            animations: vec![motion.clone(), skill.clone()],
-            named_animations: [("motion".into(), motion), ("skill".into(), skill)].into_iter().collect(),
-        });
+            let clip = world.resource_mut::<Assets<AnimationClip>>().add(clip);
+            gltf.animations.push(clip.clone());
+            assert!(gltf.named_animations.insert(name.into(), clip).is_none());
+        }
+        let file = world.resource_mut::<Assets<Gltf>>().add(gltf);
         let state = |id: &str, clip: Option<&str>, mask| super::super::definition::State {
             id: id.into(), name: id.into(), looping: true, position: [0.0; 2], mask,
             clip: clip.map(|name| ClipRef { path: "fixture.glb".into(), name: name.into() }),
@@ -1495,11 +1517,12 @@ mod tests {
         app.update();
     }
 
-    fn assert_composition_pose(app: &App, bones: [Entity; 2], expected: [Vec3; 2]) {
-        for (bone, expected) in bones.into_iter().zip(expected) {
-            let actual = app.world().get::<Transform>(bone).unwrap().translation;
+    fn assert_composition_pose(app: &App, bones: [Entity; 2], expected: [Vec3; 2]) -> [Vec3; 2] {
+        let pose = bones.map(|bone| app.world().get::<Transform>(bone).unwrap().translation);
+        for (actual, expected) in pose.into_iter().zip(expected) {
             assert!(actual.abs_diff_eq(expected, 1e-5), "期望 {expected:?}，实际 {actual:?}");
         }
+        pose
     }
 
     #[test]

@@ -29,16 +29,59 @@ pub struct StateGroup {
     pub members: Vec<GroupMember>,
     /// 有轴时由浮点输入决定相邻成员的贡献。旧规则仍用成员的固定权重和混合方式。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blend_space: Option<BlendSpace1D>,
+    pub blend_space: Option<BlendSpace>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// 旧一维文档仍只写 parameter 和 thresholds。方向与同步可独立启用。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BlendSpace1D {
+pub struct BlendSpace {
     /// 复用控制器的浮点参数 ID，未上报时取该参数默认值。
     pub parameter: String,
     /// 与 members 一一对应，允许按作者顺序保存；准备动画图时才按阈值排邻居。
     pub thresholds: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<DirectionAxis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<FootSync>,
+}
+
+/// 保留一维空间的公开路径，构造时可用 ..Default::default() 省略两项扩展。
+pub type BlendSpace1D = BlendSpace;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectionAxis {
+    pub parameter: String,
+    /// 以角色前方为 0°，向右为正。与速度阈值和成员同序，允许负角和跨圈输入。
+    pub degrees: Vec<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FootSync {
+    /// 同一角色内跨规则共用步态相位。空标记用于待机等不参与同步的成员。
+    pub group: String,
+    pub markers: Vec<Option<FootMarkers>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FootMarkers {
+    /// 片段一轮中左、右脚着地的归一化时刻，右脚可以在下一轮才出现。
+    pub left: f32,
+    pub right: f32,
+}
+
+impl DirectionAxis {
+    pub(super) fn angle(&self, member: usize) -> f64 {
+        Self::normalize(self.degrees[member])
+    }
+
+    pub(super) fn normalize(degrees: f32) -> f64 {
+        // 极小负角取余可能舍入为 360，必须和正零落在同一个位置。
+        f64::from(degrees).rem_euclid(360.) % 360.
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -222,6 +265,56 @@ pub enum ConditionTest {
     Triggered,
 }
 
+impl BlendSpace {
+    fn validate(&self, rule: &StateGroup, parameters: &HashMap<&str, Value>) -> Result<(), String> {
+        let name = &rule.name;
+        let count = rule.members.len();
+        for id in std::iter::once(&self.parameter).chain(self.direction.iter().map(|axis| &axis.parameter)) {
+            if !matches!(parameters.get(id.as_str()), Some(Value::Float(_))) {
+                return Err(format!("混合空间 {name} 需要浮点参数 {id}"));
+            }
+        }
+        if count < 2 || self.thresholds.len() != count || self.thresholds.iter().any(|x| !x.is_finite()) {
+            return Err(format!("混合空间 {name} 至少需要两个成员，每个成员须有一个有限阈值"));
+        }
+        if rule.members.iter().any(|member| member.blend != GroupBlend::Blend) {
+            return Err(format!("混合空间 {name} 只允许权重混合，不能使用加法成员"));
+        }
+        if let Some(axis) = &self.direction {
+            if axis.parameter == self.parameter {
+                return Err(format!("二维混合空间 {name} 的速度和方向须使用不同参数"));
+            }
+            if axis.degrees.len() != count || axis.degrees.iter().any(|x| !x.is_finite())
+                || self.thresholds.iter().any(|x| *x < 0.) {
+                return Err(format!("二维混合空间 {name} 每个成员须有非负速度和有限方向角"));
+            }
+        }
+        // 正负零是同一点。静止没有朝向，移动时允许同速不同向，±180° 等价。
+        let mut points = HashSet::with_capacity(count);
+        for (i, &speed) in self.thresholds.iter().enumerate() {
+            let angle = self.direction.as_ref().filter(|_| speed != 0.).map_or(0., |axis| axis.angle(i));
+            if !points.insert(((speed + 0.).to_bits(), (angle + 0.).to_bits())) {
+                return Err(if self.direction.is_some() {
+                    format!("二维混合空间 {name} 的速度方向采样点重复，零速只能有一个样本")
+                } else { format!("一维混合空间 {name} 的阈值不能重复") });
+            }
+        }
+        if let Some(sync) = &self.sync {
+            if sync.group.trim().is_empty() || sync.markers.len() != count || sync.markers.iter().all(Option::is_none) {
+                return Err(format!("混合空间 {name} 需要同步组名、与成员一一对应的标记和至少一对落脚点"));
+            }
+            for (member, markers) in rule.members.iter().zip(&sync.markers) {
+                let Some(feet) = markers else { continue; };
+                if !member.looping || !(0.0..1.0).contains(&feet.left) || !(0.0..1.0).contains(&feet.right)
+                    || feet.left == feet.right {
+                    return Err(format!("同步成员 {} 必须循环，左右落脚点须在 [0,1) 内且不能相同", member.state));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl ControllerDefinition {
     /// 新文档从真正的空状态机开始；首个状态和入口都由作者显式创建。
     pub fn empty() -> Self {
@@ -298,21 +391,7 @@ impl ControllerDefinition {
                 return Err(format!("状态组身份、名称或成员无效：{}", group.id));
             }
             if let Some(space) = &group.blend_space {
-                if !matches!(parameters.get(space.parameter.as_str()), Some(Value::Float(_))) {
-                    return Err(format!("一维混合空间 {} 需要浮点参数 {}", group.name, space.parameter));
-                }
-                if group.members.len() < 2 || space.thresholds.len() != group.members.len()
-                    || space.thresholds.iter().any(|x| !x.is_finite()) {
-                    return Err(format!("一维混合空间 {} 至少需要两个成员，每个成员须有一个有限阈值", group.name));
-                }
-                let mut sorted = space.thresholds.clone();
-                sorted.sort_unstable_by(f32::total_cmp);
-                if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
-                    return Err(format!("一维混合空间 {} 的阈值不能重复", group.name));
-                }
-                if group.members.iter().any(|member| member.blend != GroupBlend::Blend) {
-                    return Err(format!("一维混合空间 {} 只允许权重混合，不能使用加法成员", group.name));
-                }
+                space.validate(group, &parameters)?;
             }
             let mut members = HashSet::new();
             for member in &group.members {

@@ -214,8 +214,12 @@ pub(super) fn compute(
         }
     }
     let mixing = mixing::assemble(&mut graph, &compiled, &rig, masks, &handles, &mut states, &mut durations)?;
+    let direct = compiled.source.layers.iter().zip(&states).flat_map(|(layer, nodes)| {
+        // 主体单播始终使用完整姿势。动作层的零权重状态仍可被规则引用，但直接播放不会写入。
+        layer.states.iter().zip(nodes).map(move |(state, node)| (node, layer.kind.is_primary() || state.mask.weight() != 0))
+    });
     let (clips, driven) = channels::complete(
-        &mut graph, &states, &mixing, &handles, candidates, rig.skeleton(), previous, base.as_ref(), base_nodes,
+        &mut graph, direct, &mixing, &handles, candidates, rig.skeleton(), previous, base.as_ref(), base_nodes,
     );
     Ok(Computed {
         driven,

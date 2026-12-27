@@ -27,8 +27,8 @@ pub(super) fn additive_sources(compiled: &Compiled) -> HashSet<ClipRef> {
         .collect()
 }
 
-pub(super) fn complete(
-    graph: &mut AnimationGraph, states: &[Vec<Nodes>], mixing: &mixing::Mixing,
+pub(super) fn complete<'a>(
+    graph: &mut AnimationGraph, direct: impl Iterator<Item = (&'a Nodes, bool)>, mixing: &mixing::Mixing,
     handles: &HashMap<ClipRef, (Handle<AnimationClip>, f32)>,
     candidates: Vec<(SourceClip, DrivenFields, bool, Option<AnimationClip>)>,
     target: Option<&Skeleton>, previous: Option<&DrivenFields>, base: Option<&BaseGraphClips>, base_nodes: usize,
@@ -55,15 +55,15 @@ pub(super) fn complete(
         if contributes && !usage.masks.contains(&node.mask) { usage.masks.push(node.mask); }
         if additive { usage.additive.push(index); } else { usage.normal.push(index); }
     };
-    for state in states.iter().flatten() {
-        if let Some(index) = state.normal { visit(index, true, false); }
+    for (state, contributes) in direct {
+        if let Some(index) = state.normal { visit(index, contributes, false); }
         // 上下身备用节点只用于拆分主体。不能把上身动作的备用下身节点当成实际驱动范围。
         for index in [state.upper, state.lower].into_iter().flatten() { visit(index, false, false); }
     }
     for point in mixing.defaults.values().flatten().flat_map(|region| region.iter()) {
         visit(point.sample.node, point.sample.weight != 0., point.additive);
     }
-    // 固定规则的零权重成员已由 mixing::assemble 排除。一维空间按阈值插值，静态权重为零也能独占该区域。
+    // 固定规则已排除零权重项。参数组按每个区域的速度和方向邻点求值，静态权重为零也能独占该区域。
     for point in mixing.rules.iter().flat_map(|rule| &rule.regions).flat_map(|region| region.iter()) {
         visit(point.sample.node, true, point.additive);
     }

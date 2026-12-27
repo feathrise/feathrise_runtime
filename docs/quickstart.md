@@ -138,6 +138,23 @@ wearables::WearablesPlugin::install(&mut app); // 需要换装时安装。
 
 控制器准备外部 GLB 动作时会读取目标文件保存的人形映射。自建动画图也可使用 `feathrise_character::animation_retarget`。原先调用 `detect_anim_root_name` 和 `retarget_clip` 的工程改用 `adapt_clip(clip, source, target, rig.targets(), false)`。从来源 GLB 的场景资产调用 `Skeleton::from_asset` 取得 `source`。用 `character_animation::ControllerRig::try_capture` 捕获当前播放器，从 `rig.skeleton()` 取得目标静置快照 `target`，由 `rig.targets()` 提供实际路径和 `AnimationTargetId`。同文件动作保留原变换。跨骨架适配只转移原地旋转，使用目标自身的骨长。找不到唯一目标或缺少必要部位时返回错误，调用方应保留上一份可用的图。
 
+##### 速度、方向和落脚同步
+
+在控制器定义中为二维混合规则设置两个不同的浮点参数 ID。速度采样值非负，每档可用多个方向，零速最多一个待机点。角度相对角色朝向，正前方为 0°，向右为正，−22.5° 与 337.5° 等价。先让规则成员同时播放，例如用 `ControllerInputs::set_next` 指定主体状态，再用 `set_overlays` 传入其余成员的层与状态 ID。在绑定实体的 `ControllerInputs` 上按实际参数 ID 更新输入。
+
+```rust
+use feathrise_character::character_animation::ControllerInputs;
+
+fn update_movement(inputs: &mut ControllerInputs, speed: f32, heading_degrees: f32) {
+    inputs.set_float("speed", speed);
+    inputs.set_float("heading", heading_degrees);
+}
+```
+
+一维和二维空间都可设置 `FootSync`。同一角色内，同组的循环动作按 `FootMarkers` 对齐。把左右落地时刻各除以片段时长，得到两个互异的 `[0, 1)` 相位。标记按成员顺序排列，留为 `None` 的动作独立计时。控制器求值后读取 `ControllerStatus::blend_samples`，按 `rule`、`region`、`member` 区分本帧实际写入的非零 `weight`。同一动作在不同区域的权重应分开看。`direction_degrees` 是输入角度，`support_phase` 为同步相位，0 表示左脚落地，0.5 表示右脚落地。控制器换代后，按新采用的定义重新匹配下标。
+
+原有一维 JSON 仍使用 `parameter` 和 `thresholds`，可省略 `direction` 和 `sync`。`BlendSpace1D` 保留为 `BlendSpace` 的类型别名。原先仅写两个字段的 Rust 结构体字面量须补上 `..Default::default()` 或显式填写这两个可选字段。
+
 ### 生成网格和检查蒙皮属性
 
 当前源码可用 `use feathrise_runtime::mesh;` 导入网格工具，无需注册场景插件。直接接入子包时，几何校验、面角展开和蒙皮检查只需 `feathrise_mesh_core`。需要生成 Bevy `Mesh` 时使用 `feathrise_mesh`，它也导出同一套基础接口。使用发行版时，请先确认所用版本提供相应模块或子包。处理 GLB 时，工程需自行加载文件，从 `Assets<Mesh>` 取得网格，并按需装配材质、骨架和场景实例。
