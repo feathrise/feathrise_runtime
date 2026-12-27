@@ -1,4 +1,7 @@
 //! 编辑器试播、适配粘贴、SDK 播放与 RPG 预检共用的骨架快照、映射、覆盖检查和采样。
+pub mod contact;
+#[cfg(test)]
+mod contact_tests;
 mod coverage;
 mod mapping;
 mod motion;
