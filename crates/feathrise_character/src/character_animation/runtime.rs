@@ -274,6 +274,7 @@ impl Plugin for AnimationControllerPlugin {
     fn build(&self, app: &mut App) {
         feathrise_scene_content::gltf_source::install_gltf_source_identity(app);
         notifications::install(app);
+        super::install_pose(app);
         app.init_asset::<ControllerAsset>()
             .init_asset_loader::<Loader>()
             .init_resource::<Preparation>()
@@ -314,11 +315,33 @@ struct GraphKey {
     revision: u64,
     rig: Arc<Rig>,
     base: Option<(AssetId<AnimationGraph>, u64)>,
+    published_base: bool,
     sources: Vec<(AssetId<Gltf>, u64)>,
+}
+
+impl GraphKey {
+    /// 程序化基图可没有槽表。同一基图的有表和无表版本不能相互命中，迟到时重新核对实际播放器。
+    fn matches_base(&self, slots: Option<&BaseGraphClips>) -> bool {
+        let Some((id, _)) = self.base else { return true; };
+        match slots {
+            Some(slots) => self.published_base && slots.graph.id() == id && Arc::ptr_eq(&slots.rig, &self.rig),
+            None => !self.published_base,
+        }
+    }
+}
+
+/// 实际路径或部位与技能槽表不符时，该发布代次不可用。仅在绑定、修订或槽表改变后再捕获。
+struct RejectedRig {
+    player: Entity,
+    revision: u64,
+    base: Option<(AssetId<AnimationGraph>, u64)>,
+    slots: Weak<Rig>,
+    published: bevy::ecs::change_detection::Tick,
 }
 
 #[derive(Component, Default)]
 struct Pending {
+    rejected_rig: Option<RejectedRig>,
     key: Option<GraphKey>,
     player: Option<Entity>,
     sources: HashMap<String, Handle<Gltf>>,
@@ -395,6 +418,7 @@ fn poll_preparation(
     controllers: Res<Assets<ControllerAsset>>,
     requests: Query<(&ControllerBinding, &Pending)>,
     snapshots: Query<RigNode<'_>, With<AnimationPlayer>>,
+    published: Query<&BaseGraphClips>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
     mut clips: ResMut<Assets<AnimationClip>>,
 ) {
@@ -444,6 +468,7 @@ fn poll_preparation(
             || !requests.iter().any(|(binding, pending)| {
                 pending.key.as_ref() == Some(&key)
                     && pending.player == Some(binding.player)
+                    && key.matches_base(published.get(binding.player).ok())
                     && Rig::snapshot(binding.player, &snapshots).is_ok_and(|current| key.rig.matches_snapshot(current))
                     && binding.base_graph.as_ref().map(Handle::id) == key.base.map(|(id, _)| id)
                     && controllers
@@ -477,7 +502,7 @@ fn release_players(
     mut commands: Commands,
     bindings: Query<&ControllerBinding>,
     cinematic: Query<(), With<CinematicAnimationOwner>>,
-    states: Query<(Entity, Option<&ControllerBinding>, Option<&Active>), With<ControllerStatus>>,
+    states: Query<(Entity, Option<&ControllerBinding>, Option<&Active>, Option<&super::PoseRig>), With<ControllerStatus>>,
     mut players: Query<RigOwners<'_>>,
 ) {
     for (rig, owner, mut player, graph) in &mut players {
@@ -500,7 +525,7 @@ fn release_players(
         }
         commands.entity(rig).remove::<PlaybackOwner>();
     }
-    for (entity, binding, active) in &states {
+    for (entity, binding, active, pose) in &states {
         if binding.is_none() {
             commands
                 .entity(entity)
@@ -513,6 +538,11 @@ fn release_players(
                 .entity(entity)
                 .remove::<Active>()
                 .insert(ControllerStatus::default());
+        } else {
+            continue;
+        }
+        if pose.is_some_and(|rig| rig.managed.is_some()) {
+            commands.entity(entity).remove::<super::PoseRig>();
         }
     }
 }
@@ -547,11 +577,26 @@ fn prepare_actors(
         &mut AnimationPlayer,
         Option<&AnimationGraphHandle>,
         Option<&PlaybackOwner>,
-        Option<&BaseGraphClips>,
     ), Without<WaitingForTargets>>,
+    published: Query<Ref<BaseGraphClips>>,
     rigs: Query<RigNode<'_>>,
+    mut poses: super::pose::Bindings,
 ) {
+    poses.refresh();
     for (entity, binding, mut status, mut pending, active, action, cinematic) in &mut actors {
+        // 同一实体的模型热换也会改变骨架。只比对冻结身份，候选变化后才重采集整条子树。
+        let current = match Rig::snapshot(binding.player, &rigs) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                if status.error.as_deref() != Some(error) { status.error = Some(error.to_owned()); }
+                continue;
+            }
+        };
+        // 只检查已经采用的骨架。等候新图时也要响应外层实例换代、迟到布局和重挂父级。
+        let same_target = active.is_some_and(|a| a.player == binding.player && a.key.rig.matches_snapshot(current));
+        if same_target {
+            poses.adopt(&mut commands, entity, binding.player, current);
+        }
         if let Some(error) = preparation.load_errors.get(&binding.controller.id()) {
             if status.error.as_deref() != Some(error) {
                 status.error = Some(error.clone());
@@ -573,19 +618,29 @@ fn prepare_actors(
         } else {
             (None, None)
         };
-        // 同一实体的模型热换也会改变骨架。只比对冻结身份，候选变化后才重采集整条子树。
-        let current = match Rig::snapshot(binding.player, &rigs) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                if status.error.as_deref() != Some(error) { status.error = Some(error.to_owned()); }
+        let publication = base.and_then(|_| published.get(binding.player).ok());
+        let base_clips = publication.as_deref();
+        let published_base = base_clips.is_some();
+        if base_clips.is_some_and(|slots| Some(slots.graph.id()) != base.map(|(id, _)| id)
+            || !slots.rig.matches_snapshot(current)) {
+            pending.rejected_rig = None;
+            continue; // 新基图已发布、旧控制器仍在冻结窗口，不能把两代节点拼起来。
+        }
+        if let Some(failed) = &pending.rejected_rig {
+            if failed.player == binding.player && failed.revision == asset.revision && failed.base == base
+                && publication.as_ref().is_some_and(|slots| slots.last_changed() == failed.published
+                    && std::ptr::eq(failed.slots.as_ptr(), Arc::as_ptr(&slots.rig)))
+            {
                 continue;
             }
-        };
+            pending.rejected_rig = None;
+        }
         let rig_changed = pending.key.as_ref().is_some_and(|key| !key.rig.matches_snapshot(current));
         if !rig_changed && active.is_some_and(|active| {
             active.player == binding.player
                 && active.key.revision == asset.revision
                 && active.key.base == base
+                && active.key.matches_base(base_clips)
                 && pending.observed_epoch == preparation.epoch
                 && pending.key.as_ref() == Some(&active.key)
         }) {
@@ -595,7 +650,7 @@ fn prepare_actors(
         if cinematic || action.is_some_and(|action| !action.allow_adoption) {
             continue;
         }
-        let Ok((mut player, graph, owner, base_clips)) = players.get_mut(binding.player) else {
+        let Ok((mut player, graph, owner)) = players.get_mut(binding.player) else {
             continue;
         };
         if owner.is_some_and(|owner| owner.entity != entity) {
@@ -606,7 +661,7 @@ fn prepare_actors(
             || pending
                 .key
                 .as_ref()
-                .is_none_or(|key| key.revision != asset.revision || key.base != base)
+                .is_none_or(|key| key.revision != asset.revision || key.base != base || !key.matches_base(base_clips))
         {
             if preparation.task.is_some() {
                 continue; // 只有一个剪辑复制/重映射工作槽，稳定播放不中断。
@@ -618,6 +673,18 @@ fn prepare_actors(
                 }
                 continue;
             };
+            // 首次捕获核对完整路径与指派后共享同一份快照。等加载和后台结果时只查身份。
+            let rig = if let Some(slots) = &publication {
+                if *slots.rig != rig {
+                    pending.rejected_rig = Some(RejectedRig {
+                        player: binding.player, revision: asset.revision, base,
+                        slots: Arc::downgrade(&slots.rig), published: slots.last_changed(),
+                    });
+                    status.error = Some("当前骨骼路径或部位与已发布技能图不匹配，请重新装配技能图".into());
+                    continue;
+                }
+                Arc::clone(&slots.rig)
+            } else { Arc::new(rig) };
             pending.player = Some(binding.player);
             pending.sources = asset
                 .references
@@ -626,9 +693,10 @@ fn prepare_actors(
                 .collect();
             pending.key = Some(GraphKey {
                 previous: previous_fields(active, binding.player, &rig),
+                published_base,
                 revision: asset.revision,
                 base,
-                rig: Arc::new(rig),
+                rig,
                 sources: preparation.source_key(&pending.sources),
             });
             pending.invalid = None;
@@ -695,12 +763,7 @@ fn prepare_actors(
                     let compiled = Arc::clone(&asset.compiled);
                     let preview_overlays = asset.preview_overlays;
                     // 同一播放器上的技能与控制器会交替取样。只接入当前基图及同一代真实骨架的冻结输入。
-                    let base_graph = base_graph.map(|graph| {
-                        let clips = base_clips.filter(|clips| {
-                            Some(clips.graph.id()) == key.base.map(|(id, _)| id) && clips.rig == rig
-                        });
-                        (graph.clone(), clips.cloned())
-                    });
+                    let base_graph = base_graph.map(|graph| (graph.clone(), base_clips.cloned()));
                     preparation.task = Some((
                         key,
                         AsyncComputeTaskPool::get().spawn(async move {
@@ -740,6 +803,9 @@ fn prepare_actors(
                 fallback,
             },
         ));
+        if !same_target {
+            poses.adopt(&mut commands, entity, binding.player, key.rig.skeleton());
+        }
         commands.entity(entity).insert(play);
         status.owner = Some(binding.player);
         status.base = key.base.map(|(id, _)| id);
@@ -850,6 +916,7 @@ type ActorPlayback<'a> = (
     &'a mut ControllerInputs,
     &'a mut ControllerStatus,
     Option<&'a ControllerAction>,
+    Option<&'a mut super::PoseRig>,
 );
 
 fn play_controllers(
@@ -862,14 +929,23 @@ fn play_controllers(
     mut players: Query<(&mut AnimationPlayer, &mut AnimationGraphHandle)>,
     mut notifications: MessageWriter<AnimationEventNotification>,
 ) {
-    for (actor, binding, mut active, mut inputs, mut status, action) in &mut actors {
+    for (actor, binding, mut active, mut inputs, mut status, action, mut pose) in &mut actors {
         if active.player != binding.player {
             continue;
         }
         if inputs.uses_preview_clock()
             && controllers.get(&binding.controller).is_none_or(|asset| asset.revision != active.key.revision)
         {
-            // 作者输入等本次修订采用后再求值，避免刚编辑的条件和混合被旧规则抢先执行。
+            // 旧图的节点仍由 Bevy 在原时刻取样。Restore 已撤下次级修正，本帧按零步长重放，
+            // 保留上次烘焙判定，不消费新稿的单步、触发器或重启请求。
+            if players.get(active.player).is_ok_and(|(_, graph)| graph.0 == active.prepared.graph)
+                && graphs.contains(&active.prepared.graph)
+                && let Some(mut rig) = pose.filter(|rig| rig.managed == Some(active.player))
+            {
+                rig.sampled = Some(0.);
+                // 等稿间仅外层实例换代也会新建姿势组件。previous 只含原图已送入播放器的非零节点。
+                rig.baked = active.output.previous.iter().any(|node| active.prepared.baked.contains(node));
+            }
             continue;
         }
         let Ok((mut player, mut graph)) = players.get_mut(active.player) else {
@@ -895,6 +971,7 @@ fn play_controllers(
         if inputs.uses_preview_clock() && *preview_restart != inputs.preview_restart() {
             for clock in clocks.iter_mut() { clock.restore(NO_STATE, 0.); }
             *preview_restart = inputs.preview_restart();
+            if let Some(rig) = pose.as_deref_mut().filter(|rig| rig.managed == Some(binding.player)) { rig.reset(); }
         }
         // 停止即移除当前层的姿势，即使整体时钟已停也要立即清空；其他时钟保持原进度。
         for (index, clock) in clocks.iter_mut().enumerate() {
@@ -1039,6 +1116,11 @@ fn play_controllers(
         }
         status.publish_mixing_rules(&prepared.compiled.authored);
         events.publish(actor, binding.player, prepared, members, action_clock, output, delta.is_some(), &mut notifications);
+        if let Some(mut rig) = pose.filter(|rig| rig.managed == Some(binding.player)) {
+            // apply 会清空取样队列。负权重 Add 同样贡献姿势，不能再对该片段运行一次文件约束。
+            rig.sampled = Some(delta.unwrap_or(0.));
+            rig.baked = output.has_baked(&prepared.baked);
+        }
         output.apply(&mut player);
     }
 }
@@ -1357,6 +1439,10 @@ impl NodeOutput {
             self.next.push((node, time, weight));
         }
     }
+    fn has_baked(&self, baked: &HashSet<AnimationNodeIndex>) -> bool {
+        !baked.is_empty() && self.next.iter().any(|(node, _, weight)| *weight != 0. && baked.contains(node))
+    }
+
     fn apply(&mut self, player: &mut AnimationPlayer) {
         self.regional_action.clear();
         for node in self.previous.drain(..) {
@@ -1475,7 +1561,7 @@ mod tests {
             Arc::new(computed.publish(&mut graphs, &mut world.resource_mut::<Assets<AnimationClip>>()))
         });
         world.entity_mut(player).insert(AnimationGraphHandle(prepared.graph.clone()));
-        let key = GraphKey { previous: None, revision: asset.revision, rig, base: None, sources: Vec::new() };
+        let key = GraphKey { previous: None, published_base: false, revision: asset.revision, rig, base: None, sources: Vec::new() };
         let controller = world.resource_mut::<Assets<ControllerAsset>>().add(asset);
         let mut active = Active::new(player, key, prepared, None);
         let status = ControllerStatus { layers: active.layer_status(), ..default() };
@@ -1843,8 +1929,8 @@ mod tests {
             }).collect()).collect();
             let durations = compiled.source.layers.iter().map(|layer| layer.states.iter().map(|_| 1.).collect()).collect();
             let graph = world.resource_mut::<Assets<AnimationGraph>>().add(graph);
-            let prepared = Arc::new(Prepared { driven: default(), compiled, graph, states, durations, mixing: default(), events: default() });
-            let key = GraphKey { previous: None, revision: asset.revision, rig: Arc::clone(&rig), base: None, sources: Vec::new() };
+            let prepared = Arc::new(Prepared { baked: default(), driven: default(), compiled, graph, states, durations, mixing: default(), events: default() });
+            let key = GraphKey { previous: None, published_base: false, revision: asset.revision, rig: Arc::clone(&rig), base: None, sources: Vec::new() };
             let controller = world.resource_mut::<Assets<ControllerAsset>>().add(asset);
             (controller, Active::new(player, key, prepared, previous))
         };

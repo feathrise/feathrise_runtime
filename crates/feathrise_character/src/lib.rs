@@ -5,4 +5,4 @@ pub mod character_animation;
 pub mod wearables;
 
 // GLB 加载器与角色运行端必须识别同一组组件和事件类型，定义仍由共享内容库持有。
-pub use feathrise_scene_content::{animation_events, humanoid, sockets, stride, two_bone};
+pub use feathrise_scene_content::{animation_events, humanoid, rig, sockets, stride, two_bone};

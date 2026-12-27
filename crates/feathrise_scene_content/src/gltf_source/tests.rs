@@ -54,7 +54,7 @@ fn scene_and_independent_host_install_identity_once_in_both_orders() {
     }
 }
 
-fn fixture(external: bool) -> (Vec<u8>, Vec<u8>) {
+fn fixture(external: bool, configure: impl FnOnce(&mut serde_json::Value)) -> (Vec<u8>, Vec<u8>) {
     let positions = [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         .into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
     let mut binary = positions.clone();
@@ -104,6 +104,7 @@ fn fixture(external: bool) -> (Vec<u8>, Vec<u8>) {
             "type":"VEC3","min":[0,0,0],"max":[1,1,0]}));
         doc["meshes"][1]["primitives"][0]["attributes"]["POSITION"] = json!(6);
     }
+    configure(&mut doc);
     let mut json = serde_json::to_vec(&doc).unwrap();
     json.resize(json.len().next_multiple_of(4), b' ');
     let mut glb = b"glTF".to_vec();
@@ -119,8 +120,14 @@ fn fixture(external: bool) -> (Vec<u8>, Vec<u8>) {
 }
 
 fn load_fixture(external: bool, scene_host: bool) -> (App, Handle<Gltf>) {
+    load_fixture_with(external, scene_host, |_| {})
+}
+
+fn load_fixture_with(
+    external: bool, scene_host: bool, configure: impl FnOnce(&mut serde_json::Value),
+) -> (App, Handle<Gltf>) {
     let files = Dir::default();
-    let (glb, positions) = fixture(external);
+    let (glb, positions) = fixture(external, configure);
     files.insert_asset(Path::new("test.glb"), glb);
     files.insert_asset(Path::new("more.bin"), positions);
     let mut app = App::new();
@@ -147,6 +154,86 @@ fn load_fixture(external: bool, scene_host: bool) -> (App, Handle<Gltf>) {
         std::thread::sleep(Duration::from_millis(1));
     }
     (app, handle)
+}
+
+/// 两个宿主都要覆盖无事件、同名和匿名片段，按源动作身份跳过已经烘焙的约束。
+#[test]
+fn rig_layout_keeps_asset_identity_and_remaps_only_required_nodes() {
+    use crate::rig::{JointProjection, RigLayout, RigSource};
+    let (app, handle) = load_fixture_with(false, true, |doc| {
+        doc["nodes"][1]["extras"] = json!({});
+        doc["nodes"][1]["scale"] = json!([1,1,1]);
+        doc["nodes"][1]["children"] = json!([2,6]);
+        doc["nodes"][2]["extras"]["feathriseJointLimit"] =
+            json!({"order":"XYZ","min":[-30,-60,-10],"max":[30,60,10]});
+        doc["nodes"].as_array_mut().unwrap().push(json!({"name":"视线目标","translation":[1,1,0]}));
+        doc["extras"]["feathriseRig"] = json!({"controllers": [], "constraints": [
+            {"node":2,"target":6,"weight":0.,"enabled":true,"kind":{"type":"aim","axis":[1,0,0]}}
+        ]});
+    });
+    let gltf = app.world().resource::<Assets<Gltf>>().get(&handle).unwrap();
+    let scenes = app.world().resource::<Assets<WorldAsset>>();
+    assert!(RigSource::from_asset(scenes.get(&gltf.scenes[0]).unwrap()).is_none());
+    let asset = scenes.get(&gltf.scenes[1]).unwrap();
+    let source = RigSource::from_asset(asset).unwrap();
+    assert_eq!(source.defaults[0].weight, 0.);
+    for _ in 0..2 {
+        let copy = asset.clone_with(app.world().resource::<AppTypeRegistry>()).unwrap();
+        let layout = copy.world.iter_entities().find_map(|e| e.get::<RigLayout>()).unwrap();
+        assert!(Arc::ptr_eq(&source.plan, &layout.source.plan));
+        assert_eq!(layout.nodes.len(), 3);
+        for (i, &entity) in source.plan.required().zip(&layout.nodes) {
+            assert_eq!(copy.world.get::<EmbeddedNodeIndex>(entity).unwrap().0, i);
+            assert_eq!(copy.world.get::<JointProjection>(entity).is_some(), i == 2);
+        }
+    }
+}
+
+#[test]
+fn rig_baked_before_event_filter() {
+    for scene_host in [true, false] {
+        let (app, handle) = load_fixture_with(false, scene_host, |doc| {
+            doc["nodes"][1]["extras"] = json!({});
+            doc["nodes"][1]["scale"] = json!([1,1,1]);
+            doc["nodes"][1]["children"] = json!([2, 6, 7]);
+            doc["nodes"].as_array_mut().unwrap().extend([
+                json!({"name":"Hair","translation":[0.,1.,0.]}),
+                json!({"name":"HairGoal","translation":[0.,1.,0.2]}),
+            ]);
+            doc["extras"]["feathriseRig"] = json!({
+                "controllers": [],
+                "constraints": [{"node":6, "target":7, "enabled":true, "weight":1.,
+                    "kind":{"type":"spring", "stiffness":90., "damping":9.}}]
+            });
+            let raw = doc["animations"][0].clone();
+            let mut baked = raw.clone();
+            baked["extras"] = json!({"feathriseRigBaked":true});
+            let mut unnamed = baked.clone();
+            unnamed.as_object_mut().unwrap().remove("name");
+            let mut eventful = baked.clone();
+            eventful["name"] = json!("有事件");
+            eventful["extras"]["feathriseEvents"] = json!([{"name":"进入","start":0.25}]);
+            // 前两段故意同名。后者无 extras，不能让前者的状态泄漏到后者。
+            doc["animations"] = json!([baked, raw, unnamed, eventful]);
+        });
+        let gltf = app.world().resource::<Assets<Gltf>>().get(&handle).unwrap();
+        let scenes = app.world().resource::<Assets<WorldAsset>>();
+        let asset = scenes.get(gltf.default_scene.as_ref().unwrap()).unwrap();
+        let pose = EmbeddedSceneRestPose::from_asset(asset).unwrap();
+        for i in [1, 2, 6, 7] { assert!(pose.source_node(i).is_some()); }
+        let source = crate::rig::RigSource::from_asset(asset).unwrap();
+        assert!(source.plan.has_secondary());
+        let baked = EmbeddedBakedRigClips::from_asset(asset).unwrap();
+        assert_eq!([0, 1, 2, 3, 4].map(|i| baked.contains(i)), [true, false, true, true, false]);
+        let is_baked = |clip| EmbeddedBakedRigClips::is_baked(asset, gltf, clip);
+        assert_eq!([0, 1, 2, 3].map(|i| is_baked(&gltf.animations[i])), [true, false, true, true]);
+        assert!(!is_baked(&gltf.named_animations["动作"]), "同名回退取实际的后一段");
+        assert!(is_baked(&gltf.named_animations["有事件"]));
+        assert!(!is_baked(&Handle::default()));
+        let events = AnimationEventTracks::from_asset(asset).unwrap();
+        assert!(events.clip("动作").unwrap().is_none());
+        assert_eq!(events.clip("有事件").unwrap().unwrap()[0].name, "进入");
+    }
 }
 
 #[test]

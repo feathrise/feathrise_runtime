@@ -29,11 +29,17 @@ pub(in super::super) struct EventNode {
 
 pub(in super::super) type EventNodes = HashMap<AnimationNodeIndex, EventNode>;
 
-pub(super) fn compile(sources: &[SourceClip]) -> HashMap<ClipRef, Arc<Track>> {
+pub(super) struct Metadata {
+    track: Option<Arc<Track>>,
+    baked: bool,
+}
+
+/// 烘焙不依赖事件。共享同一份来源表和节点遍历，无标记且无事件的普通图不增加节点扫描。
+pub(super) fn compile(sources: &[SourceClip]) -> HashMap<ClipRef, Metadata> {
     sources.iter().filter_map(|source| {
-        let markers = source.events.as_ref().filter(|events| !events.is_empty())?;
-        let track = Track::from_validated(source.reference.clone(), source.clip.duration(), markers);
-        Some((source.reference.clone(), Arc::new(track)))
+        let track = source.events.as_ref().filter(|events| !events.is_empty())
+            .map(|markers| Arc::new(Track::from_validated(source.reference.clone(), source.clip.duration(), markers)));
+        (track.is_some() || source.baked).then(|| (source.reference.clone(), Metadata { track, baked: source.baked }))
     }).collect()
 }
 
@@ -101,12 +107,14 @@ impl Track {
 }
 
 pub(super) fn bind(compiled: &Compiled, states: &[Vec<Nodes>], mixing: &mixing::Mixing,
-    tracks: HashMap<ClipRef, Arc<Track>>) -> EventNodes {
+    metadata: HashMap<ClipRef, Metadata>, baked: &mut HashSet<AnimationNodeIndex>) -> EventNodes {
     let mut result = HashMap::new();
-    if tracks.is_empty() { return result; }
+    if metadata.is_empty() { return result; }
     let mut add = |node, source: StateKey, looping| {
         let state = &compiled.source.layers[source.0].states[source.1];
-        if let Some(track) = state.clip.as_ref().and_then(|clip| tracks.get(clip)) {
+        let Some(entry) = state.clip.as_ref().and_then(|clip| metadata.get(clip)) else { return; };
+        if entry.baked { baked.insert(node); }
+        if let Some(track) = &entry.track {
             result.insert(node, EventNode { source, state: Arc::from(state.id.as_str()), looping, track: track.clone() });
         }
     };

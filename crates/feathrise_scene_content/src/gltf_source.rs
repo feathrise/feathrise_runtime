@@ -2,7 +2,7 @@
 
 mod components;
 pub use components::{
-    EmbeddedNodeIndex, EmbeddedNodeRestPose, EmbeddedPrimitive, EmbeddedSceneAnimations,
+    EmbeddedBakedRigClips, EmbeddedNodeIndex, EmbeddedNodeRestPose, EmbeddedPrimitive, EmbeddedSceneAnimations,
     EmbeddedSceneRestPose,
 };
 use components::RestNodeIndex;
@@ -38,6 +38,8 @@ impl Plugin for GltfSourceIdentityPlugin {
             .register_type::<EmbeddedNodeIndex>()
             .register_type::<crate::humanoid::JointRole>()
             .register_type::<Skeleton>()
+            .register_type::<crate::rig::JointProjection>()
+            .register_type::<crate::rig::RigLayout>()
             .register_type::<InvalidSkeleton>()
             .register_type::<crate::wearables::Garment>()
             .register_type::<crate::wearables::InvalidGarment>()
@@ -55,7 +57,9 @@ impl Plugin for GltfSourceIdentityPlugin {
 struct RecordSourceNodes {
     animation_names: Option<Arc<[String]>>,
     events: AnimationEventTracks,
+    baked: EmbeddedBakedRigClips,
     skeleton: Option<Result<Skeleton, String>>,
+    rig: Option<crate::rig::RigSource>,
     single_rotations: single_rotation::SingleRotations,
     rest_nodes: RestNodeIndex,
     sockets: crate::sockets::WeaponPoints<Entity>,
@@ -72,6 +76,10 @@ impl GltfExtensionHandler for RecordSourceNodes {
             self.skeleton = Some(Skeleton::from_gltf(file));
             if let Some(Ok(skeleton)) = &self.skeleton {
                 self.single_rotations = single_rotation::SingleRotations::read(file, skeleton);
+                match crate::rig::RigSource::read(file, skeleton) {
+                    Ok(source) => self.rig = source,
+                    Err(error) => warn!("骨骼约束不可用，保留原动画：{error}"),
+                }
             }
         }
         let glb = context.path().path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("glb"));
@@ -91,6 +99,10 @@ impl GltfExtensionHandler for RecordSourceNodes {
         if let Some(name) = name { Arc::make_mut(&mut self.events.clips).remove(name); } // 与 Bevy 重名时选最后一段一致。
         let Some(raw) = animation.extras() else { return; };
         let Ok(extras) = serde_json::from_str::<serde_json::Value>(raw.get()) else { return; };
+        // 烘焙与名称、事件互相独立。按源片段编号保存，重名、匿名和纯骨架动作也不能二次求解。
+        if extras["feathriseRigBaked"] == true {
+            Arc::make_mut(&mut self.baked.0).insert(animation.index());
+        }
         let Some(name) = name.filter(|_| extras.get(animation_events::EVENT_KEY).is_some()) else { return; };
         if let Some(seconds) = extras["feathrise_duration"].as_f64().map(|value| value as f32)
             && seconds.is_finite() && seconds > clip.duration()
@@ -114,6 +126,13 @@ impl GltfExtensionHandler for RecordSourceNodes {
         if let Some(raw) = node.extras()
             && let Ok(extras) = serde_json::from_str(raw.get())
         {
+            if let Some(Ok(skeleton)) = &self.skeleton
+                && let Some(limit) = crate::rig::JointProjection::read(
+                    &extras, skeleton.local()[node.index()].rotation,
+                )
+            {
+                entity.insert(limit);
+            }
             match crate::humanoid::explicit(&extras) {
                 Ok(Some(role)) => { entity.insert(crate::humanoid::JointRole(role.to_owned())); }
                 Ok(None) => {}
@@ -141,7 +160,17 @@ impl GltfExtensionHandler for RecordSourceNodes {
         }
         // 纯骨架文件也可能是动作来源，事件不依赖是否具有可见模型。
         if !self.events.clips.is_empty() { root.insert(self.events.clone()); }
+        if !self.baked.0.is_empty() { root.insert(self.baked.clone()); }
         if let Some(source) = &self.skeleton { root.insert(SourceSkeleton(source.clone())); }
+        if let Some(source) = &self.rig {
+            // 场景外、重名索引或缺失的辅助骨不能被假实体补齐。实例复制时由 Bevy 统一重映射。
+            let nodes = source.plan.required().map(|i| self.rest_nodes.unique(i)).collect::<Option<Vec<_>>>();
+            if let Some(nodes) = nodes {
+                root.insert(crate::rig::RigLayout { source: source.clone(), nodes });
+            } else {
+                warn!("当前场景缺少约束依赖，保留原动画");
+            }
+        }
         // 同文件各场景有自己的源实体表。直接读源组件使变换与形态和实际加载结果一致。
         root.insert(std::mem::take(&mut self.rest_nodes));
     }

@@ -5,6 +5,8 @@ mod evaluate;
 mod messages;
 mod playback;
 mod prepare;
+mod pose;
+pub use pose::{PoseInput, PoseRig, PoseStep, PoseTarget, PoseWrites, WorkingPose, install_pose};
 mod rig_player;
 mod runtime;
 

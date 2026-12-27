@@ -22,6 +22,7 @@ pub(super) use rig::{ControllerRigNode as RigNode, Rig};
 use rig::install_masks;
 
 pub(super) struct SourceClip {
+    baked: bool,
     reference: ClipRef,
     events: Option<Arc<[super::AnimationEventMarker]>>,
     handle: Handle<AnimationClip>,
@@ -72,16 +73,17 @@ pub(super) fn capture_sources(
         let Some(clip) = clips.get(handle) else {
             return Ok(None);
         };
-        let (events, skeleton) = if let (Some(worlds), Some(scene)) = (worlds, gltf.default_scene.as_ref().or(gltf.scenes.first())) {
+        let (events, skeleton, baked) = if let (Some(worlds), Some(scene)) = (worlds, gltf.default_scene.as_ref().or(gltf.scenes.first())) {
             let Some(scene) = worlds.get(scene) else { return Ok(None); };
             let events = super::AnimationEventTracks::from_asset(scene)
                 .map(|tracks| tracks.clip(&reference.name)).transpose()
                 .map_err(|error| format!("{} 的动作 {}：{error}", reference.path, reference.name))?.flatten();
             let skeleton = Skeleton::from_asset(scene)
                 .map_err(|error| format!("{} 的动作 {}：{error}", reference.path, reference.name))?;
-            (events, Some(skeleton.clone()))
-        } else { (None, None) };
-        ready.push((reference, handle, skeleton, clip, events));
+            let baked = feathrise_scene_content::gltf_source::EmbeddedBakedRigClips::is_baked(scene, gltf, handle);
+            (events, Some(skeleton.clone()), baked)
+        } else { (None, None, false) };
+        ready.push((reference, handle, skeleton, clip, events, baked));
     }
     // 同一模型的循环共享一次静置骨链快照。外部动作不读取来源腿长，避免按其他角色的比例校准。
     let legs = model.and_then(|(path, rig)| {
@@ -91,7 +93,8 @@ pub(super) fn capture_sources(
     Ok(Some(
         ready
             .into_iter()
-            .map(|(reference, handle, skeleton, clip, events)| SourceClip {
+            .map(|(reference, handle, skeleton, clip, events, baked)| SourceClip {
+                baked,
                 reference: reference.clone(),
                 events,
                 handle: handle.clone(),
@@ -105,6 +108,7 @@ pub(super) fn capture_sources(
 }
 
 pub(super) struct Computed {
+    baked: HashSet<AnimationNodeIndex>,
     driven: Arc<DrivenFields>,
     compiled: Arc<Compiled>,
     events: events::EventNodes,
@@ -175,7 +179,7 @@ pub(super) fn compute(
             strides.insert(source.reference.clone(), distance);
         }
     }
-    let event_tracks = events::compile(&sources);
+    let metadata = events::compile(&sources);
     let additive = channels::additive_sources(&compiled);
     let mut handles = HashMap::new();
     let mut candidates = Vec::with_capacity(sources.len());
@@ -214,12 +218,25 @@ pub(super) fn compute(
         }
     }
     let mixing = mixing::assemble(&mut graph, &compiled, &rig, masks, &handles, &mut states, &mut durations)?;
+    // 组图完成后按实际节点冻结。补轨、加法分流会替换句柄，纯原生和空控制器还会在 complete 中提前返回。
+    let mut baked = HashSet::new();
+    if let Some(base) = &base {
+        for (&node, &source) in base.baked.iter() {
+            if graph.graph.node_weight(node).is_some_and(|value| {
+                matches!(&value.node_type, bevy::animation::graph::AnimationNodeType::Clip(h) if h.id() == source)
+            }) {
+                baked.insert(node);
+            }
+        }
+    }
+    let events = events::bind(&compiled, &states, &mixing, metadata, &mut baked);
     let (clips, driven) = channels::complete(
         &mut graph, &states, &mixing, &handles, candidates, rig.skeleton(), previous, base.as_ref(), base_nodes,
     );
     Ok(Computed {
         driven,
-        events: events::bind(&compiled, &states, &mixing, event_tracks),
+        baked,
+        events,
         compiled,
         clips,
         graph,
@@ -230,6 +247,7 @@ pub(super) fn compute(
 }
 
 pub(super) struct Prepared {
+    pub baked: HashSet<AnimationNodeIndex>,
     pub driven: Arc<DrivenFields>,
     pub compiled: Arc<Compiled>,
     pub events: events::EventNodes,
@@ -263,6 +281,7 @@ impl Computed {
                 .expect("预留重定向剪辑句柄仍由采用候选持有");
         }
         Prepared {
+            baked: self.baked,
             driven: self.driven,
             events: self.events,
             graph: graphs.add(self.graph),
@@ -400,6 +419,7 @@ mod tests {
         }
         let mut clips = Assets::<AnimationClip>::default();
         let source = SourceClip {
+            baked: false,
             reference: clip_ref,
             events: None,
             handle: clips.add(clip.clone()),
@@ -412,8 +432,36 @@ mod tests {
     }
 
     #[test]
+    fn native_and_empty_fast_paths_keep_only_their_own_baked_nodes() {
+        let (compiled, rig, mut source, _) = graph_fixture("Model");
+        source.skeleton = rig.skeleton().cloned();
+        source.baked = true;
+        let mut graph = AnimationGraph::new();
+        let node = graph.add_clip(source.handle.clone(), 1., graph.root);
+        let stale = graph.add_clip(Handle::default(), 1., graph.root);
+        let base = BaseGraphClips {
+            graph: Handle::default(), rig: rig.clone(), clips: default(), driven: default(),
+            baked: Arc::new([(stale, source.handle.id())].into()),
+        };
+        let result = compute(compiled, rig.clone(), vec![source], Some((graph.clone(), Some(base))),
+            true, None).unwrap();
+        assert!(result.clips.is_empty(), "同源动作不能因标记而派生副本");
+        assert!(result.baked.contains(&result.states[0][0].normal.unwrap()));
+        assert!(!result.baked.contains(&node), "同句柄的基图节点不能冒领控制器来源标记");
+        assert!(!result.baked.contains(&stale), "同编号已换实际片段");
+        let base = BaseGraphClips {
+            graph: Handle::default(), rig: rig.clone(), clips: default(), driven: default(),
+            baked: Arc::new([(stale, Handle::<AnimationClip>::default().id())].into()),
+        };
+        let empty = Arc::new(Compiled::new(ControllerDefinition::empty()).unwrap());
+        let result = compute(empty, rig, vec![], Some((graph, Some(base))), false, None).unwrap();
+        assert_eq!(result.baked, HashSet::from([stale]));
+    }
+
+    #[test]
     fn complete_graph_registers_remapped_clip_and_complementary_masks() {
-        let (compiled, rig, source, mut clips) = graph_fixture("Library");
+        let (compiled, rig, mut source, mut clips) = graph_fixture("Library");
+        source.baked = true;
         let spine = rig.targets()[0].1;
         let leg = rig.targets()[1].1;
         let root = rig.targets()[2].1;
@@ -421,6 +469,8 @@ mod tests {
         let computed = compute(compiled, rig, vec![source], None, true, None).unwrap();
         let prepared = computed.publish(&mut graphs, &mut clips);
         let graph = graphs.get(&prepared.graph).unwrap();
+        assert!(prepared.baked.contains(&prepared.states[0][0].lower.unwrap()));
+        assert!(prepared.baked.contains(&prepared.states[1][1].normal.unwrap()));
         let lower = &graph[prepared.states[0][0].lower.unwrap()];
         let upper = &graph[prepared.states[1][1].normal.unwrap()];
         assert_ne!(lower.mask & graph.mask_groups[&spine], 0);

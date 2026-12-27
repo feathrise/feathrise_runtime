@@ -31,6 +31,7 @@ pub(super) fn install(app: &mut App) {
         PostUpdate,
         sample
             .after(bevy::animation::animate_targets)
+            .after(crate::character_animation::PoseStep::Commit)
             .before(bevy::transform::TransformSystems::Propagate),
     );
 }

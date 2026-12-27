@@ -8,7 +8,7 @@ pub mod project;
 pub use project::editor_component::{EditorComponentAppExt, EditorAssetPath, EditorPlacementId};
 pub use feathrise_scene::ScenePlacementInstance;
 /// 工程和无地图角色宿主共享控制器、骨架、服装与挂点接口。
-pub use feathrise_character::{character_animation, humanoid, sockets, two_bone, wearables};
+pub use feathrise_character::{character_animation, humanoid, rig, sockets, two_bone, wearables};
 /// 工具可以直接操作作者几何与网格布局，无需注册场景插件。
 pub use feathrise_mesh as mesh;
 /// 角色控制器的真实播放通知，工程可直接用 MessageReader 读取。

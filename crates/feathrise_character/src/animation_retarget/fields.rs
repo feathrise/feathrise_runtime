@@ -116,6 +116,8 @@ impl DrivenFields {
 pub struct BaseGraphClips {
     // 控制器采样会把播放器当前句柄换回派生图。保留装配器实际发布的基图，直至技能冻结结束。
     pub graph: Handle<AnimationGraph>,
+    /// 只有宿主知道独立技能的真实来源。原节点号对应补轨前的基图片段，防止同句柄重载后误认新节点。
+    pub baked: Arc<HashMap<AnimationNodeIndex, AssetId<AnimationClip>>>,
     pub rig: Arc<crate::character_animation::ControllerRig>,
     pub driven: Arc<DrivenFields>,
     pub clips: Arc<HashMap<AssetId<AnimationClip>, Arc<AnimationClip>>>,
