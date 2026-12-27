@@ -30,6 +30,8 @@ mod constants; // 稳定目录、文件名和格式版本。 // 新模式默认�
 pub use collision_lods::*; // 避免编辑器和物理接入各自解释倍率。
 mod display_lods; // Clipmap显示LOD的兼容自动模式、显式作者默认值与纯结构校验。
 pub use display_lods::*; // 编辑器和场景运行时必须共享同一显示范围语义。
+mod mesh_selection;
+pub use mesh_selection::supports_selection_outline;
 mod mesh_lod; // 普通静态网格的通用策略与各后端专用LOD参数分开持久化。
 pub use mesh_lod::{MeshCollisionLodSettings, MeshDisplayLodSettings, MeshLodMode, MeshLodPolicy};
 mod courtyard_presets; // 全局院落组合预设及显式成员原型。

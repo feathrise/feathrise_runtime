@@ -5,7 +5,7 @@ use bevy::{
     asset::{embedded_asset, load_embedded_asset},
     camera::{MainPassResolutionOverride, Viewport},
     core_pipeline::{Core3dSystems, FullscreenShader, core_3d, schedule::Core3d},
-    mesh::{MeshVertexBufferLayoutRef, VertexAttributeValues},
+    mesh::MeshVertexBufferLayoutRef,
     pbr::{PreparedMaterial, RenderMaterialInstances},
     prelude::*,
     render::{
@@ -28,38 +28,8 @@ use bevy::{
     },
 };
 
-/// 仅引用已有网格实体。提取时读取已经传播的世界变换，包括父级非均匀缩放和剪切。
-#[derive(Component, PartialEq)]
-pub struct SelectionOutline {
-    entities: Vec<Entity>,
-    color: LinearRgba,
-}
-
-impl SelectionOutline {
-    pub const DEFAULT_COLOR: LinearRgba = LinearRgba::rgb(1.55, 0.46, 0.014);
-
-    pub fn new(entities: Vec<Entity>) -> Self {
-        debug_assert!(!entities.is_empty());
-        Self { entities, color: Self::DEFAULT_COLOR }
-    }
-
-    /// 线性颜色由作者视口提供，描边宽度和遮罩继续共用。
-    pub fn with_color(mut self, color: LinearRgba) -> Self {
-        self.color = color;
-        self
-    }
-}
-
-/// 遮罩复用静态、不裁切的三角表面，其他材质和变形源继续使用原有选择表现。
-pub fn supports_selection_outline(mesh: &Mesh, material: &StandardMaterial) -> bool {
-    material.alpha_mode == AlphaMode::Opaque
-        && mesh.primitive_topology() == PrimitiveTopology::TriangleList
-        && matches!(
-            mesh.try_attribute(Mesh::ATTRIBUTE_POSITION),
-            Ok(VertexAttributeValues::Float32x3(_))
-        )
-        && !feathrise_scene_content::mesh::has_skin_or_morph_targets(mesh).unwrap_or(true)
-}
+pub use feathrise_scene_content::supports_selection_outline;
+pub use feathrise_scene_core::author_view::SelectionOutline;
 
 #[derive(Component)]
 pub(super) struct OutlineSources(Vec<(AssetId<Mesh>, Mat4, Option<MainEntity>)>);
@@ -88,14 +58,14 @@ fn extract_selection(
             .filter(|_| camera.is_active)
             .and_then(|selection| {
                 let sources = selection
-                    .entities
+                    .entities()
                     .iter()
                     .map(|entity| {
                         let (mesh, transform, visible, height) = meshes.get(*entity).ok()?;
                         visible.get().then(|| (mesh.0.id(), transform.to_matrix(), height.then(|| MainEntity::from(*entity))))
                     })
                     .collect::<Option<Vec<_>>>()?;
-                let color = selection.color;
+                let color = selection.color();
                 Some((OutlineSources(sources), OutlineColor { rgba: Vec4::new(color.red, color.green, color.blue, 1.0) }))
             });
         if let Some(sources) = sources {

@@ -140,7 +140,7 @@ fn begin_batch(world: &mut World, runtime: &mut SubsceneRuntime, revision: u64,
     let root = world.spawn((Name::new("子场景完整隐藏候选"), SubsceneBatch,
         Transform::IDENTITY, Visibility::Hidden, RigidBody::Static, RigidBodyDisabled, TnuaNotPlatform,
         DespawnOnExit(scene))).id();
-    Batch { root, graph, revision, next: 1, contexts: Vec::new(), index: BTreeMap::new(),
+    Batch { root, graph, revision, ground_revision: 0, next: 1, contexts: Vec::new(), index: BTreeMap::new(),
         leases: Vec::new(), cursor: 0, prepared: 0, fall_thresholds: Default::default(), cleanup: Vec::new(), retirement_cursor: 0, cleanup_started: false }
 }
 
@@ -199,7 +199,7 @@ fn create_contexts(world: &mut World, generation: u64, batch: &mut Batch, previo
         *table_mut::<State<ScenePhase>>(world, entity) = State::new(ScenePhase::Active);
         table_mut::<super::super::resources::DynamicSceneRuntimeState>(world, entity).dirty = true;
         batch.index.insert(node.path.clone(), entity);
-        batch.contexts.push(Context { entity, path: node.path.clone(), schedule: if node.terrain.is_some() { schedules::advance_terrain() } else { schedules::advance(world.get_resource::<crate::SceneApplicationHooks>().copied()) },
+        batch.contexts.push(Context { entity, path: node.path.clone(), ground: None, schedule: if node.terrain.is_some() { schedules::advance_terrain() } else { schedules::advance(world.get_resource::<crate::SceneApplicationHooks>().copied()) },
             follow: schedules::follow(), initialized: false, ready: false, failed: false, fall_death_y: None });
         batch.next += 1;
     }
@@ -216,6 +216,20 @@ fn scope(world: &mut World, batch: &Batch, index: usize) {
         instance: Some(batch.contexts[index].entity),
         frame: SceneSourceFrame::from_transform(preview.map_or_else(|| node.world_pose(), |pose| pose.as_transform())),
     };
+}
+
+/// 只复核本帧实际推进的父图地形。批次仍在 driver 手中，按实例本身取值，候选不会撤销活动批次信用。
+fn observe_ground(world: &mut World, context: &mut Context, revision: &mut u64) {
+    if !context.path.instances.is_empty() || context.path.terrain_id.is_none() { return; }
+    let next = world.run_system_cached_with(super::super::terrain_queries::context_surface, context.entity)
+        .expect("实例调度结束后可独占读取已发布的地面");
+    match (context.ground.as_deref_mut(), next) {
+        (None, None) => return,
+        (Some(old), Some(next)) if *old == next => return,
+        (Some(old), Some(next)) => *old = next,
+        (_, next) => context.ground = next.map(Box::new),
+    }
+    *revision = revision.wrapping_add(1);
 }
 
 fn advance(world: &mut World, batch: &mut Batch, available: usize, mut progress: Option<&mut SubsceneRuntimeStatus>) {
@@ -236,6 +250,7 @@ fn advance(world: &mut World, batch: &mut Batch, available: usize, mut progress:
         if !context.initialized { schedules::initialize(world); context.initialized = true; }
         readiness::refresh_surface_gpu_evidence(world, context.entity);
         context.schedule.run(world);
+        observe_ground(world, context, &mut batch.ground_revision);
         refresh_fall(world, context, &batch.graph[index + 1], &mut batch.fall_thresholds);
         let terrain_only = batch.graph[index + 1].terrain.is_some();
         if !terrain_only { super::characters::publish(world, context.entity, &batch.graph[index + 1]); }
@@ -370,9 +385,11 @@ pub(super) fn drive(world: &mut World) {
                             runtime.candidate = Some(begin_batch(world, &mut runtime, revision, update.graph));
                         } else { runtime.transform_update = Some(update); }
                     } else if let Some(batch) = runtime.active.as_mut() {
+                        let mut moved_subscene = false;
                         for _ in 0..32 { // 单个父实例拖动仅改一条相对Transform，后代依靠正式层级传播。
                             let Some(index) = update.poses.pop_front() else { break; };
                             let context = &mut batch.contexts[index - 1];
+                            moved_subscene |= !context.path.instances.is_empty();
                             world.entity_mut(context.entity).insert((update.graph[index].local_pose(),
                                 SceneSourceFrame::from_transform(update.graph[index].world_pose())));
                             if let Some(definition) = &update.graph[index].terrain {
@@ -380,9 +397,15 @@ pub(super) fn drive(world: &mut World) {
                             }
                             *world.resource_mut::<SceneRuntimeScope>() = SceneRuntimeScope { instance: Some(context.entity), frame: SceneSourceFrame::from_transform(update.graph[index].world_pose()) };
                             context.follow.run(world);
+                            observe_ground(world, context, &mut batch.ground_revision);
                             refresh_fall(world, context, &update.graph[index], &mut batch.fall_thresholds);
                             if update.graph[index].terrain.is_none() { super::characters::publish(world, context.entity, &update.graph[index]); }
                             *world.resource_mut::<SceneRuntimeScope>() = SceneRuntimeScope::default();
+                        }
+                        // 后台只排入真实变化。整组姿态可能跨帧，每个变动帧都须撤销旧拾取，
+                        // 不能等末帧发布 applied_revision；父图独立地形不触发子场景通知。
+                        if moved_subscene && let Some(mut active) = world.get_mut::<SubsceneActive>(batch.root) {
+                            active.set_changed();
                         }
                         if update.poses.is_empty() { batch.graph = update.graph; batch.revision = update.revision; runtime.observed_revision = update.revision;
                             status.applied_revision = update.revision; }

@@ -76,6 +76,41 @@ pub struct DynamicClipmapGroundSurface {
     pub(super) authority_requests: AuthorityRequestSink, // 查询只合并至固定六十四页需求槽。
 } // 查询任务由调用者统一single-flight。
 
+impl DynamicClipmapGroundSurface {
+    /// 地表内容与可查询状态共同决定旧点击能否采用。相机环带和缺页进度只属于查询窗口。
+    pub fn matches_content(&self, captured: Option<&ClipmapGroundSnapshot>) -> bool {
+        fn key(snapshot: &ClipmapGroundSnapshot) -> (&SceneId, ([u64; 7], bool)) {
+            (&snapshot.scene_id, snapshot.content_key())
+        }
+        self.snapshot.as_ref().map(key) == captured.map(key)
+    }
+}
+
+/// 快照替换和所属活动批次的失效通知在同一次系统借用内发布，防止分帧复核漏掉已检查过的地形。
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct GroundPublication<'w, 's> {
+    frame: feathrise_scene_core::residency::InstanceFrame<'w>,
+    surface: InstanceResMut<'w, DynamicClipmapGroundSurface>,
+    instances: Query<'w, 's, &'static crate::SubsceneInstance>,
+    batches: Query<'w, 's, &'static mut crate::SubsceneActive>,
+}
+
+impl GroundPublication<'_, '_> {
+    fn publish(&mut self, next: Option<ClipmapGroundSnapshot>) {
+        if let Some(entity) = self.frame.instance()
+            && !self.surface.matches_content(next.as_ref())
+            && let Ok(instance) = self.instances.get(entity)
+            && !instance.path.instances.is_empty()
+            && let Ok(mut active) = self.batches.get_mut(instance.batch)
+        {
+            // 仅推进本 World 的活动批次刻度。候选和父图独立地形不影响子场景，
+            // 也不重新插入组件触发摆放、角色或碰撞的激活观察器。
+            active.set_changed();
+        }
+        self.surface.snapshot = next;
+    }
+}
+
 /// 已采用地表的内容身份；相机换页和环带吸附不会改变它。
 ///
 /// 【功能设计】Mesh 植被已经把世界 Y 冻结进实例变换，因此只能在作者高度、
@@ -114,9 +149,9 @@ pub(crate) struct ClipmapGroundQueryRevision {
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)] // 编辑器落笔必须排在完整地表发布之后。
 pub struct ClipmapGroundPublishSet; // 避免在旧修订写入密度后才发现地表换代。
 
-pub(crate) fn clear_clipmap_ground_surface(mut output: InstanceResMut<DynamicClipmapGroundSurface>) {
-    output.snapshot = None;
-    output.authority_requests.clear();
+pub(crate) fn clear_clipmap_ground_surface(mut output: GroundPublication) {
+    output.publish(None);
+    output.surface.authority_requests.clear();
 } // 离场即撤销旧场景快照，重开同名场景也不能误用。
 
 #[derive(Clone)] // 小型身份与共享页数据。
@@ -147,7 +182,6 @@ pub enum ClipmapGroundHit {
 } // 身份核验由调用者在正式采用前完成。
 
 pub(crate) fn sync_clipmap_ground_surface(
-    frame: feathrise_scene_core::residency::InstanceFrame,
     objects: Query<&super::super::instances::TerrainObjectInstance>,
     native: Option<InstanceRes<super::super::voxel_objects::VoxelObjectRuntime>>,
     runtime: Option<InstanceRes<super::super::resources::DynamicSceneRuntimeState>>,
@@ -157,18 +191,18 @@ pub(crate) fn sync_clipmap_ground_surface(
     geometry: InstanceRes<SparseClipmapRuntime>,        // 当前环带。
     authority: InstanceRes<AuthoritativeHeightRuntime>, // 与当前正式内容同代的局部作者精度页。
     displays: InstanceQuery<&Transform, With<SparseClipmapDisplay>>, // 当前实际吸附中心。
-    mut output: InstanceResMut<DynamicClipmapGroundSurface>, // 轻量原子替换。
+    mut output: GroundPublication, // 轻量原子替换。
     topology: Option<InstanceRes<super::super::terrain_topology::TerrainTopologyRuntime>>,
 ) {
-    if frame.instance().and_then(|entity|objects.get(entity).ok()).is_some_and(|object|object.definition.voxel.is_some()) {
+    if output.frame.instance().and_then(|entity|objects.get(entity).ok()).is_some_and(|object|object.definition.voxel.is_some()) {
         if let Some(native)=native.as_deref() && let Some(root)=runtime.as_deref().and_then(|runtime|runtime.root) {
-            let changed=output.snapshot.as_ref().is_none_or(|snapshot|snapshot.revision[2]!=native.generation || snapshot.revision[0]!=root.to_bits());
-            if changed {output.snapshot=native.ground_snapshot(root);}
+            let changed=output.surface.snapshot.as_ref().is_none_or(|snapshot|snapshot.revision[2]!=native.generation || snapshot.revision[0]!=root.to_bits());
+            if changed {output.publish(native.ground_snapshot(root));}
         }
         return; // 原生对象的真实BVH不能被没有高度页的Clipmap分支清空。
     }
     // 不启动独立任务，不扫描页像素。
-    output.snapshot = (|| {
+    let next = (|| {
         // 任一身份缺失则撤销旧地表。
         let map = active.scene_id.as_ref()?; // 不跨场景保留。
         let (display, config) = geometry.blade_geometry(map)?; // 已采用几何。
@@ -192,9 +226,10 @@ pub(crate) fn sync_clipmap_ground_surface(
             height,
             pages: pages.cpu.clone(),
             authority: authority.snapshot_for(content_revision),
-            authority_requests: output.authority_requests.clone(),
+            authority_requests: output.surface.authority_requests.clone(),
         }) // 常数大小共享快照。
     })(); // 切换场景时自然清空。
+    output.publish(next);
 } // 前台不等待射线计算。
 
 impl ClipmapGroundSnapshot {
@@ -319,6 +354,11 @@ impl ClipmapGroundSnapshot {
             .as_ref()
             .filter(|authority| authority.identity.content == self.content_revision)
             .map(|authority| authority.revision)
+    }
+
+    /// 跨帧选取只保留内容和就绪状态，所属场景单独核验，不必因此持有整份旧地面页。
+    pub fn content_key(&self) -> ([u64; 7], bool) {
+        (self.content_revision_words(), self.ready)
     }
 
     /// 普通摆放分帧重贴地用固定大小内容身份识别根、清单、作者高度、浅坑和拓扑换代。

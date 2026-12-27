@@ -37,7 +37,7 @@ pub use instances::TerrainAuthoringApply;
 pub use instances::TerrainVolumeAuthorPreviewRoot;
 mod voxel_objects; // 独立密度源共用正式等值面与接缝简化，显示和碰撞分别选择LOD。
 mod terrain_queries; // 编辑器和玩法通过同一对象身份冻结真实表面查询。
-pub use terrain_queries::{TerrainObjectQueries, TerrainObjectRaySnapshot, TerrainSurfaceVersion};
+pub use terrain_queries::{TerrainGroundEpoch, TerrainObjectQueries, TerrainObjectRaySnapshot, TerrainSurfaceVersion};
 pub(crate) use terrain_queries::{PlacementGroundSources, PlacementGroundSurface};
 mod session_crater; // 技能浅坑仅作用于当前场景会话，不写F12作者高度。
 mod sparse_runtime; // 新场景稀疏清单和固定预算 Clipmap 网格的异步采用。
@@ -73,6 +73,15 @@ pub use clipmap::{
 }; // Clipmap作者笔刷的只读地表查询。
 #[cfg(test)]
 pub(crate) use clipmap::test_ground_snapshot; // 水下集成回归复用正式坡面夹具，不扩大生产接口。
+
+/// 高度材质插件同时注册贴地覆盖。离屏材质与网格测试只需要一套没有活动地图的真实查询资源。
+#[cfg(test)]
+pub(crate) fn init_clipmap_overlay_fixture(app: &mut App) {
+    app.init_resource::<feathrise_scene_content::ActiveDynamicScene>()
+        .init_resource::<DynamicClipmapGroundSurface>()
+        .init_resource::<sparse_runtime::SparseClipmapRuntime>();
+}
+
 pub use clipmap::{
     ClipmapRaytracingAnchor, ClipmapRaytracingInstanceRoute, ClipmapRaytracingPhase,
     ClipmapRaytracingPublishSet, ClipmapRaytracingRequest, ClipmapRaytracingStatus,

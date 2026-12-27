@@ -1,7 +1,7 @@
 //! 给隐藏摆放候选冻结同一场景实例的地表，供后台解析源 GLB 子节点落点。
 
 use super::{
-    ClipmapGroundSnapshot, TerrainObjectQueries, TerrainObjectRaySnapshot, TerrainSurfaceVersion,
+    SurfaceRef, TerrainObjectQueries, TerrainObjectRaySnapshot, TerrainSurfaceVersion,
 };
 use bevy::prelude::*;
 use feathrise_scene_content::{SceneId, SceneInstancePath, SceneTerrainObject, TerrainId};
@@ -97,7 +97,8 @@ impl TerrainObjectQueries<'_, '_> {
         if !object.definition.enabled {
             return PlacementGroundSurface::Empty;
         }
-        if let Some((snapshot, version)) = self.object_surface(entity, owner, *frame) {
+        if let Some(surface) = self.surface(entity, owner) {
+            let (snapshot, version) = surface.freeze(entity, Some(instance), *frame);
             return PlacementGroundSurface::Ready(snapshot, version);
         }
         let complete = self
@@ -151,12 +152,11 @@ impl TerrainObjectQueries<'_, '_> {
             .and_then(|surface| surface.snapshot.as_ref())
             .filter(|snapshot| &snapshot.scene_id == owner)
         {
-            let (snapshot, version) = clipmap_surface(root, snapshot, frame);
+            let (snapshot, version) = SurfaceRef::Clipmap(snapshot).freeze(root, None, frame);
             return PlacementGroundSurface::Ready(snapshot, version);
         }
-        if let Some((snapshot, version)) =
-            self.collider_surface(root, map.terrain_display.unwrap_or(root), frame)
-        {
+        if let Some(surface) = self.collider_surface(map.terrain_display.unwrap_or(root)) {
+            let (snapshot, version) = surface.freeze(root, None, frame);
             return PlacementGroundSurface::Ready(snapshot, version);
         }
         if map.collision_ready && map.sparse_height_path.is_none() {
@@ -165,26 +165,4 @@ impl TerrainObjectQueries<'_, '_> {
             PlacementGroundSurface::Pending
         }
     }
-}
-
-pub(super) fn clipmap_surface(
-    entity: Entity,
-    snapshot: &ClipmapGroundSnapshot,
-    frame: SceneSourceFrame,
-) -> (TerrainObjectRaySnapshot, TerrainSurfaceVersion) {
-    let version = TerrainSurfaceVersion {
-        entity,
-        collider: None,
-        content: Some((snapshot.content_revision_words(), snapshot.ready)),
-        query: Some((
-            snapshot.revision,
-            snapshot.missing_pages,
-            snapshot.authoritative_page_revision(),
-        )),
-        frame: frame.source_to_world,
-    };
-    (
-        TerrainObjectRaySnapshot::Clipmap(snapshot.clone(), frame),
-        version,
-    )
 }

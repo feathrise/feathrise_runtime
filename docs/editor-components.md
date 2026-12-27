@@ -42,6 +42,11 @@ fn register(app: &mut App) {
 
 ## 运行时行为
 
-正式候选采用后，SDK 随摆放分帧激活流程挂载已注册组件。需要在挂载时初始化，可监听 `On<Add<TreasureChest>>`。游戏系统查询 `(&ScenePlacementInstance, &TreasureChest)` 时用 `root.is_active()` 排除已退役、等待分帧销毁的根。把主动玩法系统加入 `project::embedded::ProjectGameplay`，编辑模式下会暂停。
+SDK 采用摆放后，在分帧激活时把已注册组件挂到摆放根。可以用 `On<Add<TreasureChest>>` 初始化宝箱。把主动玩法系统加入 `feathrise_runtime::project::embedded::ProjectGameplay`，使其在编辑模式下暂停。
+
+- **识别摆放**　查询同一根上的 `(&feathrise_runtime::ScenePlacementInstance, &TreasureChest)`。用 `root.scene_id()` 和 `root.id()` 一起定位源场景的摆放记录。同一 GLB 可以摆放多次，同一个子场景也可以被引用多次。需要区分这些副本时还要保留所属实例路径。
+- **检查当前状态**　每次触发玩法前重新读取根，只处理 `root.is_active()` 为真的对象。`root.is_pending()` 表示候选还在等待采用。退役根可能仍在等待销毁，两个方法都返回假。编辑器的独立预览根也可以处于活动状态，因此玩法系统仍需遵守编辑模式的暂停条件。
+- **检查子场景**　直接使用场景库的工程还要检查外层实例。若根带有 `feathrise_scene_core::residency::SceneInstanceOwner`，用 `owner.0` 查询 `feathrise_scene::SubsceneInstance`，核对 `instance.path`，并确认 `instance.batch` 上仍有 `feathrise_scene::SubsceneActive`。所属实例已移除或批次已停用时，跳过这次交互。
+- **重新获取**　切换场景、撤销、重做或热重载后，按当前场景和实例路径重新查询。跨帧处理摆放配置时，用原根实体重新取组件，并比较 `root.authoring_version()`、所属批次和实例代次 `instance.generation`。任何一项变化都要丢弃旧结果。若结果还依赖模型子节点，模型重载后也要重新定位节点，即使摆放 ID 和根实体都没有变化。
 
 同一摆放复用原实体时保留玩法运行状态。修改组件配置后，工程通过场景候选重新实例化。运行时修改不会自动写回作者场景。新增字段采用组件的默认值。未注册类型仍随场景保存，无法解析的字段会在属性栏提示，运行时跳过对应组件。改名或改类型时请自行迁移已有场景数据。
