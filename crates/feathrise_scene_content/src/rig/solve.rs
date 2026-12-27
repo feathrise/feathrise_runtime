@@ -82,6 +82,14 @@ impl Pose {
     }
 
     pub fn solve(&mut self, drives: &[Drive], previous: &History, clock: Clock, phase: Phase) -> Result<(), String> {
+        self.solve_with_continuity(drives, previous, clock, phase, &|_| true)
+    }
+
+    /// 实体身份只在宿主可见。按行判断连续性，换挂点只断开对应的弹簧，不能抹掉全身 IK 历史。
+    pub fn solve_with_continuity(
+        &mut self, drives: &[Drive], previous: &History, clock: Clock, phase: Phase,
+        continuous: &dyn Fn(usize) -> bool,
+    ) -> Result<(), String> {
         let last = self.ready.take();
         if phase == Phase::Secondary && last != Some(Phase::Primary) {
             return Err("次级姿势需要本帧已成功的主骨结果".into());
@@ -110,6 +118,7 @@ impl Pose {
         let mut frame = Frame {
             plan, pose: &mut self.local, world: &mut self.world, previous, next: &mut self.next, clock,
             chain: &mut self.chain,
+            model: self.model_to_world, continuous,
         };
         for step in &plan.steps {
             let i = step.node;
@@ -147,6 +156,8 @@ struct Frame<'a> {
     previous: &'a History,
     next: &'a mut History,
     clock: Clock,
+    model: Mat4,
+    continuous: &'a dyn Fn(usize) -> bool,
 }
 
 impl Frame<'_> {
@@ -271,8 +282,16 @@ impl Frame<'_> {
                 value.rotation = (two_bone::align(from, to) * value.rotation).normalize();
             }
             RigKind::Spring { .. } => {
-                let position = self.next.springs.follow(&self.previous.springs, op.row, rule.kind, goal, self.clock)?;
+                let colliders = &self.plan.colliders;
+                let next = &mut self.next.springs;
+                next.sample(&self.previous.springs, self.clock, self.model, colliders, self.world)?;
+                let clock = if (self.continuous)(op.row) { self.clock } else { Clock::Reset };
+                let position = next.follow(&self.previous.springs, op.row, rule.kind, goal, clock,
+                    parent.transform_point3(value.translation), drive.weight)?;
                 value.translation = inverse(parent)?.transform_point3(position);
+                // 无碰撞配方沿用原局部混合。已经解过混合点的穿入时，禁止二次乘权。
+                let weight = if colliders.is_empty() { drive.weight } else { 1. };
+                return self.write(node, rule.kind, weight, value);
             }
         }
         self.write(node, rule.kind, drive.weight, value)

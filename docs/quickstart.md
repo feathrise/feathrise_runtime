@@ -136,6 +136,26 @@ wearables::WearablesPlugin::install(&mut app); // 需要换装时安装。
 
 如果目标 GLB 带有可用的骨骼约束，控制器采用动画图后会在绑定实体上安装 `character_animation::PoseRig`。可在 `PostUpdate` 中把交互系统排在 `PoseStep::Ground` 后、`PoseStep::Primary` 前，调用 `rig.match_fk(actor, row, &mut work)` 匹配该帧的朝向或 IK 姿势。`work` 的类型为 `WorkingPose`。将返回值写入 `rig.inputs[row]`，再用 `PoseTarget::Entity`、`World` 或 `Model` 指定跟随目标。行号按文件中的约束顺序从零开始。令 `blend_seconds` 大于零后，把 `weight` 调到零或删除目标实体即可平滑回到原动作。暂停不推进过渡，传送后可调用 `rig.reset()` 清除历史。已烘焙片段以非零权重参与混合时跳过模型约束。
 
+**弹簧与身体碰撞**　可在 GLB 根的 `extras.feathriseRig` 中设置以下配方。示例使用 7 号挂件跟随 6 号目标，1 号节点为头部球心，2 和 3 号为躯干胶囊的两个端点。请按目标模型的节点编号和单位调整。
+
+```json
+{
+  "controllers": [],
+  "constraints": [
+    { "node": 7, "target": 6, "enabled": true, "weight": 1.0,
+      "kind": { "type": "spring", "stiffness": 100.0, "damping": 16.0 } }
+  ],
+  "colliders": [
+    { "start": 1, "radius": 0.16 },
+    { "start": 2, "end": 3, "radius": 0.24 }
+  ]
+}
+```
+
+省略 `colliders` 时不计算身体接触。半径必须为正有限数。没有 `end` 或两端位置重合时按球处理。所有启用的弹簧共享这组碰撞体，端点及辅助父级不得依赖受控弹簧。程序化绑定用 `feathrise_character::rig::Plan::with_colliders` 传入 `Vec<BodyCollider>`，按 `plan.required()` 提供实际节点映射。无碰撞的计划继续用 `Plan::new`。直接构造 `RigDefinition` 时可用 `..Default::default()` 补空列表。
+
+运行时在 `PoseStep::Grip` 后使用当前身体姿势做离散点接触，只有 `PoseStep::Commit` 成功后才发布运动历史。通过 `PoseWrites::committed(actor)` 查询本帧提交结果。目标挂点或其祖先换源时只重置相关弹簧。将该行权重设为零可回到关键帧，重新启用从当前目标起步。暂停用 `rig.paused` 保持速度，换落点时在下一次主骨求解前调用 `rig.reset()`。直接使用离线求解器时分别传 `Clock::Paused`、`Clock::Advance(dt)` 或 `Clock::Reset`。这些碰撞体不参与玩法物理，也不做衣料面片或帧间扫掠检测。
+
 使用 `feathrise_scene::GameScenePlugin` 的工程已自动安装控制器，并为配置了控制器的场景摆放绑定播放器。`feathrise_scene` 和 `feathrise_runtime` 下原有的 `character_animation`、`wearables` 模块仍导出相同类型。在同一个 `App` 上重复调用 `install` 会复用已安装的插件。
 
 控制器准备外部 GLB 动作时会读取目标文件保存的人形映射。自建动画图也可使用 `feathrise_character::animation_retarget`。原先调用 `detect_anim_root_name` 和 `retarget_clip` 的工程改用 `adapt_clip(clip, source, target, rig.targets(), false)`。从来源 GLB 的场景资产调用 `Skeleton::from_asset` 取得 `source`。用 `character_animation::ControllerRig::try_capture` 捕获当前播放器，从 `rig.skeleton()` 取得目标静置快照 `target`，由 `rig.targets()` 提供实际路径和 `AnimationTargetId`。同文件动作保留原变换。跨骨架适配只转移原地旋转，使用目标自身的骨长。找不到唯一目标或缺少必要部位时返回错误，调用方应保留上一份可用的图。

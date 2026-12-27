@@ -3,14 +3,14 @@ use crate::rig::{Clock, Drive, History, Plan, Pose, RigSource};
 use bevy::{ecs::change_detection::Tick, prelude::*};
 use std::{collections::HashSet, sync::Arc};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PoseTarget {
     Model(Vec3),
     World(Vec3),
     Entity(Entity),
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PoseInput {
     pub target: Option<PoseTarget>,
     pub pole: Option<PoseTarget>,
@@ -37,6 +37,7 @@ pub struct PoseRig {
     pub(super) nodes: Vec<(usize, Entity, Entity)>,
     pub(super) embedded: bool,
     pub(super) driven: HashSet<Entity>,
+    pub(super) spring_nodes: HashSet<Entity>,
     // 只有自动绑定持有播放器身份。换动作图保留同实例输入，换来源或实例不得继承操作目标。
     pub(in crate::character_animation) managed: Option<Entity>,
     pub(super) layout_tick: Option<Tick>,
@@ -46,6 +47,9 @@ pub struct PoseRig {
     pub(super) history: History,
     pub(super) origins: Vec<(Entity, super::resources::Origin)>,
     pub(super) drives: Vec<Drive>,
+    // 记录每行实际求解时的输入。主骨与次级之间允许宿主提供新的挂点，不能提前整表快照。
+    pub(super) solved_inputs: Vec<PoseInput>,
+    pub(super) springs: Vec<super::resources::SpringSlot>,
     pub(super) clock: Clock,
     pub(super) reset: bool,
     pub(super) pending: bool,
@@ -84,12 +88,18 @@ impl PoseRig {
             nodes.push((i, required(i)?, parent));
         }
         let rows = plan.rules().len();
+        let springs = if plan.has_secondary() { vec![default(); rows] } else { Vec::new() };
+        // 副手完成后允许读取主骨下的当帧武器挂点。只排除会反馈到次级求解的受控链。
+        let spring_nodes = plan.rules().iter()
+            .filter(|rule| rule.enabled && matches!(rule.kind, crate::rig::RigKind::Spring { .. }))
+            .map(|rule| required(rule.node)).collect::<Result<_, _>>()?;
         let driven = plan.driven_nodes().map(required).collect::<Result<_, _>>()?;
         Ok(Self {
             inputs: vec![PoseInput::default(); rows], paused: false, baked: false, error: None,
-            driven, managed: None, layout_tick: None, instances: Vec::new(), sampled: None,
+            driven, spring_nodes, springs, managed: None, layout_tick: None, instances: Vec::new(), sampled: None,
             placement, nodes, embedded: false, pose: Pose::new(plan), history: History::default(), origins: Vec::new(),
-            drives: vec![Drive::default(); rows], clock: Clock::Reset, reset: true, pending: false,
+            drives: vec![Drive::default(); rows], solved_inputs: vec![default(); rows],
+            clock: Clock::Reset, reset: true, pending: false,
         })
     }
 
@@ -108,5 +118,6 @@ impl PoseRig {
         self.reset = true;
         self.pending = false;
         self.history = History::default();
+        self.springs.fill_with(default);
     }
 }

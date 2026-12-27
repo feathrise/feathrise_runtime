@@ -1,4 +1,5 @@
 //! 用真正的 PostUpdate 顺序观察暂存、提交和下一帧恢复，独立入口不装时间或动画插件。
+mod secondary;
 use super::*;
 use crate::{
     humanoid::retarget::{Joint, Skeleton},
@@ -523,6 +524,25 @@ fn only_adopted_graphs_bind_the_target_and_same_instance_keeps_controls() {
     assert_eq!(rig.nodes[0].1, joint);
     assert!(rig.error.is_none(), "{:?}", rig.error);
     assert!(app.world().resource::<PoseWrites>().committed(actor));
+}
+
+#[test]
+fn primary_only_commit_checks_live_inputs_and_ignores_disabled_rows() {
+    let mut app = app();
+    let row = Rule::point(0, RigKind::Aim { axis: Vec3::X });
+    let plan = Plan::new(head().skeleton().clone(), vec![row, Rule { enabled: false, ..row }], vec![None]).unwrap();
+    let (actor, joint) = spawn(&mut app, plan.into(), PoseTarget::Model(Vec3::Y));
+    let mut first = true;
+    app.add_systems(PostUpdate, (move |mut rigs: Query<&mut PoseRig>| {
+        let row = if std::mem::take(&mut first) { 0 } else { 1 };
+        rigs.get_mut(actor).unwrap().inputs[row].target = Some(PoseTarget::Model(Vec3::Z));
+    }).after(PoseStep::Secondary).before(PoseStep::Commit));
+    app.update();
+    assert!(!app.world().resource::<PoseWrites>().committed(actor));
+    look(&app, joint, Vec3::X);
+    app.update();
+    assert!(app.world().resource::<PoseWrites>().committed(actor));
+    look(&app, joint, Vec3::Z);
 }
 
 #[test]

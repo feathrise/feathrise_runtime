@@ -53,7 +53,11 @@ impl RigSource {
         let Some(raw) = &file.as_json().extras else { return Ok(None) };
         let extras: Value = serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
         let definition = RigDefinition::decode(&serde_json::json!({ "extras": extras }))?;
-        if definition.constraints.is_empty() { return Ok(None); }
+        if definition.constraints.is_empty() {
+            // 允许作者先保存碰撞体，空控制器也不能把越界引用留给下一次绑定。
+            for shape in definition.colliders { shape.validate(skeleton.nodes().len())?; }
+            return Ok(None);
+        }
         let mut limits = Vec::with_capacity(skeleton.nodes().len());
         for node in file.nodes() {
             let extras = node.extras().as_ref().map(|v| serde_json::from_str::<Value>(v.get()))
@@ -67,7 +71,7 @@ impl RigSource {
         let rules = definition.constraints.iter().map(|&row| Rule::from_row(row, true))
             .collect::<Result<_, _>>()?;
         let defaults = definition.constraints.into_iter().map(Drive::from).collect();
-        let plan = Arc::new(Plan::new(skeleton.clone(), rules, limits)?);
+        let plan = Arc::new(Plan::with_colliders(skeleton.clone(), rules, limits, definition.colliders)?);
         plan.check_phases()?;
         Ok(Some(Self { plan, defaults }))
     }
