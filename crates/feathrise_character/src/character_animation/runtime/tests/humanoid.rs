@@ -3,6 +3,7 @@ use super::*;
 use crate::character_animation::{State, assign_humanoid_masks, resolve_humanoid_leg_entities};
 use bevy::world_serialization::WorldAsset;
 use feathrise_scene_content::humanoid::JointRole;
+use crate::animation_retarget::{InvalidSkeleton, Skeleton};
 use serde_json::json;
 
 fn gait_model(cycles: usize) -> (App, Entity, Handle<Gltf>) {
@@ -110,4 +111,117 @@ fn manual_leg_assignment_and_spine_ambiguity_are_shared_with_host_graph() {
     assert!(legs.is_none() && masks.is_err() && graph.mask_groups.is_empty());
     world.entity_mut(spine).insert(JointRole("Spine".into()));
     assert_eq!(world.run_system_once(inspect).unwrap().1, Ok(true));
+}
+
+#[test]
+fn replacing_a_snapshot_on_the_same_player_rejects_an_obsolete_job() {
+    let (mut app, player, _model) = gait_model(1);
+    let actor = fixtures::bind(&mut app, player, ControllerDefinition::empty(), &[]);
+    let original = app.world().get::<Skeleton>(player).unwrap().clone();
+    let initial = app.world().get::<Active>(actor).unwrap().key.clone();
+    assert!(initial.rig.skeleton().unwrap().same_asset(&original));
+
+    // 同一个播放器换了静置姿态，其他身份都保持相同。结果返回前再切回原快照。
+    let other = Skeleton::from_json(&json!({
+        "asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],
+        "nodes":[{"name":"Rig","children":[1]},{"name":"pelvis","translation":[0.,1.,0.]}],
+    })).unwrap();
+    app.world_mut().entity_mut(player).insert(other);
+    // 在发起准备与帧末轮询之间切回原快照，避免小任务在同帧完成。
+    app.world_mut().run_system_once(prepare_actors).unwrap();
+    let stale = app.world().get::<Pending>(actor).unwrap().key.clone().unwrap();
+    assert_ne!(stale, initial);
+    assert!(app.world().resource::<Preparation>().task.is_some());
+    app.world_mut().entity_mut(player).insert(original);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.world().resource::<Preparation>().task.is_some() {
+        app.update();
+        assert!(Instant::now() < deadline, "过期骨架任务未归还工作槽");
+        std::thread::yield_now();
+    }
+    let state = app.world().resource::<Preparation>();
+    assert!(!state.cache.contains_key(&stale));
+    assert!(!state.completed.as_ref().is_some_and(|(key, _)| key == &stale));
+    assert_eq!(app.world().get::<Active>(actor).unwrap().key, initial);
+}
+
+#[test]
+fn malformed_model_never_uses_a_procedural_fallback() {
+    let (mut app, player, _model) = gait_model(1);
+    let actor = fixtures::bind(&mut app, player, ControllerDefinition::empty(), &[]);
+    let old = app.world().get::<Active>(actor).unwrap().key.clone();
+    let reason = "角色文件中的人形映射方案格式不受支持";
+    app.world_mut().entity_mut(player).remove::<Skeleton>().insert(InvalidSkeleton(reason.into()));
+    app.update();
+    assert_eq!(app.world().get::<ControllerStatus>(actor).unwrap().error.as_deref(), Some(reason));
+    assert_eq!(app.world().get::<Active>(actor).unwrap().key, old);
+    let captured = app.world_mut().run_system_once(move |nodes: Query<RigNode<'_>>| {
+        let masks = assign_humanoid_masks(&mut AnimationGraph::new(), player, &nodes, 0, 1);
+        (Rig::try_capture(player, &nodes), masks)
+    }).unwrap();
+    assert_eq!(captured.0.unwrap_err(), reason);
+    assert_eq!(captured.1.unwrap_err(), reason);
+    app.world_mut().entity_mut(player).remove::<InvalidSkeleton>();
+    app.update();
+    let status = app.world().get::<ControllerStatus>(actor).unwrap();
+    assert!(status.error.as_deref().unwrap().contains("缺少已加载的静置骨架"));
+}
+
+#[test]
+fn axis_threshold_restores_hips_when_a_zero_static_weight_member_expands_its_mask() {
+    // 外部 A 默认只覆盖上身，在一维空间的阈值 0 却能驱动全身。目标 GLB 和 B 都没有髋轨。
+    let data = [0_f32, 1., 2.,1.,0., 2.,1.,0., 0.,0.,0.,1., 0.,0.,0.,1.];
+    let binary: Vec<_> = data.into_iter().flat_map(f32::to_le_bytes).collect();
+    let mut doc = json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+        "nodes":[{"name":"Rig","children":[1]},{"name":"Hips","translation":[0,1,0],"children":[2]},
+                 {"name":"Spine","children":[3]},{"name":"LeftArm","translation":[1,0,0]}],
+        "buffers":[{"byteLength":binary.len()}],
+        "bufferViews":[{"buffer":0,"byteLength":8},{"buffer":0,"byteOffset":8,"byteLength":24},
+                       {"buffer":0,"byteOffset":32,"byteLength":32}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]},
+                     {"bufferView":1,"componentType":5126,"count":2,"type":"VEC3"},
+                     {"bufferView":2,"componentType":5126,"count":2,"type":"VEC4"}],
+        "animations":[{"name":"A","samplers":[{"input":0,"output":1}],
+            "channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]},
+            {"name":"B","samplers":[{"input":0,"output":2}],
+            "channels":[{"sampler":0,"target":{"node":3,"path":"rotation"}}]}]
+    });
+    let (mut app, _model) = fixtures::load_glb(doc.clone(), binary);
+    doc["animations"].as_array_mut().unwrap().remove(0);
+    doc["scenes"][0]["nodes"] = json!([0, 4]);
+    doc["nodes"].as_array_mut().unwrap().push(json!({"name":"Body","mesh":0,"skin":0}));
+    doc["meshes"] = json!([{"primitives":[]}]);
+    doc["skins"] = json!([{"joints":[1,2,3]}]);
+    let body = Skeleton::from_json(&doc).unwrap();
+    let world = app.world_mut();
+    let player = world.spawn((Name::new("Rig"), AnimationPlayer::default(), body.clone(), Transform::IDENTITY)).id();
+    let mut parent = player;
+    let [hip, ..] = [1, 2, 3].map(|i| {
+        let path = body.path(i);
+        parent = world.spawn((Name::new(path.last().unwrap().clone()), path.iter().collect::<AnimationTargetId>(),
+            AnimatedBy(player), body.local()[i], ChildOf(parent))).id();
+        parent
+    });
+    let mut definition = ControllerDefinition::humanoid_template();
+    let clip = |name: &str| Some(ClipRef { path: "motion.glb".into(), name: name.into() });
+    definition.layers[1].states[1].clip = clip("A");
+    definition.layers[0].states[1].clip = clip("B");
+    let member = |layer, id: &str| GroupMember { layer, state: id.into(), mask: GroupMask::FullBody,
+        weight: 0., blend: GroupBlend::Blend, looping: true };
+    definition.groups.push(StateGroup {
+        id: "motion".into(), name: "移动".into(), layer: LayerKind::Movement,
+        members: vec![member(LayerKind::Action, "attack"), member(LayerKind::Movement, "walk")],
+        blend_space: Some(BlendSpace1D { parameter: "speed".into(), thresholds: vec![0., 2.] }),
+    });
+    let actor = fixtures::bind(&mut app, player, definition, &[]);
+    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_next("motion");
+    for (index, speed) in [(0, 0.), (1, 2.)] {
+        app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().set_float("speed", speed);
+        step_composition(&mut app, actor, None);
+        let samples = &app.world().get::<ControllerStatus>(actor).unwrap().blend_samples;
+        assert!(!samples.is_empty() && samples.iter().all(|p| p.member == index && p.weight == 1.), "{samples:?}");
+        let expected = if index == 0 { Vec3::new(2., 1., 0.) } else { Vec3::Y };
+        assert_eq!(app.world().get::<Transform>(hip).unwrap().translation, expected);
+    }
 }

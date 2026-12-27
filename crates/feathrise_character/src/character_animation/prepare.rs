@@ -1,6 +1,7 @@
 //! 骨架身份、后台剪辑重定向和共享动画图。只有完整候选能写入正式播放器。
 
 mod groups;
+mod channels;
 pub(super) mod rig;
 pub(super) mod events;
 pub(super) mod stride;
@@ -15,7 +16,7 @@ use bevy::prelude::*;
 
 use super::definition::{ClipRef, Mask};
 use super::evaluate::Compiled;
-use crate::animation_retarget::{detect_anim_root_name, retarget_clip};
+use crate::animation_retarget::{BaseGraphClips, DrivenFields, Skeleton, adapt, validate_native_clip};
 
 pub(super) use rig::{ControllerRigNode as RigNode, Rig};
 use rig::install_masks;
@@ -24,8 +25,8 @@ pub(super) struct SourceClip {
     reference: ClipRef,
     events: Option<Arc<[super::AnimationEventMarker]>>,
     handle: Handle<AnimationClip>,
-    converted_handle: Handle<AnimationClip>,
-    source_root: Option<String>,
+    provider: bevy::asset::AssetHandleProvider,
+    skeleton: Option<Skeleton>,
     clip: AnimationClip,
     legs: Option<Arc<stride::Legs>>,
 }
@@ -71,13 +72,16 @@ pub(super) fn capture_sources(
         let Some(clip) = clips.get(handle) else {
             return Ok(None);
         };
-        let events = if let (Some(worlds), Some(scene)) = (worlds, gltf.default_scene.as_ref().or(gltf.scenes.first())) {
+        let (events, skeleton) = if let (Some(worlds), Some(scene)) = (worlds, gltf.default_scene.as_ref().or(gltf.scenes.first())) {
             let Some(scene) = worlds.get(scene) else { return Ok(None); };
-            super::AnimationEventTracks::from_asset(scene)
+            let events = super::AnimationEventTracks::from_asset(scene)
                 .map(|tracks| tracks.clip(&reference.name)).transpose()
-                .map_err(|error| format!("{} 的动作 {}：{error}", reference.path, reference.name))?.flatten()
-        } else { None };
-        ready.push((reference, handle, gltf, clip, events));
+                .map_err(|error| format!("{} 的动作 {}：{error}", reference.path, reference.name))?.flatten();
+            let skeleton = Skeleton::from_asset(scene)
+                .map_err(|error| format!("{} 的动作 {}：{error}", reference.path, reference.name))?;
+            (events, Some(skeleton.clone()))
+        } else { (None, None) };
+        ready.push((reference, handle, skeleton, clip, events));
     }
     // 同一模型的循环共享一次静置骨链快照。外部动作不读取来源腿长，避免按其他角色的比例校准。
     let legs = model.and_then(|(path, rig)| {
@@ -87,12 +91,12 @@ pub(super) fn capture_sources(
     Ok(Some(
         ready
             .into_iter()
-            .map(|(reference, handle, gltf, clip, events)| SourceClip {
+            .map(|(reference, handle, skeleton, clip, events)| SourceClip {
                 reference: reference.clone(),
                 events,
                 handle: handle.clone(),
-                converted_handle: clips.reserve_handle(),
-                source_root: detect_anim_root_name(gltf),
+                provider: clips.get_handle_provider(),
+                skeleton,
                 clip: clip.clone(),
                 legs: legs.clone().filter(|_| model.is_some_and(|(path, _)| reference.path == path)),
             })
@@ -101,6 +105,7 @@ pub(super) fn capture_sources(
 }
 
 pub(super) struct Computed {
+    driven: Arc<DrivenFields>,
     compiled: Arc<Compiled>,
     events: events::EventNodes,
     clips: Vec<(Handle<AnimationClip>, AnimationClip)>,
@@ -114,8 +119,9 @@ pub(super) fn compute(
     compiled: Arc<Compiled>,
     rig: Arc<Rig>,
     sources: Vec<SourceClip>,
-    base_graph: Option<AnimationGraph>,
+    base_graph: Option<(AnimationGraph, Option<BaseGraphClips>)>,
     preview_overlays: bool,
+    previous: Option<&DrivenFields>,
 ) -> Result<Computed, String> {
     let action_masks = || compiled.source.layers.iter()
         .flat_map(|layer| &layer.states)
@@ -126,7 +132,8 @@ pub(super) fn compute(
         || compiled.authored.groups.iter().flat_map(|group| &group.members)
             .any(|member| matches!(member.mask, super::definition::GroupMask::UpperBody | super::definition::GroupMask::LowerBody));
     let needs_masks = has_partial_action || base_graph.is_some();
-    let mut graph = base_graph.unwrap_or_default();
+    let (mut graph, base) = base_graph.unwrap_or_default();
+    let base_nodes = graph.graph.node_count();
     let masks = if needs_masks {
         install_masks(&mut graph, &rig, compiled.source.upper_body_root.as_deref())?
     } else if preview_overlays {
@@ -138,9 +145,21 @@ pub(super) fn compute(
     if has_partial_action && masks.is_none() {
         return Err("局部动作需要可区分的上半身和下半身，请在控制器里指定脊柱根骨骼".into());
     }
-    let paths: Vec<_> = rig.bones.iter().map(|(path, _)| path.clone()).collect();
-    let bone_ids: HashSet<_> = rig.bones.iter().map(|(_, id)| *id).collect();
-    let mut clips = Vec::new();
+    let mut unique_targets = HashMap::new();
+    for (_, id) in rig.targets() {
+        unique_targets.entry(*id).and_modify(|unique| *unique = false).or_insert(true);
+    }
+    let native = |source: &SourceClip| {
+        // 外部 GLB 即便所有名字相同也可能有不同的静置轴。程序化播放器没有 GLB 快照，
+        // 只能使用全部目标都精确存在的原片段，不能重猜路径或静默丢掉未命中的分支。
+        let same_model = match (source.skeleton.as_ref(), rig.skeleton()) {
+            (Some(origin), Some(target)) => origin.same_asset(target),
+            (_, None) => true,
+            (None, Some(_)) => false,
+        };
+        same_model && !source.clip.curves().is_empty()
+            && source.clip.curves().keys().all(|id| unique_targets.get(id) == Some(&true))
+    };
     let mut strides = HashMap::new();
     let walking: HashSet<_> = compiled.source.layers.iter()
         .filter(|layer| layer.kind == super::definition::LayerKind::Movement)
@@ -150,56 +169,39 @@ pub(super) fn compute(
         .filter(|clip| Some(&clip.path) == compiled.source.preview_model.as_ref())
         .collect();
     for source in &sources {
-        if walking.contains(&source.reference) && source.clip.curves().keys().all(|id| bone_ids.contains(id))
+        if walking.contains(&source.reference) && native(source)
             && let Some(distance) = source.legs.as_ref().and_then(|rest| rest.measure(&source.clip))
         {
             strides.insert(source.reference.clone(), distance);
         }
     }
     let event_tracks = events::compile(&sources);
-    let handles = sources
-        .into_iter()
-        .map(|mut source| {
-            let duration = source.clip.duration();
-            let count = source
-                .clip
-                .curves()
-                .keys()
-                .filter(|id| bone_ids.contains(id))
-                .count();
-
-            let converted = if count < source.clip.curves().len()
-                && let Some(source_root) = source.source_root
-            {
-                let candidate = retarget_clip(source.clip, &rig.root, &paths, &source_root);
-                let remapped = candidate
-                    .curves()
-                    .keys()
-                    .filter(|id| bone_ids.contains(id))
-                    .count();
-                (remapped > count).then_some(candidate)
-            } else if count > 0 && count == source.clip.curves().len() && !strides.is_empty() && walking.contains(&source.reference)
-                && let Some(rest) = &source.legs && rest.fill_rest(&mut source.clip)
-            {
-                Some(source.clip)
-            } else {
-                None
-            };
-            if count == 0 && converted.is_none() {
-                return Err(format!(
-                    "{} 的动作 {} 无法匹配当前角色骨架",
-                    source.reference.path, source.reference.name
-                ));
+    let additive = channels::additive_sources(&compiled);
+    let mut handles = HashMap::new();
+    let mut candidates = Vec::with_capacity(sources.len());
+    for mut source in sources {
+        let describe = |error: &str| format!("{} 的动作 {}：{error}", source.reference.path, source.reference.name);
+        let mut fields = DrivenFields::default();
+        let mut contribution = None;
+        let converted = if native(&source) {
+            if let Some(target) = rig.skeleton() {
+                validate_native_clip(&source.clip, target).map_err(|error| describe(&error))?;
             }
-            let handle = if let Some(converted) = converted {
-                clips.push((source.converted_handle.clone(), converted));
-                source.converted_handle
-            } else {
-                source.handle
-            };
-            Ok((source.reference, (handle, duration)))
-        })
-        .collect::<Result<HashMap<_, _>, String>>()?;
+            !strides.is_empty() && walking.contains(&source.reference)
+                && source.legs.as_ref().is_some_and(|rest| rest.fill_rest(&mut source.clip))
+        } else {
+            let origin = source.skeleton.as_ref().ok_or_else(|| describe("缺少动作来源的静置骨架，无法适配"))?;
+            let target = rig.skeleton().ok_or_else(|| describe("缺少角色的静置骨架，无法适配"))?;
+            (source.clip, fields) = adapt(source.clip, origin, target, rig.targets(), false,
+                additive.contains(&source.reference).then_some(&mut contribution))
+                .map_err(|error| describe(&error))?;
+            true
+        };
+        // 先按真实节点和区域组图，确定本片段实际可以写入的部位后才决定是否需要派生副本。
+        let handle = if converted { source.provider.reserve_handle().typed() } else { source.handle.clone() };
+        handles.insert(source.reference.clone(), (handle, source.clip.duration()));
+        candidates.push((source, fields, converted, contribution));
+    }
     let (mut states, mut durations) = assemble(&mut graph, &compiled, masks, &handles, preview_overlays, has_lower_action);
     for (layer, nodes) in compiled.source.layers.iter().zip(&mut states) {
         if layer.kind == super::definition::LayerKind::Movement {
@@ -212,7 +214,11 @@ pub(super) fn compute(
         }
     }
     let mixing = mixing::assemble(&mut graph, &compiled, &rig, masks, &handles, &mut states, &mut durations)?;
+    let (clips, driven) = channels::complete(
+        &mut graph, &states, &mixing, &handles, candidates, rig.skeleton(), previous, base.as_ref(), base_nodes,
+    );
     Ok(Computed {
+        driven,
         events: events::bind(&compiled, &states, &mixing, event_tracks),
         compiled,
         clips,
@@ -224,6 +230,7 @@ pub(super) fn compute(
 }
 
 pub(super) struct Prepared {
+    pub driven: Arc<DrivenFields>,
     pub compiled: Arc<Compiled>,
     pub events: events::EventNodes,
     pub graph: Handle<AnimationGraph>,
@@ -256,6 +263,7 @@ impl Computed {
                 .expect("预留重定向剪辑句柄仍由采用候选持有");
         }
         Prepared {
+            driven: self.driven,
             events: self.events,
             graph: graphs.add(self.graph),
             compiled: self.compiled,
@@ -340,8 +348,23 @@ mod tests {
     use super::*;
     use crate::character_animation::ControllerDefinition;
 
-    #[test]
-    fn complete_graph_registers_remapped_clip_and_complementary_masks() {
+    fn graph_skeleton(root: &str, spine_rotation: Quat) -> Skeleton {
+        Skeleton::from_json(&serde_json::json!({
+            "asset":{"version":"2.0"}, "scenes":[{"nodes":[0,3]}],
+            "nodes":[{"name":root,"children":[1,2]},
+                     {"name":"Spine","rotation":spine_rotation.to_array()},{"name":"Leg"},
+                     {"name":"Body","skin":0,"mesh":0}],
+            "skins":[{"joints":[1,2]}], "meshes":[{"primitives":[]}],
+            "animations":[{"name":"demo","channels":[
+                {"sampler":0,"target":{"node":1,"path":"rotation"}},
+                {"sampler":0,"target":{"node":2,"path":"rotation"}},
+                {"sampler":0,"target":{"node":0,"path":"rotation"}},
+                {"sampler":0,"target":{"node":3,"path":"rotation"}}
+            ]}],
+        })).unwrap()
+    }
+
+    fn graph_fixture(source_root: &str) -> (Arc<Compiled>, Arc<Rig>, SourceClip, Assets<AnimationClip>) {
         let clip_ref = ClipRef {
             path: "motion/demo.glb".into(),
             name: "demo".into(),
@@ -352,18 +375,23 @@ mod tests {
         let compiled = Arc::new(Compiled::new(definition).unwrap());
         let spine: AnimationTargetId = ["Model", "Spine"].into_iter().collect();
         let leg: AnimationTargetId = ["Model", "Leg"].into_iter().collect();
+        let target = graph_skeleton("Model", Quat::IDENTITY);
         let rig = Arc::new(Rig {
+            asset_token: Some(target.asset_token()),
+            skeleton: Some(target),
             root: "Model".into(),
             roles: [("Spine".to_owned(), Some(0))].into_iter().collect(),
             bones: vec![
                 (vec!["Model".into(), "Spine".into()], spine),
                 (vec!["Model".into(), "Leg".into()], leg),
+                // graph_skeleton 给包装根打过键，实例必须能接收跨文件切换时的静置复位。
+                (vec!["Model".into()], ["Model"].into_iter().collect()),
             ],
         });
         let mut clip = AnimationClip::default();
         for target in ["Spine", "Leg"] {
             clip.add_curve_to_target(
-                ["Library", target].into_iter().collect(),
+                [source_root, target].into_iter().collect(),
                 AnimatableCurve::new(
                     animated_field!(Transform::rotation),
                     ConstantCurve::new(Interval::new(0.0, 1.0).unwrap(), Quat::IDENTITY),
@@ -375,13 +403,22 @@ mod tests {
             reference: clip_ref,
             events: None,
             handle: clips.add(clip.clone()),
-            converted_handle: clips.reserve_handle(),
-            source_root: Some("Library".into()),
+            provider: clips.get_handle_provider(),
+            skeleton: Some(graph_skeleton(source_root, Quat::IDENTITY)),
             legs: None,
             clip,
         };
+        (compiled, rig, source, clips)
+    }
+
+    #[test]
+    fn complete_graph_registers_remapped_clip_and_complementary_masks() {
+        let (compiled, rig, source, mut clips) = graph_fixture("Library");
+        let spine = rig.targets()[0].1;
+        let leg = rig.targets()[1].1;
+        let root = rig.targets()[2].1;
         let mut graphs = Assets::<AnimationGraph>::default();
-        let computed = compute(compiled, rig, vec![source], None, true).unwrap();
+        let computed = compute(compiled, rig, vec![source], None, true, None).unwrap();
         let prepared = computed.publish(&mut graphs, &mut clips);
         let graph = graphs.get(&prepared.graph).unwrap();
         let lower = &graph[prepared.states[0][0].lower.unwrap()];
@@ -399,5 +436,64 @@ mod tests {
         let converted = clips.get(handle).unwrap();
         assert!(converted.curves().contains_key(&spine));
         assert!(converted.curves().contains_key(&leg));
+        assert_eq!(converted.sample_clamped(animated_field!(Transform::rotation), root, 0.5), Some(Quat::IDENTITY));
+    }
+
+    #[test]
+    fn same_file_keeps_original_clip_and_missing_external_snapshot_is_reported() {
+        let (compiled, rig, mut source, _clips) = graph_fixture("Model");
+        let (_, distinct, _, _) = graph_fixture("Model");
+        assert_eq!(rig.skeleton(), distinct.skeleton());
+        assert_ne!(rig, distinct, "同内容独立文件不能共享同源直放的缓存判定");
+        assert!(!rig.matches_snapshot(distinct.skeleton()));
+        source.skeleton = rig.skeleton().cloned();
+        let computed = compute(compiled, rig, vec![source], None, true, None).unwrap();
+        assert!(computed.clips.is_empty(), "同源直放不应再登记重定向副本");
+
+        let (compiled, rig, mut source, _clips) = graph_fixture("Library");
+        source.skeleton = None;
+        let error = compute(compiled, rig, vec![source], None, true, None).err().unwrap();
+        assert!(error.contains("motion/demo.glb") && error.contains("静置骨架"), "{error}");
+    }
+
+    #[test]
+    fn same_file_controller_requires_a_body_target_even_with_an_exact_id() {
+        for (name, valid) in [("Model", true), ("Body", false)] {
+            let (compiled, mut rig, mut source, mut clips) = graph_fixture("Model");
+            source.skeleton = rig.skeleton().cloned();
+            let id: AnimationTargetId = [name].into_iter().collect();
+            if name == "Body" { Arc::make_mut(&mut rig).bones.push((vec![name.into()], id)); }
+            source.clip = AnimationClip::default();
+            source.clip.add_curve_to_target(id, AnimatableCurve::new(
+                animated_field!(Transform::rotation),
+                ConstantCurve::new(Interval::new(0., 1.).unwrap(), Quat::from_rotation_y(0.5)),
+            ));
+            source.handle = clips.add(source.clip.clone());
+            let result = compute(compiled, rig, vec![source], None, true, None);
+            if valid {
+                assert!(result.unwrap().clips.is_empty());
+            } else {
+                assert!(result.err().unwrap().contains("没有共同的人形骨骼目标"));
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_live_target_cannot_bypass_binding_validation() {
+        let (compiled, mut rig, mut source, _clips) = graph_fixture("Model");
+        source.skeleton = rig.skeleton().cloned();
+        let duplicate = rig.targets()[0].clone();
+        Arc::make_mut(&mut rig).bones.push(duplicate);
+        let error = compute(compiled, rig, vec![source], None, true, None).err().unwrap();
+        assert!(error.contains("motion/demo.glb") && error.contains("Spine"), "{error}");
+    }
+
+    #[test]
+    fn equal_target_ids_cannot_hide_incompatible_rest_pose() {
+        let (compiled, rig, mut source, _clips) = graph_fixture("Model");
+        // 两条路径都能命中，但脊柱轴变了，短链又缺少完整人形，必须报告无法适配。
+        source.skeleton = Some(graph_skeleton("Model", Quat::from_rotation_x(0.5)));
+        let error = compute(compiled, rig, vec![source], None, true, None).err().unwrap();
+        assert!(error.contains("motion/demo.glb") && error.contains("demo"), "{error}");
     }
 }

@@ -17,7 +17,7 @@ pub use feathrise_scene_content::animation_events::{AnimationEventMarker, Animat
 pub use messages::{AnimationEventNotification, AnimationEventPhase};
 pub use prepare::events::Track as AnimationEventTrack;
 pub use runtime::notifications::{Cursor as AnimationEventCursor, Source as AnimationEventSource};
-pub use prepare::rig::{ControllerRigNode, assign_humanoid_masks};
+pub use prepare::rig::{ControllerNodeView, ControllerRigNode, Rig as ControllerRig, assign_humanoid_masks};
 pub use prepare::stride::{resolve_humanoid_leg_entities, resolve_humanoid_legs};
 pub use rig_player::resolve_controller_player;
 pub use runtime::{

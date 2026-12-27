@@ -1,4 +1,6 @@
 //! 编辑器、角色工厂和播放器共用节点语义。手动指定随节点走，文件之间不传递节点下标。
+pub mod retarget;
+
 use bevy::prelude::{Component, Reflect, ReflectComponent};
 use std::collections::{HashMap, HashSet};
 
