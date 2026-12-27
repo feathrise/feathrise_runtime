@@ -49,6 +49,7 @@ fn build(clips: &mut Assets<AnimationClip>, rig: &Arc<Rig>, mask: Option<Mask>,
         definition.layers[layer].states[index].clip = Some(reference.clone());
         let handle = clips.add(clip.clone());
         sources.push(SourceClip {
+            baked: name == "B",
             reference, events: None, handle: handle.clone(), provider: clips.get_handle_provider(),
             skeleton: Some(source), clip, legs: None,
         });
@@ -189,6 +190,7 @@ fn additive_arm_never_adds_the_models_embedded_hip_rest_to_the_base() {
         nodes.push(node);
         if part.additive {
             saw_add = true;
+            assert!(graph.baked.contains(&node), "加法分流换了句柄仍按原节点跳过求解");
             let AnimationNodeType::Clip(handle) = &graph.graph.graph[node].node_type else { panic!() };
             let clip = &graph.clips.iter().find(|(h, _)| h == handle).unwrap().1;
             assert!(!clip.curves().contains_key(&hip));
@@ -223,11 +225,18 @@ fn skill_and_controller_clear_each_others_hip_without_changing_the_base_graph() 
         original.add_target_to_mask_group(rig.targets()[0].1, 0);
         let fields = BaseGraphClips {
             rig: rig.clone(), driven: Arc::new(driven), graph: Handle::default(),
+            baked: Arc::new([(skill, handle.id()), (upper, handle.id())].into()),
             clips: Arc::new([(handle.id(), Arc::new(clip))].into()),
         };
         let (graph, _) = build(&mut clips, &rig, (!skill_pushes).then_some(Mask::FullBody),
             None, Some((original.clone(), fields)), false);
         assert_eq!(graph.graph[upper].mask, 1);
+        assert!(graph.baked.contains(&skill) && graph.baked.contains(&upper));
+        assert!(graph.baked.contains(&graph.states[0][1].normal.unwrap()));
+        assert!(!graph.baked.contains(&graph.states[0][2].normal.unwrap()));
+        if !skill_pushes {
+            assert!(matches!(&graph.graph[skill].node_type, AnimationNodeType::Clip(h) if h != &handle));
+        }
         assert!(matches!(&original[skill].node_type, AnimationNodeType::Clip(h) if h == &handle));
         assert_eq!(clips.get(&handle).unwrap().curves().contains_key(&rig.targets()[0].1), skill_pushes);
         let arm = graph.states[0][1].normal.unwrap();
