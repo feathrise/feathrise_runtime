@@ -1,6 +1,7 @@
 //! 实际 Bevy 播放器逐帧切换。目标文件只给左臂打键，髋部位置、旋转与缩放完全由外部 A 写入。
 use super::*;
-use crate::character_animation::{ControllerDefinition, GroupMember, GroupMask, LayerKind, StateGroup};
+use crate::character_animation::{BlendBinding, BlendOp, ControllerDefinition, GroupBlend, GroupMember,
+    GroupMask, LayerKind, StateGroup, blend_graph::tests::graph};
 use crate::animation_retarget::adapt_graph_clip;
 use bevy::animation::{AnimatedBy, animated_field};
 use serde_json::json;
@@ -199,6 +200,102 @@ fn additive_arm_never_adds_the_models_embedded_hip_rest_to_the_base() {
     }
     assert!(saw_add);
     play_hips(&rig, clips, graph, &[(nodes, Vec3::new(2., 1., 0.))]);
+}
+
+#[test]
+fn full_body_additive_does_not_consume_a_previous_hip_reset_behind_an_upper_body_mask() {
+    let mut clips = Assets::default();
+    let rig = body(false);
+    let (a, _) = build(&mut clips, &rig, Some(Mask::FullBody), None, None, false);
+    let mut doc = ControllerDefinition::humanoid_template();
+    let reference = ClipRef { path: "arm.glb".into(), name: "B".into() };
+    let arm = &mut doc.layers[1].states[1];
+    arm.clip = Some(reference.clone());
+    arm.mask = Mask::UpperBody;
+    let layer = LayerKind::Action;
+    doc.groups.push(StateGroup { layer, id: "gesture".into(), name: "挥手".into(), blend_space: None,
+        members: vec![GroupMember { layer, state: arm.id.clone(), mask: GroupMask::FullBody,
+            weight: 1., blend: GroupBlend::Add, looping: false }] });
+    let mut clip = AnimationClip::default();
+    clip.add_curve_to_target(rig.targets()[2].1, AnimatableCurve::new(animated_field!(Transform::rotation),
+        ConstantCurve::new(Interval::new(0., 1.).unwrap(), Quat::from_rotation_z(0.6))));
+    let source = SourceClip { reference, skeleton: Some(skeleton(false)), events: None, legs: None, baked: false,
+        handle: clips.add(clip.clone()), provider: clips.get_handle_provider(), clip };
+    let b = compute(Arc::new(Compiled::new(doc).unwrap()), rig.clone(), vec![source], None, true, Some(&a.driven)).unwrap();
+    assert!(b.mixing.rule_points().any(|point| point.additive));
+    // B 的普通版只覆盖上身，增量版不会写入绝对静置姿势，必须由下一代 C 接手髋部。
+    let (c, _) = build(&mut clips, &rig, None, Some(&b.driven), None, false);
+    let arm = c.states[0][1].normal.unwrap();
+    play_hips(&rig, clips, c, &[(vec![arm], Vec3::Y)]);
+}
+
+#[test]
+fn blend_graph_retargets_additive_and_shared_leaves_before_restoring_the_hip() {
+    let model = crate::animation_retarget::tests::previously_animated("Model", 0., Transform::IDENTITY);
+    let mut renamed = model.nodes().to_vec();
+    let arm = renamed.iter().position(|joint| joint.name == "LeftArm").unwrap();
+    renamed[arm].name = "upperarm_l".into();
+    let external = Skeleton::new(renamed, serde_json::Value::Null).unwrap();
+    let id = |rig: &Skeleton, node| rig.path(node).iter().collect::<AnimationTargetId>();
+    let hip = id(&model, 1);
+    let rig = Arc::new(Rig {
+        asset_token: Some(model.asset_token()), skeleton: Some(model.clone()), root: "Model".into(),
+        roles: [("Spine".into(), Some(1))].into_iter().collect(),
+        bones: (1..model.nodes().len()).chain([0]).map(|i| (model.path(i), id(&model, i))).collect(),
+    });
+    for shared in [false, true] {
+        let mut clips = Assets::default();
+        let mut doc = ControllerDefinition::humanoid_template();
+        let mut sources = Vec::new();
+        let mut add = |index: usize, name: &str, origin: &Skeleton, mut clip: AnimationClip| {
+            let reference = ClipRef { path: format!("{name}.glb"), name: name.into() };
+            doc.layers[0].states[index].clip = Some(reference.clone());
+            clip.set_duration(1.);
+            sources.push(SourceClip { reference, skeleton: Some(origin.clone()), events: None, legs: None, baked: index == 1,
+                handle: clips.add(clip.clone()), provider: clips.get_handle_provider(), clip });
+        };
+        let mut push = AnimationClip::default();
+        let pushed = Vec3::new(2., 1., 0.);
+        push.add_curve_to_target(hip, AnimatableCurve::new(animated_field!(Transform::translation),
+            ConstantCurve::new(Interval::EVERYWHERE, pushed)));
+        add(0, "push", &model, push);
+        let mut swing = AnimationClip::default();
+        swing.add_curve_to_target(id(&external, arm), AnimatableCurve::new(animated_field!(Transform::rotation),
+            ConstantCurve::new(Interval::EVERYWHERE, Quat::from_rotation_z(0.6))));
+        add(1, "swing", &external, swing);
+        let layer = LayerKind::Movement;
+        let leaf = |state: &str| BlendOp::Member { layer, state: state.into() };
+        let mut root = graph("root", leaf(if shared { "walk" } else { "idle" }), leaf("walk"));
+        root.nodes[2].op = BlendOp::Mix { blend: GroupBlend::Add, factor: 0.25 };
+        root.bindings.push(BlendBinding { layer, rule: "gesture".into() });
+        doc.blend_graphs.push(root);
+        // 两个成员自身都是普通混合，只有图的 B 口引入增量。
+        doc.groups.push(StateGroup { layer, id: "gesture".into(), name: "挥手".into(), blend_space: None,
+            members: ["idle", "walk"].into_iter().skip(usize::from(shared)).map(|state| GroupMember {
+                state: state.into(), layer, mask: GroupMask::FullBody, weight: 1., blend: GroupBlend::Blend, looping: true,
+            }).collect() });
+        let computed = compute(Arc::new(Compiled::new(doc).unwrap()), rig.clone(), sources, None, true, None).unwrap();
+        let mut nodes = Vec::new();
+        for part in computed.mixing.rule_points() {
+            for (node, weight, additive) in part.channels() {
+                nodes.push(node);
+                // 同一叶可同时输出普通和增量通道。无事件的烘焙片段也必须在每个节点跳过二次求解。
+                assert_eq!(computed.baked.contains(&node), part.sample.source == (0, 1));
+                if part.sample.source != (0, 1) { continue; }
+                let AnimationNodeType::Clip(handle) = &computed.graph[node].node_type else { panic!() };
+                let clip = &computed.clips.iter().find(|(h, _)| h == handle).unwrap().1;
+                assert!(clip.curves().contains_key(&id(&model, arm)));
+                assert!(!clip.curves().contains_key(&id(&external, arm)));
+                assert_eq!(clip.curves().contains_key(&hip), !additive);
+                assert_eq!(weight, if additive { 0.25 } else { 1. });
+            }
+        }
+        assert!(computed.mixing.rule_points().any(|part| if shared { part.extra.is_some() } else { part.additive }));
+        let base = computed.states[0][0].normal.unwrap();
+        let normal = computed.states[0][1].normal.unwrap();
+        play_hips(&rig, clips, computed, &[(vec![base], pushed), (nodes, if shared { Vec3::Y } else { pushed }),
+            (vec![normal], Vec3::Y)]);
+    }
 }
 
 #[test]

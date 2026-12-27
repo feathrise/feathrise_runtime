@@ -9,6 +9,11 @@ fn fixture(events: bool, blend_space: bool) -> (App, Entity, Entity) {
 }
 
 fn fixture_with_markers(events: bool, blend_space: bool, extra: &[serde_json::Value], sync: bool) -> (App, Entity, Entity) {
+    configured(events, blend_space, extra, sync, |_, _| {})
+}
+
+fn configured(events: bool, blend_space: bool, extra: &[serde_json::Value], sync: bool,
+    configure: impl FnOnce(&mut ControllerDefinition, &mut Vec<(LayerKind, String)>)) -> (App, Entity, Entity) {
     let binary: Vec<u8> = [0.0_f32, 0.5, 0., 0., 0., 1., 0., 0.].into_iter().flat_map(f32::to_le_bytes).collect();
     let mut document = json!({
         "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}],
@@ -69,8 +74,9 @@ fn fixture_with_markers(events: bool, blend_space: bool, extra: &[serde_json::Va
     world.spawn((Name::new("Bone"), ChildOf(player), Transform::IDENTITY, AnimatedBy(player), target));
     let spine: AnimationTargetId = ["Rig", "Spine"].into_iter().collect();
     world.spawn((Name::new("Spine"), ChildOf(player), Transform::IDENTITY, AnimatedBy(player), spine));
-    let overlays = [(LayerKind::Base, "run".into())];
-    let actor = fixtures::bind(&mut app, player, definition, if blend_space { &overlays } else { &[] });
+    let mut overlays = if blend_space { vec![(LayerKind::Base, "run".into())] } else { Vec::new() };
+    configure(&mut definition, &mut overlays);
+    let actor = fixtures::bind(&mut app, player, definition, &overlays);
     assert_eq!(app.world().resource::<Preparation>().source_revision(model.id()), generation,
         "控制器绑定同一个已加载模型时意外触发了热更新");
     (app, actor, player)
@@ -78,6 +84,89 @@ fn fixture_with_markers(events: bool, blend_space: bool, extra: &[serde_json::Va
 
 fn take(app: &mut App) -> Vec<AnimationEventNotification> {
     app.world_mut().resource_mut::<Messages<AnimationEventNotification>>().drain().collect()
+}
+
+#[test]
+fn blend_graph_default_and_shared_channels_tick_and_emit_once_per_state() {
+    use crate::character_animation::{BlendBinding, BlendOp, blend_graph::tests::graph};
+    for (shared, preview) in [(false, false), (false, true), (true, false)] {
+        let (mut app, actor, player) = configured(true, true, &[], false, |doc, overlays| {
+            let layer = LayerKind::Base;
+            let leaf = |state: &str| BlendOp::Member { layer, state: state.into() };
+            let mut root = graph("root", leaf(if shared { "run" } else { "walk" }), leaf("run"));
+            root.bindings.push(BlendBinding { layer, rule: "move".into() });
+            root.nodes[2].op = BlendOp::Mix { blend: GroupBlend::Add, factor: 0.25 };
+            doc.blend_graphs.push(root);
+            let rule = &mut doc.groups[0];
+            rule.blend_space = None;
+            rule.members.reverse();
+            // 同一 GLB 的 run 只提供增量，后加入的 walk 静态权重为零，却负责默认底姿势。
+            if shared { rule.members.truncate(1); } else { rule.members[1].weight = 0.; }
+            doc.layers[0].states[1].mask = Mask::FullBody;
+            doc.layers[0].initial = if preview { "run" } else { "move" }.into();
+            if preview { overlays[0].1 = "walk".into(); } else { overlays.clear(); }
+        });
+        let mut steps = Vec::new();
+        for _ in 0..4 {
+            app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().step(0.125);
+            app.update();
+            for event in take(&mut app).into_iter().filter(|event| event.marker.name == "脚步") {
+                steps.push(event.state.to_string());
+            }
+        }
+        steps.sort();
+        if shared { assert_eq!(steps, ["run"]); } else { assert_eq!(steps, ["run", "walk"]); }
+        let active = app.world().get::<Active>(actor).unwrap();
+        let player = app.world().get::<AnimationPlayer>(player).unwrap();
+        let status = app.world().get::<ControllerStatus>(actor).unwrap();
+        assert_eq!(status.active_mixing_rule_indices, [0]);
+        assert_eq!(status.members.len(), steps.len());
+        assert!(status.members.iter().all(|member| member.seconds >= 0.375));
+        for part in active.prepared.mixing.rule_points() {
+            assert_eq!(part.extra.is_some(), shared);
+            for (node, weight, additive) in part.channels() {
+                let event = &active.prepared.events[&node];
+                assert_eq!(event.state.as_ref(), "run");
+                assert_eq!(weight, if additive { 0.25 } else { 1. });
+                assert_eq!(player.animation(node).unwrap().weight(), weight);
+            }
+        }
+    }
+}
+
+#[test]
+fn paused_draft_reopens_only_live_intervals_on_the_same_action_window() {
+    let (mut app, actor, _) = configured(true, false, &[], false, |doc, _| {
+        let mut upper = doc.layers[0].states[0].clone();
+        upper.id = "upper".into();
+        doc.layers.push(Layer { kind: LayerKind::Action, initial: "upper".into(),
+            states: vec![upper], transitions: Vec::new() });
+    });
+    let sample = |app: &mut App, id, seconds| {
+        let mut inputs = app.world_mut().get_mut::<ControllerInputs>(actor).unwrap();
+        inputs.set_action_window(Some(ActionStateWindow { id, state: "upper".into(), seconds,
+            playback_rate: 1., blend_in: 0., blend_out: 0. }));
+        inputs.step(0.0625);
+        app.update();
+        take(app).into_iter().filter(|e| e.window_id == Some(id))
+            .map(|e| (e.phase, e.marker_index)).collect::<Vec<_>>()
+    };
+    let opening = [(Point, 2), (Begin, 1), (Point, 0)];
+    assert_eq!(sample(&mut app, 7, 0.375), opening);
+    let active = app.world().get::<Active>(actor).unwrap();
+    let before = active.prepared.graph.clone();
+    let doc = (*active.prepared.compiled.authored).clone();
+    let replacement = app.world_mut().resource_mut::<Assets<ControllerAsset>>().add(ControllerAsset::new(doc).unwrap());
+    app.world_mut().get_mut::<ControllerBinding>(actor).unwrap().controller = replacement;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while app.world().get::<Active>(actor).unwrap().prepared.graph == before {
+        app.update();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(take(&mut app).iter().filter(|e| e.window_id == Some(7)).map(|e| e.phase).collect::<Vec<_>>(), [Interrupted]);
+    assert_eq!(sample(&mut app, 7, 0.4375), [(Begin, 1)]);
+    assert_eq!(sample(&mut app, 8, 0.375), opening);
 }
 
 #[test]

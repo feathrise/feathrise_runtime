@@ -167,6 +167,8 @@ pub struct BlendSampleStatus {
     pub direction_degrees: Option<f32>,
     /// 同步后的支撑相位，左脚为 0、右脚为 0.5。独立时钟不报告相位。
     pub support_phase: Option<f32>,
+    /// 同一成员可同时走普通和增量通道。只有普通通道参与步频。
+    pub additive: bool,
     pub weight: f32,
 }
 
@@ -844,6 +846,15 @@ impl Active {
             }));
         let members = previous.filter(|_| sources_unchanged)
             .map_or_else(MemberClocks::default, |previous| previous.members.preserve(&previous.prepared, &prepared));
+        let events = previous.filter(|_| sources_unchanged)
+            .map_or_else(notifications::Cursors::default, |old| old.events.preserve(&old.prepared, &prepared));
+        let action = previous.filter(|_| sources_unchanged).and_then(|old| {
+            // 宿主节点只在同一代技能基图内有效。作者条块则按稳定状态重新定位。
+            if old.action.legacy && (key.base.is_none() || old.key.published_base != key.published_base) {
+                return None;
+            }
+            old.action.preserve(&old.prepared, &prepared)
+        }).unwrap_or_default();
         let clocks = source
             .layers
             .iter()
@@ -861,7 +872,15 @@ impl Active {
                 {
                     let old = &previous.clocks[index];
                     let old_layer = &previous.prepared.compiled.source.layers[index];
-                    let groups_unchanged = previous.prepared.compiled.authored.groups == prepared.compiled.authored.groups;
+                    // 只核对这一层正在混合的规则。改动未播放图的系数不能截断其他层的淡化。
+                    let groups_unchanged = old.weights.weights().iter().all(|&(state, _)| {
+                        let Some(rule) = previous.prepared.states[index][state].blend_rule else { return true; };
+                        let Some((i, j)) = prepared.matching_state(&previous.prepared, (index, state)) else { return false; };
+                        let Some(next) = prepared.states[i][j].blend_rule else { return false; };
+                        previous.prepared.compiled.authored.groups[rule] == prepared.compiled.authored.groups[next]
+                            && previous.prepared.mixing.plans.get(rule).and_then(Option::as_ref)
+                                == prepared.mixing.plans.get(next).and_then(Option::as_ref)
+                    });
                     if sources_unchanged && groups_unchanged && let Some(preserved) = old.remap(old_layer, layer, compiled) {
                         return preserved;
                     }
@@ -888,11 +907,11 @@ impl Active {
             key,
             clocks,
             members,
-            action: ActionClock::default(),
+            action,
             preview: PreviewMix::default(),
             preview_restart: previous.map_or(0, |previous| previous.preview_restart),
             output: NodeOutput::default(),
-            events: default(),
+            events,
         }
     }
     fn layer_status(&mut self) -> Vec<LayerStatus> {
@@ -1287,6 +1306,7 @@ struct WindowId(u64, AnimationNodeIndex);
 struct SampledActionWindow {
     id: u64,
     node: AnimationNodeIndex,
+    state: Option<prepare::mixing::StateKey>,
     seconds: f32,
     playback_rate: f32,
     mask: Mask,
@@ -1298,7 +1318,7 @@ struct SampledActionWindow {
 impl From<ActionWindow> for SampledActionWindow {
     fn from(window: ActionWindow) -> Self {
         let mask = if window.upper_body_only { Mask::UpperBody } else { Mask::FullBody };
-        Self { id: window.id, node: window.node, seconds: window.seconds, playback_rate: 1.0,
+        Self { id: window.id, node: window.node, state: None, seconds: window.seconds, playback_rate: 1.0,
             mask, looping: false, blend_in: window.blend_in, blend_out: window.blend_out }
     }
 }
@@ -1316,8 +1336,9 @@ impl SampledActionWindow {
         let state = prepared.compiled.layers[layer].state_index(window.state.as_ref())
             .ok_or(RequestBlocker::UnknownTarget)?;
         let node = prepared.states[layer][state].normal.ok_or(RequestBlocker::MissingActionClip)?;
+        let key = (layer, state);
         let state = &definition.states[state];
-        let sample = Self { id: window.id, node, seconds: window.seconds, playback_rate: window.playback_rate,
+        let sample = Self { id: window.id, node, state: Some(key), seconds: window.seconds, playback_rate: window.playback_rate,
             mask: state.mask, looping: state.looping, blend_in: window.blend_in, blend_out: window.blend_out };
         sample.is_finite().then_some(sample).ok_or(RequestBlocker::InvalidActionWindow)
     }
@@ -1340,6 +1361,29 @@ impl Default for ActionClock {
     }
 }
 impl ActionClock {
+    /// 暂停换稿时没有下一次 tick。连同淡出中的条块一起迁移，不能重放请求或套用旧图编号。
+    fn preserve(&self, old: &Prepared, new: &Prepared) -> Option<Self> {
+        if !self.active() { return None; }
+        let mut windows = HashMap::with_capacity(self.windows.len());
+        let mut nodes = HashMap::with_capacity(self.windows.len());
+        for (&id, &sample) in &self.windows {
+            let mut window = sample;
+            if let Some(key) = sample.state {
+                let (layer, state) = new.matching_state(old, key)?;
+                let definition = &new.compiled.source.layers[layer].states[state];
+                if definition.mask != sample.mask || definition.looping != sample.looping { return None; }
+                window.node = new.states[layer][state].normal?;
+                window.state = Some((layer, state));
+            }
+            let mapped = WindowId(id.0, window.node);
+            nodes.insert(id, mapped);
+            windows.insert(mapped, window);
+        }
+        let current = match self.current { Some(id) => Some(*nodes.get(&id)?), None => None };
+        let blend = self.blend.remap(|id| nodes.get(&id).copied())?;
+        Some(Self { legacy: self.legacy, current, windows, blend })
+    }
+
     fn use_legacy(&mut self, legacy: bool) {
         if self.legacy != legacy {
             // 宿主切换入口时，旧节点的尾部不进入新入口的混合。
@@ -1483,6 +1527,7 @@ impl NodeOutput {
 
 #[cfg(test)]
 mod tests {
+    mod blend_graph;
     mod directional;
     mod fixtures;
     mod humanoid;

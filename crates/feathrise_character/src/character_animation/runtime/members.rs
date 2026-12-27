@@ -36,16 +36,23 @@ struct Timeline {
     blend: Blend<()>,
 }
 
+impl Prepared {
+    /// 成员与动作条块共用换稿约定，层、状态 ID 和片段一致才可续用时钟。
+    pub(super) fn matching_state(&self, old: &Self, (layer, state): prepare::mixing::StateKey)
+        -> Option<prepare::mixing::StateKey> {
+        let old_layer = &old.compiled.source.layers[layer];
+        let old_state = &old_layer.states[state];
+        let layer = self.compiled.source.layers.iter().position(|layer| layer.kind == old_layer.kind)?;
+        let state = self.compiled.layers[layer].state_index(&old_state.id)?;
+        (self.compiled.source.layers[layer].states[state].clip == old_state.clip).then_some((layer, state))
+    }
+}
+
 impl MemberClocks {
     pub(super) fn preserve(&self, old: &Prepared, new: &Prepared) -> Self {
         let mut phases = HashMap::new();
-        let entries = self.entries.iter().filter_map(|(&(layer, state), clock)| {
-            let old_key = (layer, state);
-            let old_layer = &old.compiled.source.layers[layer];
-            let old_state = &old_layer.states[state];
-            let layer = new.compiled.source.layers.iter().position(|layer| layer.kind == old_layer.kind)?;
-            let state = new.compiled.layers[layer].state_index(&old_state.id)?;
-            if new.compiled.source.layers[layer].states[state].clip != old_state.clip { return None; }
+        let entries = self.entries.iter().filter_map(|(&old_key, clock)| {
+            let (layer, state) = new.matching_state(old, old_key)?;
             // 只让实际可见且稳定状态、剪辑和组名都对应的成员接续，零权重的旧邻居不能带回已换掉的步态。
             if clock.visible && !self.phases.is_empty() && let Some(rules) = new.mixing.by_state.get(&(layer, state)) {
                 for &rule in rules {
@@ -92,10 +99,12 @@ impl MemberClocks {
                 let nodes = &prepared.states[layer][state];
                 if nodes.normal.is_some() { self.include((layer, state), clock.times[state], running); }
                 if let Some(rule) = nodes.blend_rule {
-                    // 阈值之外的成员也保留时钟，反向推回参数时不会从首帧重播。
+                    // 参数邻点和图的默认底姿势都可能来自静态零权重成员，点播与联播共用其时钟。
                     let group = &prepared.compiled.authored.groups[rule];
-                    for (&source, member) in prepared.mixing.rules[rule].members.iter().zip(&group.members) {
-                        if (group.blend_space.is_some() || member.weight != 0.) && prepared.states[source.0][source.1].normal.is_some() {
+                    let space = &prepared.mixing.rules[rule];
+                    for (&source, member) in space.members.iter().zip(&group.members) {
+                        if (group.blend_space.is_some() || !space.fallback.is_empty() || member.weight != 0.)
+                            && prepared.states[source.0][source.1].normal.is_some() {
                             self.include(source, 0., running);
                         }
                     }
@@ -182,7 +191,10 @@ impl MemberClocks {
         let sample = &samples[index];
         let slot = self.group_drivers.entry(sample.rule).or_insert(index);
         let old = &samples[*slot];
-        if sample.weight.total_cmp(&old.weight).then_with(|| old.member.cmp(&sample.member)).is_gt() {
+        // 普通贡献优先。纯增量只借用成员实际经过的区间，不让增量改变步频。
+        if old.additive.cmp(&sample.additive)
+            .then_with(|| sample.weight.abs().total_cmp(&old.weight.abs()))
+            .then_with(|| old.member.cmp(&sample.member)).is_gt() {
             *slot = index;
         }
     }

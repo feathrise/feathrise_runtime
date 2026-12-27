@@ -637,7 +637,8 @@ fn paused_draft(baked: bool) {
     let old = app.world().get::<AnimationGraphHandle>(player).unwrap().0.clone();
     let next = draft(app.world_mut());
     app.world_mut().get_mut::<ControllerBinding>(actor).unwrap().controller = next;
-    app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().step(0.5);
+    // 同一技能基图保持绝对暂停，不能靠预排下一步重新灌入窗口来恢复烘焙标记。
+    if !baked { app.world_mut().get_mut::<ControllerInputs>(actor).unwrap().step(0.5); }
     // 人为延长等待，不改写播放器、时钟或姿势回执。新稿采用前必须始终停在过渡的中点。
     app.world_mut().get_mut::<ControllerAction>(actor).unwrap().allow_adoption = false;
     if baked {

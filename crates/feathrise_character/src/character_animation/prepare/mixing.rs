@@ -10,6 +10,15 @@ pub(in super::super) struct Contribution {
     pub additive: bool,
     /// 作者文档中的成员下标，独立于区域的阈值排序。
     pub member: usize,
+    /// 同一叶可同时输出普通姿势和增量。两者共用采样坐标、时间与事件来源。
+    pub extra: Option<(AnimationNodeIndex, f32)>,
+}
+
+impl Contribution {
+    pub fn channels(&self) -> impl Iterator<Item = (AnimationNodeIndex, f32, bool)> {
+        std::iter::once((self.sample.node, self.sample.weight, self.additive))
+            .chain(self.extra.map(|(node, weight)| (node, weight, true)))
+    }
 }
 
 pub(in super::super) type RegionLayers = Vec<(Option<usize>, Arc<[Contribution]>)>;
@@ -17,7 +26,7 @@ pub(in super::super) type RegionLayers = Vec<(Option<usize>, Arc<[Contribution]>
 pub(in super::super) struct Rule {
     pub members: Vec<StateKey>,
     pub regions: Vec<Arc<[Contribution]>>,
-    /// 主体参数组的默认姿势在后台按区域排好，未覆盖或淡出时直接取用。
+    /// 主体参数组与图的默认姿势在后台按区域排好，未覆盖、纯增量或淡出时直接取用。
     pub fallback: Vec<RegionLayers>,
     pub parameter: Option<usize>,
     pub direction: Option<usize>,
@@ -34,9 +43,14 @@ pub(in super::super) struct Mixing {
     pub by_state: HashMap<StateKey, Vec<usize>>,
     /// 主体和动作层独立点播也能构成联播。按层顺序预建索引，未命中时保留旧两层求值。
     pub layer_pairs: HashSet<[StateKey; 2]>,
+    pub plans: Vec<Option<crate::character_animation::blend_graph::plan::Plan>>,
 }
 
 impl Mixing {
+    pub(in super::super) fn rule_points(&self) -> impl Iterator<Item = &Contribution> {
+        self.rules.iter().flat_map(|rule| &rule.regions).flat_map(|region| region.iter())
+    }
+
     /// 点播和联播共用同一条区域优先级链。默认姿势按后加入的状态优先。
     pub fn layers(&self, region: usize, active: &[StateKey], matched: &[usize]) -> RegionLayers {
         matched.iter().map(|&index| (Some(index), &self.rules[index].regions[region]))
@@ -80,7 +94,9 @@ pub(super) fn assemble(graph: &mut AnimationGraph, compiled: &Compiled, rig: &Ri
     let exclusions = regions.iter().map(|region| groups::exclusion(graph, rig, region)).collect::<Result<Vec<_>, _>>()?;
     let root = super::blend_root(graph);
     // 固定权重、按参数插值和旧组点播共用区域节点；加法在普通混合之外计算。
-    let additive = rules.iter().flatten().any(|(_, member, _)| member.blend == GroupBlend::Add);
+    let plans = crate::character_animation::blend_graph::plan::plans(&compiled.authored);
+    let additive = rules.iter().flatten().any(|(_, member, _)| member.blend == GroupBlend::Add)
+        || plans.iter().flatten().any(|plan| plan.additive());
     // 旧技能图的普通混合根可能是子节点。加法仍须包住整张图，不能交给父 Blend 归一化。
     let add_root = if additive {
         let old = graph.root;
@@ -94,7 +110,7 @@ pub(super) fn assemble(graph: &mut AnimationGraph, compiled: &Compiled, rig: &Ri
     }).collect();
     let mut result = Mixing { regions: body, ..default() };
     let mut sample = |source, clip: &ClipRef, looping, weight, region, additive, member| {
-        handles.get(clip).map(|(handle, duration)| Contribution { additive, member, sample: groups::Sample {
+        handles.get(clip).map(|(handle, duration)| Contribution { additive, member, extra: None, sample: groups::Sample {
             source, node: graph.add_clip_with_mask(handle.clone(), exclusions[region], 1., if additive { add_root } else { root }),
             duration: *duration, looping, weight,
         } })
@@ -120,14 +136,35 @@ pub(super) fn assemble(graph: &mut AnimationGraph, compiled: &Compiled, rig: &Ri
         if let [a, b] = keys.as_slice() && a.0 != b.0 {
             result.layer_pairs.insert([*a.min(b), *a.max(b)]);
         }
+        let plan = plans.get(index).and_then(Option::as_ref);
         let regions: Vec<Arc<[Contribution]>> = regions.iter().enumerate().map(|(region, bones)| {
-            let mut contributions: Vec<_> = members.iter().enumerate().filter_map(|(i, (key, member, allowed))| {
-                if (axis.is_none() && member.weight == 0.) || !bones.iter().zip(allowed).any(|(a, b)| *a && *b) {
-                    return None;
+            let enabled = |i: usize| {
+                let (key, member, allowed) = &members[i];
+                (axis.is_some() || member.weight != 0.) && bones.iter().zip(allowed).any(|(a, b)| *a && *b)
+                    && compiled.source.layers[key.0].states[key.1].clip.as_ref().is_some_and(|clip| handles.contains_key(clip))
+            };
+            let factors = plan.map(|plan| plan.weights(&(0..members.len()).map(enabled).collect::<Vec<_>>()));
+            let mut contributions = Vec::new();
+            for (i, (key, member, _)) in members.iter().enumerate() {
+                let [mut base, mut add] = if let Some(weights) = &factors { weights[i] }
+                    else if enabled(i) { [1., 0.] } else { continue; };
+                // 采样模式用轴权重，保留的固定百分比不再乘一次。加法成员只进入增量通道。
+                if member.blend == GroupBlend::Add { add += base; base = 0.; }
+                let factor = if axis.is_some() { 1. } else { f64::from(member.weight) };
+                let (base, add) = ((base * factor) as f32, (add * factor) as f32);
+                if !base.is_finite() || !add.is_finite() {
+                    return Err(format!("混合规则 {} 的组合权重超出播放器范围", rule.name));
                 }
-                let clip = compiled.source.layers[key.0].states[key.1].clip.as_ref()?;
-                sample(*key, clip, member.looping, member.weight, region, member.blend == GroupBlend::Add, i)
-            }).collect();
+                if base == 0. && add == 0. { continue; }
+                let Some(clip) = compiled.source.layers[key.0].states[key.1].clip.as_ref() else { continue; };
+                let mut make = |weight, additive| sample(*key, clip, member.looping, weight, region, additive, i);
+                let point = if base == 0. { make(add, true) } else { make(base, false) };
+                let Some(mut point) = point else { continue; };
+                if base != 0. && add != 0. {
+                    point.extra = make(add, true).map(|x| (x.sample.node, add));
+                }
+                contributions.push(point);
+            }
             // 只给覆盖本区域的样本排邻居，局部遮罩不会导致该部位在两点之间丢失姿势。
             if let Some(axis) = axis {
                 contributions.sort_unstable_by(|a, b| {
@@ -143,8 +180,8 @@ pub(super) fn assemble(graph: &mut AnimationGraph, compiled: &Compiled, rig: &Ri
                     c.sample.weight = (f64::from(c.sample.weight) / total) as f32;
                 }
             }
-            Arc::from(contributions)
-        }).collect();
+            Ok(Arc::from(contributions))
+        }).collect::<Result<_, String>>()?;
         for key in &keys { result.by_state.entry(*key).or_default().push(result.rules.len()); }
         let (layer, state) = key(rule.layer, &rule.id);
         states[layer][state].blend_rule = Some(index);
@@ -153,10 +190,15 @@ pub(super) fn assemble(graph: &mut AnimationGraph, compiled: &Compiled, rig: &Ri
         let parameter = axis.map(|axis| find(&axis.parameter));
         let direction = axis.and_then(|axis| axis.direction.as_ref()).map(|axis| find(&axis.parameter));
         let sync_group = axis.and_then(|axis| axis.sync.as_ref()).map(|sync| Arc::from(sync.group.as_str()));
-        let fallback = if axis.is_some() && rule.layer.is_primary() {
-            (0..regions.len()).map(|i| result.layers(i, &keys, &[])).collect()
+        let fallback = if (axis.is_some() || plan.is_some()) && rule.layer.is_primary() {
+            regions.iter().enumerate().map(|(i, points)| {
+                // 单成员固定图没有其他动作补空区，不能用自己默认的全身姿势绕过显式遮罩。
+                if axis.is_none() && keys.len() == 1 && points.is_empty() { Vec::new() }
+                else { result.layers(i, &keys, &[]) }
+            }).collect()
         } else { Vec::new() };
         result.rules.push(Rule { members: keys, regions, fallback, parameter, direction, sync_group });
     }
+    result.plans = plans;
     Ok(result)
 }

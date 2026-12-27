@@ -1,5 +1,6 @@
 //! 角色动画控制器。应用写入玩法信号，公共插件据此驱动角色的 Bevy 播放器。
 
+mod blend_graph;
 mod definition;
 mod evaluate;
 mod messages;
@@ -10,6 +11,7 @@ pub use pose::{PoseInput, PoseRig, PoseStep, PoseTarget, PoseWrites, WorkingPose
 mod rig_player;
 mod runtime;
 
+pub use blend_graph::{BlendBinding, BlendGraph, BlendLink, BlendNode, BlendOp, BlendPort};
 pub use definition::{
     BlendSpace, BlendSpace1D, DirectionAxis, FootMarkers, FootSync,
     ClipRef, Condition, ConditionTest, ControllerDefinition, Layer, LayerKind, Mask, Parameter,

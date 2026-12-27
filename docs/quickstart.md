@@ -157,6 +157,16 @@ fn update_movement(inputs: &mut ControllerInputs, speed: f32, heading_degrees: f
 
 原有一维 JSON 仍使用 `parameter` 和 `thresholds`，可省略 `direction` 和 `sync`。`BlendSpace1D` 保留为 `BlendSpace` 的类型别名。原先仅写两个字段的 Rust 结构体字面量须补上 `..Default::default()` 或显式填写这两个可选字段。
 
+##### 复用姿势混合图
+
+混合图和规则都保存在同一份 `ControllerDefinition` 中。使用 `feathrise_character::character_animation` 下的类型。加载控制器后在 `ControllerAsset::definition()` 取得定义，用 `definition.blend_graph(rule)` 查询某条 `StateGroup` 绑定的输出图。若主体规则 ID 为 `ensemble`，在绑定实体的 `ControllerInputs` 上调用 `set_next("ensemble")` 点播。也可以让成员同时播放，按原有规则优先级匹配。读取 `ControllerStatus::active_mixing_rule_indices` 时在本次采用的定义里查 `groups`。
+
+程序生成时，将 `BlendGraph` 放入 `blend_graphs`，用 `BlendBinding { layer, rule }` 绑定规则。每个 `BlendNode` 有图内唯一的 ID 和画布位置。用 `BlendOp::Member` 引用原层和状态 ID，或用 `BlendOp::Subgraph` 引用另一张图的 ID。用 `BlendLink` 将两路输出接到 `BlendOp::Mix` 的 `BlendPort::A` 和 `BlendPort::B`，再将结果接到唯一 `BlendOp::Output` 的 `BlendPort::Pose`。引用到的状态集合须与规则成员一致。调用 `ControllerDefinition::validate()` 可在加载前检查端口、绑定和循环路径。
+
+例如，先混合下身移动和上身挥剑，再用 `BlendOp::Mix { blend: GroupBlend::Add, factor: 0.25 }` 将 B 口的呼吸增量叠到 A 口的混合结果上。固定成员权重都为 1 时，呼吸贡献为 0.25。一维和二维输入仍按原阈值取样。`ControllerStatus::blend_samples` 的每项用 `additive` 区分普通和增量，同一成员可能有两项。只有普通贡献参与步频，成员的时间和事件共用。
+
+旧 JSON 可省略 `blend_graphs`，空图列表写回时省略。带图的文件需要支持该字段的 SDK。旧 Rust 代码构造 `ControllerDefinition` 时补 `blend_graphs: Vec::new()`，也可用 `..ControllerDefinition::empty()` 补齐缺省字段。手写 `BlendSampleStatus` 时须填写 `additive`，普通样本填 `false`。
+
 ### 生成网格和检查蒙皮属性
 
 当前源码可用 `use feathrise_runtime::mesh;` 导入网格工具，无需注册场景插件。直接接入子包时，几何校验、面角展开和蒙皮检查只需 `feathrise_mesh_core`。需要生成 Bevy `Mesh` 时使用 `feathrise_mesh`，它也导出同一套基础接口。使用发行版时，请先确认所用版本提供相应模块或子包。处理 GLB 时，工程需自行加载文件，从 `Assets<Mesh>` 取得网格，并按需装配材质、骨架和场景实例。

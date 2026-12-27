@@ -37,6 +37,7 @@ pub(super) struct Cursors {
 pub struct Cursor {
     visible: bool,
     seconds: Option<f32>,
+    resume_at: Option<f32>,
     window: Option<u64>,
     looping: bool,
     open: Vec<AnimationEventNotification>,
@@ -54,6 +55,18 @@ pub struct Source<'a> {
 }
 
 impl Cursors {
+    /// 换稿会中断旧图上的区间。相同条块只继承最后实际通知的时刻，暂停期间不提前打开区间。
+    pub(super) fn preserve(&self, old: &Prepared, new: &Prepared) -> Self {
+        let playing = self.playing.iter().filter_map(|(&key, cursor)| {
+            let window = cursor.window?;
+            let seconds = cursor.seconds.or(cursor.resume_at)?;
+            Some((new.matching_state(old, key)?, Cursor {
+                window: Some(window), looping: cursor.looping, resume_at: Some(seconds), ..default()
+            }))
+        }).collect();
+        Self { playing, ..default() }
+    }
+
     pub(super) fn publish(&mut self, actor: Entity, player: Entity, prepared: &Prepared, members: &MemberClocks,
         action: &ActionClock, output: &NodeOutput, advancing: bool, out: &mut MessageWriter<AnimationEventNotification>) {
         if prepared.events.is_empty() { return; }
@@ -84,10 +97,12 @@ impl Cursors {
             // 从独立技能时钟交还状态时，仅恢复当前位置，不能把两个时钟的差值当成倒放。
             let source = Source { actor, player, layer, state: &node.state, track: &node.track,
                 window_id: window, looping: node.looping };
-            if advancing && running && let Some(origin) = origin {
+            let resume = (cursor.window == window && cursor.looping == node.looping)
+                .then_some(cursor.resume_at).flatten();
+            if advancing && running && let Some(origin) = origin.or(resume) {
                 // 加入同步组时，标记偏移不是一次快进或倒放。先恢复本帧起点，再消费真正走过的区间。
                 if cursor.seconds != Some(origin) {
-                    let first = cursor.seconds.is_none() && !advanced;
+                    let first = cursor.seconds.is_none() && !advanced && resume.is_none();
                     cursor.interrupt(out);
                     cursor.window = window;
                     cursor.looping = node.looping;
@@ -117,6 +132,7 @@ impl Cursor {
     /// 离开动作窗口、切图或销毁角色时，恰好关闭一次所有已打开的通知。
     pub fn interrupt(&mut self, out: &mut MessageWriter<AnimationEventNotification>) {
         self.seconds = None;
+        self.resume_at = None;
         for mut event in self.open.drain(..) {
             event.phase = Phase::Interrupted;
             event.repetitions = 1;

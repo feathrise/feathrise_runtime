@@ -126,8 +126,10 @@ pub(super) fn bind(compiled: &Compiled, states: &[Vec<Nodes>], mixing: &mixing::
         }
     }
     for regions in mixing.defaults.values().chain(mixing.rules.iter().map(|rule| &rule.regions)) {
-        for sample in regions.iter().flat_map(|region| region.iter().map(|part| &part.sample)) {
-            add(sample.node, sample.source, sample.looping);
+        for point in regions.iter().flat_map(|region| region.iter()) {
+            for (node, ..) in point.channels() {
+                add(node, point.sample.source, point.sample.looping);
+            }
         }
     }
     result
