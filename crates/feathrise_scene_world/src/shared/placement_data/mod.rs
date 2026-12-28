@@ -24,6 +24,7 @@ mod source_grounding; // GLB 源节点按各场景各引用的真实地表准备
 pub(crate) use source_grounding::waits_for_source_ground;
 pub(crate) mod source_mesh_properties;
 mod systems; // 事件观察、完整校验和实体替换。
+pub use systems::PlacementPlanningDriver;
 mod terrain_collision; // 三维地形按固定字节捕获，在单飞后台烘焙完整真实网格。
 mod terrain_mesh_upload;
 pub use terrain_mesh_upload::TerrainMeshUpload;

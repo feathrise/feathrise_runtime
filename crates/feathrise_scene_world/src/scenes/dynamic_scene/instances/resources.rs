@@ -4,18 +4,7 @@ use bevy::prelude::*;
 use feathrise_scene_content::{ExpandedSceneInstance, SceneId, SceneInstancePath};
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::Arc};
 
-#[derive(Resource, Default)]
-pub struct SubsceneRuntimeStatus {
-    pub root_scene_id: Option<SceneId>,
-    pub ready: bool,
-    /// 旧有效批次可保持ready；此版本单独证明请求中的全部对象姿态已经采用。
-    pub applied_revision: u64,
-    pub total: usize,
-    pub prepared: usize,
-    /// 当前准备席位的真实等待项，防止工作台长期只显示“加载0/1”。
-    pub loading_detail: Option<String>,
-    pub last_error: Option<String>,
-}
+pub use feathrise_scene_model::SubsceneRuntimeStatus;
 
 pub(super) struct Context {
     pub entity: Entity,

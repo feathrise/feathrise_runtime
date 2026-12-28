@@ -9,6 +9,7 @@ fn app() -> App {
         .init_resource::<feathrise_settings::RenderSettings>()
         .init_resource::<MeshLodAuthoringState>()
         .init_resource::<super::super::MeshLodRuntimeStatus>();
+    feathrise_scene_placement::collision::install(&mut app);
     install(&mut app);
     app.world_mut()
         .resource_mut::<feathrise_settings::RenderSettings>()
@@ -166,7 +167,8 @@ fn production_wrapped_mesh_preserves_scale_winding_and_weak_source_lease() {
     let mut wrapped = Collider::from(SharedShape::new(StaticTerrainShape::new(mesh)));
     wrapped.set_scale(Vec3::new(2.0, 3.0, 4.0), 10);
     let pointer = key(&wrapped);
-    let built = cook(wrapped.clone()).unwrap();
+    let generate = app().world().resource::<Preparation>().cook_lods;
+    let built = cook(wrapped.clone(), generate).unwrap();
     assert!(!built.levels.is_empty());
     for level in built.levels.iter() {
         assert_eq!(level.collider.scale(), Vec3::new(2.0, 3.0, 4.0));
@@ -219,7 +221,8 @@ fn rotated_unit_terrain_proxy_keeps_prepared_shape_identity_through_real_avian_i
     let original = Collider::from(SharedShape::new(StaticTerrainShape::new(
         source_mesh(&source()).unwrap().clone(),
     )));
-    let built = cook(original.clone()).unwrap();
+    let generate = app.world().resource::<Preparation>().cook_lods;
+    let built = cook(original.clone(), generate).unwrap();
     let coarse = built.levels.last().unwrap().collider.clone();
     for prepared in [original.clone(), coarse, original] {
         let source_shape = prepared.shape().0.clone();
@@ -350,4 +353,27 @@ fn a_near_dynamic_body_with_position_but_no_global_transform_keeps_original_supp
         key(&original)
     );
     assert!(app.world().resource::<Runtime>().task.is_none());
+}
+
+#[test]
+fn installed_lod_cook_accounts_for_scaled_shapes_and_preserves_source_flags() {
+    let app = app();
+    let build = app.world().resource::<Preparation>().cook_lods;
+    let original = source();
+    let mesh = source_mesh(&original).unwrap();
+    let source_bytes = (mesh.vertices().len() + mesh.indices().len()) * 12;
+    assert!(build(mesh, Vec3::ONE, source_bytes - 1, usize::MAX).is_err());
+    let (levels, bytes) = build(mesh, Vec3::ONE, source_bytes, usize::MAX).unwrap();
+    assert!(!levels.is_empty() && bytes > 0);
+    // 非单位缩放同时保留原始和缩放后的 BVH。少一字节也不能返回半套派生。
+    let scale = Vec3::new(2., 3., 4.);
+    assert!(build(mesh, scale, source_bytes, bytes * 2 - 1).is_err());
+    let (scaled, scaled_bytes) = build(mesh, scale, source_bytes, bytes * 2).unwrap();
+    assert_eq!(scaled_bytes, bytes * 2);
+    assert_eq!(levels.len(), scaled.len());
+    for ((unit, error), (other, scaled_error)) in levels.iter().zip(&scaled) {
+        assert_eq!(other.flags(), mesh.flags());
+        assert_eq!(other.indices(), unit.indices());
+        assert_eq!(*scaled_error, *error * 4.);
+    }
 }

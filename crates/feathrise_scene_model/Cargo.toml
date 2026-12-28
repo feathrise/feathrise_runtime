@@ -1,0 +1,11 @@
+[package]
+name = "feathrise_scene_model"
+description = "Shared scene identities, progress and placement data"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/feathrise/feathrise_runtime"
+
+[dependencies]
+bevy = { workspace = true }
+feathrise_scene_content = { workspace = true }

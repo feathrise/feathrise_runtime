@@ -609,11 +609,12 @@ pub(super) fn drive(world: &mut World) {
                     && runtime.release.is_none()
                 {
                     let original = target.original.clone();
+                    let generate = world.resource::<super::Preparation>().cook_lods;
                     runtime.task = Some((
                         target.key,
                         AsyncComputeTaskPool::get().spawn(async move {
                             let lease = Arc::downgrade(&original.shape().0);
-                            let result = cook(original);
+                            let result = cook(original, generate);
                             (lease, result)
                         }),
                     ));

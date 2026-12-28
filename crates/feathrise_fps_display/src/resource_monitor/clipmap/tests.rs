@@ -5,7 +5,7 @@ use bevy::prelude::*;
 use bevy::ecs::entity_disabling::Disabled;
 use crate::resources::ResourceMonitorState;
 use feathrise_scene_content::{SceneId, SceneInstancePath, SceneInstanceRootRequest, SceneTerrainDisplayLodStatus};
-use feathrise_scene_world::{SubsceneActive, SubsceneInstance};
+use feathrise_scene_model::{SubsceneActive, SubsceneInstance};
 use feathrise_scene_core::residency::InstanceResourceTable;
 
 fn fixture(count: usize) -> App {

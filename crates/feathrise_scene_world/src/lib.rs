@@ -138,6 +138,7 @@ pub use feathrise_mesh_core::{ATTRIBUTE_AUTHORING_WIRE, direct_primitive_require
 #[cfg(test)]
 pub(crate) use feathrise_mesh::editable_mesh_mesh;
 pub use shared::placement_data::{
+    PlacementPlanningDriver,
     DeferredTerrainPreviewCollider, SceneDirectMeshAdvance, SceneDirectMeshBuilder, ScenePlacementInstance, ScenePlacementPrimitiveVisual,
     BuiltinMeshBuilder, spawn_builtin_placement_visual_with_builder,
     BuiltinVisualPrepared, builtin_placement_visual_ready, spawn_builtin_placement_visual, set_builtin_collision_layer, set_builtin_placement_collision_enabled, set_builtin_placement_collision_enabled_world, set_builtin_placement_batch_enabled, set_builtin_placement_batch_enabled_world,

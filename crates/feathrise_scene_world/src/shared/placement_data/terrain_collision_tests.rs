@@ -978,6 +978,7 @@ fn scene0_collision_registers_beyond_old_limit_and_rejects_stale_pending_cook() 
 
 fn check_same_handle_hot_reload(formal: bool, scene_collision: bool) {
     let mut app = App::new();
+    feathrise_scene_placement::collision::install(&mut app);
     app.add_plugins(MinimalPlugins)
         .init_resource::<Assets<Mesh>>()
         .add_message::<AssetEvent<Mesh>>()
@@ -1129,4 +1130,85 @@ fn check_same_handle_hot_reload(formal: bool, scene_collision: bool) {
             .registered
             .is_empty()
     );
+}
+
+#[test]
+fn queued_partition_batches_respect_the_frame_budget_and_recheck_the_generation() {
+    use bevy::ecs::world::CommandQueue;
+
+    let mut app = App::new();
+    feathrise_scene_placement::collision::install(&mut app);
+    app.init_resource::<TerrainCollisionGarbage>()
+        .add_observer(discard_partition_preparing)
+        .add_observer(|event: On<ColliderConstructorHierarchyReady>, mut commands: Commands| {
+            commands.entity(event.entity).insert(Name::new("完成"));
+        });
+    let world = app.world_mut();
+    let mut queue = CommandQueue::default();
+    let global = GlobalTransform::IDENTITY;
+    // 分别在首次登记、续批、发布和延迟采用四个排队窗口换代。
+    for stale_at in 0..4 {
+        let previous = world.spawn_empty().id();
+        let root = world.spawn((
+            TerrainPatchCollisionRequest { generation: 1 },
+            TerrainColliderProxy(previous, Mat4::IDENTITY),
+        )).id();
+        let mut pending = PartitionInstall {
+            root,
+            generation: 1,
+            inverse_root: Mat4::IDENTITY,
+            scale: Vec3::ONE,
+            body: None,
+            shapes: (0..33).map(|_| (Collider::sphere(0.25), None)).collect(),
+        };
+        let advance = |world: &mut World| {
+            world.get_mut::<TerrainPatchCollisionRequest>(root).unwrap().generation += 1;
+        };
+        assert!(partitioned::stage(&mut pending, &mut Commands::new(&mut queue, world), global).is_none());
+        let body = pending.body.unwrap();
+        if stale_at == 0 {
+            advance(world);
+        }
+        queue.apply(world);
+        if stale_at == 0 {
+            assert!(world.get_entity(body).is_err());
+            assert!(world.get::<PartitionColliderPreparing>(root).is_none());
+        } else {
+            let children = world.get::<Children>(body).unwrap();
+            assert_eq!(children.len(), 32);
+            assert!(children.iter().all(|leaf| world.get::<ColliderDisabled>(leaf).is_some()));
+            let ready = partitioned::stage(&mut pending, &mut Commands::new(&mut queue, world), global).unwrap();
+            if stale_at == 1 {
+                advance(world);
+            }
+            queue.apply(world);
+            assert_eq!(world.get::<Children>(body).unwrap().len(), if stale_at == 1 { 32 } else { 33 });
+            if stale_at == 3 {
+                partitioned::publish(&mut Commands::new(&mut queue, world), root, global, ready, false);
+                queue.apply(world);
+                assert!(world.get::<PartitionColliderReady>(root).is_some());
+                assert!(world.get::<Name>(root).is_some());
+                partitioned::install(&mut Commands::new(&mut queue, world), root, global, ready);
+                advance(world);
+                queue.apply(world);
+            } else {
+                partitioned::publish(&mut Commands::new(&mut queue, world), root, global, ready, true);
+                if stale_at == 2 {
+                    advance(world);
+                }
+                queue.apply(world);
+                assert!(world.get::<PartitionColliderReady>(root).is_none());
+                assert!(world.get::<Name>(root).is_none());
+            }
+        }
+        // 原有承托必须一直有效。过期形状归入同一后台释放槽，不在失败帧销毁。
+        assert_eq!(world.get::<TerrainColliderProxy>(root).unwrap().0, previous);
+        assert!(world.get::<PartitionColliderPreparing>(root).is_none());
+        let mut garbage = world.resource_mut::<TerrainCollisionGarbage>();
+        assert_eq!(garbage.shapes.len(), [32, 1, 0, 0][stale_at]);
+        garbage.shapes.clear();
+        // 中途失效的旧刚体只退役一次。首次已失效时没有刚体，延迟采用时已有 Ready 持有它。
+        assert_eq!(garbage.bodies.pop_front(), matches!(stale_at, 1 | 2).then_some(body));
+        assert!(garbage.bodies.is_empty());
+    }
 }

@@ -7,8 +7,8 @@ use bevy::asset::AssetId; // 规划身份冻结清单、摆放JSON与去重Scene
 use bevy::prelude::*; // Entity、Transform、Rect与Resource。
 use bevy::world_serialization::WorldAsset;
 use feathrise_scene_content::{
-    BuildingWorldQuad, SceneId, SceneManifestAsset, ScenePlacementRecord,
-    SceneMotionAsset, SceneMotionClips, SceneMotionTrack, ScenePlacementsAsset,
+    BuildingWorldQuad, SceneId,
+    SceneMotionAsset, SceneMotionClips, ScenePlacementsAsset,
 }; // 增量规划冻结输入资产身份和单记录快照。
 use feathrise_scene_core::state::ScenePhase; // 识别切换场景并清理旧实例。
 
@@ -48,43 +48,7 @@ impl PartialEq for ScenePlacementGateTicket {
 }
 impl Eq for ScenePlacementGateTicket {}
 
-/// 当前场景显式实例数据阶段。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ScenePlacementRuntimePhase {
-    /// 目录、清单或摆放文件仍在加载。
-    #[default]
-    Waiting,
-    /// 场景依赖已加载，正在隐藏分帧生成候选实例树。
-    Building,
-    /// 完整文件已经校验并生成。
-    Ready,
-    /// 本次数据无效；继续保留上一份完整实例。
-    Failed,
-}
-
-/// F3和F12可读取的显式实例热更新证据。
-#[derive(Resource, Clone, Debug, Default)]
-pub struct ScenePlacementRuntimeStatus {
-    pub phase: ScenePlacementRuntimePhase,
-    pub scene_id: Option<SceneId>,
-    /// 最近一次已经完整原子采用的公开修订；失败尝试不会推进它。
-    pub revision: u64,
-    /// 每次正式摆放候选开始构建或确定失败时推进，用于区分保存发布后的新失败和旧失败。
-    pub attempt_revision: u64,
-    /// 当前运行时发生真实有界推进时单调增加；稳定轮询和诊断文字刷新不得续命。
-    ///
-    /// 场景加载与保存交接用本值观察候选推进。规划、生成、联合结算和复验只在实际前进时更新。
-    pub progress_revision: u64,
-    pub placement_count: usize,
-    pub detail: String,
-}
-
-impl ScenePlacementRuntimeStatus {
-    /// 发布一次真实运行时推进；饱和后保持单调而不回绕成旧证据。
-    pub(crate) fn advance_progress(&mut self) {
-        self.progress_revision = self.progress_revision.saturating_add(1);
-    }
-}
+pub use feathrise_scene_model::{ScenePlacementRebuildRequest, ScenePlacementRuntimePhase, ScenePlacementRuntimeStatus};
 
 /// 一个候选根在可O(1)取消的双向FIFO中的邻接身份。
 #[derive(Clone, Copy, Debug)]
@@ -165,23 +129,7 @@ impl PlacementSettlementQueue {
 
 pub(super) use crate::shared::world_asset_lifecycle::WorldAssetInstanceGuard as PlacementWorldAssetInvalidations;
 
-/// 请求当前场景用现有正式`ScenePlacementsAsset`重新建立一次隐藏候选。
-///
-/// 【功能设计】保存交接失败后的原样重试不能为了制造`Modified`而重写未变化资产；
-/// 编辑器改为发送本消息，运行时仍走同一完整校验、隐藏候选和原子替换链路。
-#[derive(Message, Clone, Debug)]
-pub struct ScenePlacementRebuildRequest {
-    pub scene_id: SceneId,
-}
-
-/// 完整校验后持有的一项场景或单primitive实例计划。
-#[derive(Debug)]
-pub(crate) struct PendingPlacementPlan {
-    pub(crate) motion: Option<super::motion::PlacementMotion>,
-    pub(crate) record: ScenePlacementRecord, // 强句柄等待期保留文件内目标与原始变换的同一完整JSON快照。
-    pub(crate) scene: Handle<WorldAsset>,  // Scene0继续作为同源GLTF解析与完整场景依赖的强句柄。
-    pub(crate) transform: Transform, // 已校验记录一次转换为Bevy运行时变换，不在生成帧重复计算。
-}
+pub(crate) use feathrise_scene_model::planning::{PendingPlacementPlan, PlacementPlanning, TerrainPlacementFilter};
 
 /// 一次不可拆分的显式实例修订。
 #[derive(Debug)]
@@ -196,53 +144,6 @@ pub(crate) struct PendingPlacementRevision {
     pub(crate) building_clearances: Arc<[BuildingWorldQuad]>, // 全部记录完成后一次冻结，不暴露规划前缀。
     pub(crate) building_clearance_floor_heights: Arc<[f32]>, // 与净空同序的地基层，洞内外共享XZ时仍可区分。
     pub(crate) plans: Vec<PendingPlacementPlan>,
-}
-
-/// 一次正式摆放文件的有界增量规划事务。
-#[derive(Debug)]
-pub(crate) struct PlacementPlanning {
-    pub(crate) motion_tracks: Option<Arc<HashMap<String, Arc<SceneMotionTrack>>>>,
-    pub(crate) motion_clips: Option<Arc<SceneMotionClips>>,
-    /// 地形域只接管旧图的三维地形记录，场景容器只处理普通实例，防止迁移后重复生成。
-    pub(crate) terrain_filter: TerrainPlacementFilter,
-    pub(crate) terrain_patch_count: usize,
-    pub(crate) terrain_holes: Vec<feathrise_scene_content::SceneTerrainCutout>,
-    pub(crate) generation: u32,       // 切换场景代次与后续候选根严格对齐。
-    pub(crate) revision: u32,         // 文件尝试修订防止迟到规划被采用。
-    pub(crate) scene_id: SceneId,         // 同一DynamicSceneRoot内换SceneId也会取消本事务。
-    pub(crate) catalog_revision: u64, // 目录句柄表换代后不再继续读取旧输入。
-    pub(crate) building_preset_revision: u64, // 建筑净空参数换代后整份规划必须重启。
-    pub(crate) manifest_id: AssetId<SceneManifestAsset>, // 冻结世界范围的清单资产身份。
-    pub(crate) document_id: AssetId<ScenePlacementsAsset>, // 跨帧继续读取的摆放JSON资产身份。
-    pub(crate) world_bounds: Rect,    // 轻量范围在开始时完整校验并冻结。
-    pub(crate) total_records: usize,  // 与启动时文档长度一致，变化时失败关闭。
-    pub(crate) next_record: usize,    // 下一条未启动校验的记录游标。
-    pub(crate) ids: HashSet<String>,  // 增量拒绝重复placement ID，不再单帧建全表。
-    pub(crate) plans: Vec<PendingPlacementPlan>, // 已完整校验的前缀，完成时O(1)移入候选修订。
-    pub(crate) building_clearances: Vec<BuildingWorldQuad>, // 每条建筑记录完成时追加一个固定大小世界四边形。
-    pub(crate) building_clearance_floor_heights: Vec<f32>,  // 固定小预算随该条记录一起追加。
-    pub(crate) scene_ids: HashSet<AssetId<WorldAsset>>,     // 多个摆放复用同一GLB时仅跟踪一份依赖。
-    pub(crate) queued_scene_ids: HashSet<AssetId<WorldAsset>>, // 与首轮队列同步增量构建，收尾帧不复制全表。
-    pub(crate) scene_checks: VecDeque<AssetId<WorldAsset>>,    // 规划期同步建立首轮有界检查队列。
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum TerrainPlacementFilter {
-    #[default]
-    All,
-    Container,
-    Terrain(feathrise_scene_content::TerrainId),
-}
-
-impl TerrainPlacementFilter {
-    pub(crate) fn accepts(&self, record: &feathrise_scene_content::ScenePlacementRecord) -> bool {
-        match self {
-            Self::All => true,
-            Self::Container => record.terrain_patch.is_none(),
-            Self::Terrain(id) => record.terrain_patch.as_ref().is_some_and(|patch| patch.terrain_id.as_ref()
-                .map_or(*id == feathrise_scene_content::TerrainId::legacy(), |owner| owner == id)),
-        }
-    }
 }
 
 /// 完整规划后的Scene依赖就绪跟踪器。

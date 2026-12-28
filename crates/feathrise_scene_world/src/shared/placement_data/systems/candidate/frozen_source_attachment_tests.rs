@@ -42,6 +42,7 @@ fn source_app() -> (App, Handle<WorldAsset>, Handle<WorldAsset>) {
         // 与正式宿主一样由 PBR 的 glTF 扩展发布 DefaultMaterial/std，而非伪造材质 Ready。
         .add_plugins(bevy::pbr::PbrPlugin { add_default_deferred_lighting_plugin: false, ..default() })
         .add_systems(Update, (cleanup_active_placement_markers, cleanup_retired_placement_plan).after(tick));
+    feathrise_scene_placement::collision::install(&mut app);
     crate::shared::mesh_lod::install(&mut app);
     app.finish();
     app.cleanup();

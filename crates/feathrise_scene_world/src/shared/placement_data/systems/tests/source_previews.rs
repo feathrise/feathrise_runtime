@@ -44,6 +44,7 @@ fn source_set_remove_between_frames_retires_the_real_planning_prefix() {
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
         .init_asset::<WorldAsset>().init_asset::<Mesh>().init_asset::<SceneManifestAsset>().init_asset::<ScenePlacementsAsset>()
         .init_resource::<WorldAssetLifecycleIndex>().init_resource::<ScenePlacementGateEpoch>()
+        .insert_resource(crate::PlacementPlanningDriver::new::<feathrise_scene_placement::planning::BatchPlanner>())
         .init_resource::<ScenePlacementRuntimeStatus>().init_resource::<BuildingVegetationClearanceState>()
         .init_resource::<SceneSourcePreviews>()
         .insert_resource(State::new(ScenePhase::Active))

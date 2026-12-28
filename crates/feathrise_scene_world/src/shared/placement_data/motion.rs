@@ -6,8 +6,11 @@ use avian3d::prelude::{
 };
 use bevy::{ecs::system::EntityCommands, prelude::*};
 use bevy_tnua::TnuaNotPlatform;
-use feathrise_scene_content::{SceneMotionMaterialSample, SceneMotionPlacementTrack, SceneMotionTrack, ScenePlacementRecord};
+use feathrise_scene_content::{SceneMotionMaterialSample, ScenePlacementRecord};
 use feathrise_scene_core::{cinematic::CinematicPoseOwner, input::EditorInputState, residency::SceneInstanceOwner};
+#[cfg(test)]
+use feathrise_scene_content::SceneMotionTrack;
+#[cfg(test)]
 use std::sync::Arc;
 
 use super::ScenePlacementInstance;
@@ -20,36 +23,7 @@ pub use playback::{SceneMotionAction, SceneMotionCommand, SceneMotionDirection, 
 pub use playback::{ScenePlacementMotionSample, active_scene_motion_clips, sample_placement_clip, sample_scene_placement_clip};
 pub(super) use playback::{MotionController, advance as advance_playback, apply_commands, carry as carry_playback};
 
-#[derive(Clone, Debug)]
-pub(crate) enum PlacementMotion {
-    Legacy(Arc<SceneMotionTrack>),
-    Glb(Arc<[SceneMotionPlacementTrack]>),
-}
-
-impl PlacementMotion {
-    pub(super) fn transform_track(&self) -> Option<&SceneMotionTrack> {
-        match self {
-            Self::Legacy(track) => Some(track),
-            Self::Glb(tracks) => tracks.iter().find(|binding| binding.track.has_transform()).map(|binding| binding.track.as_ref()),
-        }
-    }
-
-    fn has_material(&self) -> bool {
-        matches!(self, Self::Glb(tracks) if tracks.iter().any(|binding| binding.track.has_material()))
-    }
-
-    pub(super) fn shares_definition(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Legacy(left), Self::Legacy(right)) => Arc::ptr_eq(left, right),
-            (Self::Glb(left), Self::Glb(right)) => Arc::ptr_eq(left, right),
-            _ => false,
-        }
-    }
-}
-
-impl From<Arc<SceneMotionTrack>> for PlacementMotion {
-    fn from(track: Arc<SceneMotionTrack>) -> Self { Self::Legacy(track) }
-}
+pub(crate) use feathrise_scene_model::planning::PlacementMotion;
 
 #[derive(Component)]
 pub(super) struct MotionPlatform {

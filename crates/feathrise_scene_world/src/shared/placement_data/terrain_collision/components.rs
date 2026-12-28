@@ -1,5 +1,8 @@
 //! 三维地形请求、形状完成与安装事件组件。
 use super::*;
+pub(crate) use feathrise_scene_model::collision::{
+    PartitionColliderBody, PlacementColliderOwner, TerrainColliderProxy, TerrainPhysicsProxy,
+};
 #[derive(Component, Default)]
 pub struct TerrainPatchCollisionRequest {
     pub(super) generation: u64,
@@ -51,17 +54,6 @@ pub(crate) struct InstallTerrainPatchCollider;
 #[derive(Component)]
 pub(in crate::shared::placement_data) struct FormalTerrainPatchCollider;
 
-#[derive(Component)]
-/// 已烘焙世界缩放的独立物理根；共享LOD仅识别精确单位尺度采用，生命周期仍由地形域拥有。
-pub(crate) struct TerrainPhysicsProxy;
-
-/// 独立物理实体不挂在 GLB World 树下，LOD 仍须沿真实摆放读取继承策略。
-#[derive(Component)]
-pub(crate) struct PlacementColliderOwner {
-    pub(crate) placement: Entity,
-    pub(crate) lod: Option<super::types::CollisionMode>,
-}
-
 /// 正式普通 GLB 的碰撞请求从同一个已完成 World 读取子节点摘要。
 #[derive(Component, Default)]
 pub(in crate::shared::placement_data) struct SourceSceneCollision {
@@ -81,10 +73,6 @@ impl SourceSceneCollision {
         self.owner.is_some()
     }
 }
-
-/// 分组代理共享单位缩放刚体，记录当前整组是否已在物理树采用。
-#[derive(Component, Default)]
-pub(in crate::shared::placement_data) struct PartitionColliderBody(pub(super) bool);
 
 /// 分帧登记期间也由真实摆放持有代理，场景关闭时不会遗留半成品刚体。
 #[derive(Component)]
@@ -114,10 +102,3 @@ pub(super) struct ProxyCollisionSuppression;
 /// 普通完整 GLB 的世界空间物理根，单体和分组都保留独立静态刚体。
 #[derive(Component)]
 pub(crate) struct SourceGlbPhysicsRoot;
-
-/// 独立物理根不会被GLB热重建删除；作者根拥有其唯一生命期。
-#[derive(Component)]
-pub(in crate::shared::placement_data) struct TerrainColliderProxy(
-    pub(in crate::shared::placement_data) Entity,
-    pub(in crate::shared::placement_data) Mat4, // 上次已安装作者位姿；只变平移/朝向时复用同一后台形状。
-);

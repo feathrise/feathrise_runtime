@@ -120,6 +120,11 @@ impl Plugin for GameScenePlugin {
 
     fn build(&self, app: &mut App) {
         app.insert_resource(BuiltinMeshBuilder(editable_mesh_mesh));
+        // 所有父图、子图与独立地形域复用同一组准备函数，各自保存原有事务游标。
+        app.insert_resource(feathrise_scene_world::PlacementPlanningDriver::new::<
+            feathrise_scene_placement::planning::BatchPlanner,
+        >());
+        feathrise_scene_placement::collision::install(app);
         registration::install_context(app);
         character_animation::AnimationControllerPlugin::install(app);
         registration::install_domains(app);

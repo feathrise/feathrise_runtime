@@ -13,54 +13,7 @@ use feathrise_scene_content::{
 use crate::gpu_grass_content::RuntimeBladeProfileSpec; // 数据预设统一转成当前修订拥有型四级规格。
 use crate::scenes::dynamic_scene::clipmap::{ClipmapGroundContentRevision, ClipmapGroundQueryRevision}; // Mesh分块只保存高度内容身份与局部查询等待身份，不复制分页数据。
 
-/// 动态场景植被运行阶段。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DynamicVegetationPhase {
-    /// JSON、KTX2或场景资产仍在异步加载。
-    #[default]
-    Waiting,
-    /// CPU在后台冻结当前Mesh密度与高度源。
-    Building,
-    /// 修订源与Blade窗口已经采用，Mesh按视野继续常驻完整空间块。
-    Ready,
-    /// 当前修订无效；首载保持空植被，热更保留上一完整修订。
-    Failed,
-}
-
-/// F3和F12可直接读取的植被热加载与空间常驻证据。
-#[derive(Resource, Clone, Debug, Default)]
-pub struct DynamicVegetationStatus {
-    pub input_draft_revision: Option<u64>, // 当前构建或失败对应的草稿发布身份。
-    pub applied_draft_revision: Option<u64>, // 仅可见根完整提交后写入，旧Ready不能冒充新笔划。
-    /// 已完整替换当前活动Blade窗口的像素发布代次；与只在布局变化时更新的draft修订分开。
-    pub applied_density_revision: Option<u64>,
-    pub phase: DynamicVegetationPhase,
-    pub scene_id: Option<SceneId>,
-    pub revision: u64,
-    pub layer_count: usize,
-    pub blade_layer_count: usize,
-    /// 正式GPU叶片窗口数量；每个受检层固定为近、中、远、超远四窗。
-    pub blade_window_count: usize,
-    pub mesh_instance_count: usize,
-    pub mesh_batch_count: usize,
-    pub mesh_render_node_count: usize,
-    /// 玩家近场当前实际存在的简化静态碰撞代理数。
-    pub mesh_collision_proxy_count: usize,
-    /// 当前 Mesh 常驻块采用的 Clipmap 作者高度身份；GLB 场景保持 `None`。
-    pub clipmap_ground_revision: Option<[u64; 5]>,
-    /// 三维worker仅在完整采用时更新回执；字段根指针沿用内部共享快照身份，读取时不扫描作者样本。
-    pub volume_ready: bool,
-    pub volume_generation: u64,
-    pub volume_root: Option<Entity>,
-    pub volume_fields: Vec<(Entity, usize)>,
-    pub volume_ground_revision: Option<[u64; 7]>,
-    pub volume_sources: BTreeMap<String, Handle<Image>>,
-    pub volume_source_counts: BTreeMap<String, u32>,
-    /// 同一三维源实际写入GPU的非零密度数；总源数量还包含零概率承托格。
-    pub volume_source_positive_counts: BTreeMap<String, u32>,
-    pub volume_window_counts: BTreeMap<String, usize>,
-    pub detail: String,
-}
+pub use feathrise_scene_model::{DynamicVegetationPhase, DynamicVegetationStatus};
 
 /// 一层已请求但尚未采用的强资产句柄。
 #[derive(Clone)]

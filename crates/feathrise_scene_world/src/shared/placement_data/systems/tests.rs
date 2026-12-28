@@ -100,6 +100,7 @@ fn assert_warm_change_applies_once(path: &str, change: WarmAssetChange) {
         .init_state::<ScenePhase>().init_asset::<Mesh>()
         .init_resource::<WorldAssetLifecycleIndex>()
         .init_resource::<ScenePlacementGateEpoch>()
+        .insert_resource(crate::PlacementPlanningDriver::new::<feathrise_scene_placement::planning::BatchPlanner>())
         .init_resident_resource::<ScenePlacementRuntimeState>()
         .init_resident_resource::<ScenePlacementRuntimeStatus>()
         .init_resident_resource::<BuildingVegetationClearanceState>()

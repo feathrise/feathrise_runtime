@@ -3,7 +3,8 @@
 mod candidate; // 隐藏候选的分帧生成、复验、原子采用与标记收口。
 mod events; // JSON与Scene0资产事件观察、重试和候选采用阻断。
 mod loading; // 去重Scene依赖的O(1)事件归属与固定预算状态队列。
-mod planning; // 正式placement JSON的记录/水体双预算增量规划。
+mod planning; // 当前世界的规划输入身份和完整交接。
+pub use planning::PlacementPlanningDriver;
 mod retirement; // 活动/候选批次撤销及固定预算树回收。
 mod terrain_scope; // 场景和独立地形明确划分摆放记录所有权。
 
@@ -52,7 +53,7 @@ fn active_scene_id(scene: ScenePhase, active_dynamic: &ActiveDynamicScene) -> Op
 }
 
 #[cfg(test)]
-use planning::validate_asset_path; // 现有路径回归继续从父模块访问同一增量校验入口。
+use feathrise_scene_placement::planning::validate_asset_path; // 现有路径回归继续从父模块访问同一增量校验入口。
 
 fn handle_failed<A: Asset>(asset_server: &AssetServer, handle: &Handle<A>) -> bool {
     asset_server
@@ -154,7 +155,7 @@ pub(crate) fn rebuild_data_driven_placements(
         Option<Res<SceneSourcePreviews>>,
     ),
     placements: Res<Assets<ScenePlacementsAsset>>,
-    (primitive_meshes, gate_epoch): (Res<Assets<Mesh>>, Res<ScenePlacementGateEpoch>), // 顶点布局和跨域门凭据均只读。
+    (primitive_meshes, gate_epoch, planner): (Res<Assets<Mesh>>, Res<ScenePlacementGateEpoch>, Res<PlacementPlanningDriver>), // 顶点布局和跨域门凭据均只读。
     mut state: InstanceResMut<ScenePlacementRuntimeState>,
     mut status: InstanceResMut<ScenePlacementRuntimeStatus>,
     mut building_clearances: InstanceResMut<BuildingVegetationClearanceState>,
@@ -396,14 +397,11 @@ pub(crate) fn rebuild_data_driven_placements(
             status.detail = format!("场景{scene_id}摆放文件热更中，增量规划已停在安全游标");
             return; // 资产暂时不可用时不丢失旧活动批次，也不忙等。
         };
-        let mut load_assets = |record: &ScenePlacementRecord|
-            placement_scene_source(&asset_server, source_previews.as_deref(), &scene_id, record);
-        let planning_result = {
-            let work = state.planning.as_mut().expect("上方已确认增量规划存在");
-            planning::advance_planning_bound(work, document, building_registry, &mut load_assets,
-                &mut |record| record.terrain_binding.as_ref().filter(|_|record.terrain_patch.is_none())
-                    .map(|binding|terrain_inputs.binding_pose(binding,&scene_id)).transpose())
-        };
+        let work = state.planning.as_mut().expect("上方已确认增量规划存在");
+        let planning_result = (planner.0)(
+            work, document, building_registry, &asset_server,
+            source_previews.as_deref(), &scene_id, &terrain_inputs,
+        );
         let advance = match planning_result {
             Ok(advance) => advance, // 成功可能仍需后续帧继续。
             Err(detail) => {

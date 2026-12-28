@@ -1,7 +1,7 @@
 //! 分帧捕获和后台完成值，包含完整根代次与网格身份。
 use super::*;
 
-pub(super) type CollisionMode = feathrise_scene_content::MeshLodMode<feathrise_scene_content::MeshCollisionLodSettings>;
+pub(super) use feathrise_scene_model::collision::CollisionMode;
 
 pub(super) struct CapturedMesh {
     pub(super) vertices: Vec<Vec3>,

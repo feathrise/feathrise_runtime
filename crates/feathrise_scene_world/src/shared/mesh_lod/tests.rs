@@ -45,6 +45,7 @@ pub(super) fn app() -> App {
         .init_resource::<Assets<Mesh>>()
         .init_resource::<Assets<StandardMaterial>>()
         .init_resource::<feathrise_settings::RenderSettings>();
+    feathrise_scene_placement::collision::install(&mut app);
     install(&mut app);
     app
 }

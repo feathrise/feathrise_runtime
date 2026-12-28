@@ -10,6 +10,7 @@ pub(crate) fn install_mesh_upload(app: &mut App) {
 
 pub(crate) fn install_proxy_observers(app: &mut App) {
     use super::terrain_collision::*;
+    feathrise_scene_placement::collision::install(app);
     app.init_resource::<TerrainCollisionRuntime>()
         .init_resource::<TerrainCollisionGarbage>()
         .add_observer(install_ready_collider)

@@ -31,6 +31,7 @@ fn repeated_dense_placement_meshes_gpu_ab() {
         .disable::<bevy::winit::WinitPlugin>()
         .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>());
     app.init_resource::<RenderSettings>();
+    feathrise_scene_placement::collision::install(&mut app);
     install(&mut app);
     app.finish();
     app.cleanup();

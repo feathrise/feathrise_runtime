@@ -1,20 +1,25 @@
 //! 源 GLB 多形状代理相关的分帧登记、整体切换和清理。
 
 use super::{
-    components::{
-        PartitionColliderBody, PartitionColliderPreparing, PartitionColliderReady,
-        PlacementColliderOwner,
-    },
+    components::{PartitionColliderBody, PartitionColliderPreparing, PartitionColliderReady},
     types::PartitionInstall,
     *,
 };
-use avian3d::prelude::{ColliderOf, Position, Rotation};
+use avian3d::parry::shape::TriMesh;
 use bevy_tnua::TnuaNotPlatform;
+use feathrise_scene_model::collision::{CollisionPreparation, PartitionBatch};
 
 // 同一帧最多登记或回收少量已烘焙形状；不随模型节点数扩大主线程工作批次。
 const SHAPES_PER_FRAME: usize = 32;
 
-pub(super) fn prepare(
+fn request_current(world: &World, root: Entity, generation: u64) -> bool {
+    world
+        .get::<TerrainPatchCollisionRequest>(root)
+        .is_some_and(|request| request.generation == generation)
+        && world.get::<SourceSceneCollision>(root).is_none_or(|source| !source.superseded)
+}
+
+pub(super) fn stage(
     install: &mut PartitionInstall,
     commands: &mut Commands,
     global: GlobalTransform,
@@ -22,75 +27,82 @@ pub(super) fn prepare(
     if !install.shapes.is_empty() {
         let root = install.root;
         let generation = install.generation;
-        let (_, rotation, translation) = global.to_scale_rotation_translation();
-        let body = *install.body.get_or_insert_with(|| {
-            let pose = Transform::from_translation(translation).with_rotation(rotation);
-            let body = commands.spawn_empty().id();
-            commands.queue(move |world: &mut World| {
-                if world
-                    .get::<TerrainPatchCollisionRequest>(root)
-                    .is_none_or(|request| request.generation != generation)
-                    || world.get::<SourceSceneCollision>(root).is_some_and(|source| source.superseded)
-                {
-                    world.despawn(body);
-                    return;
-                }
-                if world.get_entity(body).is_err() { return; }
-                source_proxy::tag_source_proxy(world, root, body);
-                let Ok(mut entity) = world.get_entity_mut(body) else {
-                    return;
-                };
-                entity.insert((
-                    Name::new("GLB 网格物理"),
-                    PartitionColliderBody::default(),
-                    RigidBody::Static,
-                    TnuaNotPlatform,
-                    pose,
-                    GlobalTransform::from(pose),
-                    Position(translation),
-                    Rotation(rotation),
-                ));
-                world
-                    .entity_mut(root)
-                    .insert(PartitionColliderPreparing(body));
-            });
-            body
-        });
-        let placement = install.root;
-        for _ in 0..SHAPES_PER_FRAME {
-            let Some((collider, lod)) = install.shapes.pop_front() else {
-                break;
-            };
-            // 准备期只装 ECS 形状，不进入 Avian 查询树。RigidBodyDisabled 仍允许命中与接触事件。
-            // 先给 Avian 精确单位尺度，再让 Transform 传播恢复世界位姿。
-            commands.queue(move |world: &mut World| {
-                if world.get::<PartitionColliderBody>(body).is_some() {
-                    let layer = world.get::<ScenePlacementInstance>(placement).map(|p| p.collision_layer).unwrap_or_default();
-                    world.spawn((
-                        layer, TerrainPhysicsProxy,
-                        PlacementColliderOwner { placement, lod },
-                        Transform::IDENTITY,
-                        GlobalTransform::IDENTITY,
-                        Position(translation),
-                        Rotation(rotation),
-                        ChildOf(body), // 叶随物理根取得真实地图驻留票据，暖切可及时离开物理树。
-                        ColliderOf { body },
-                        ColliderDisabled,
-                        collider,
-                    ));
+        let first = install.body.is_none();
+        let body = *install.body.get_or_insert_with(|| commands.spawn_empty().id());
+        // 每帧一个有界命令，一次派发整批；最后一批直接交接原队列。
+        let shapes = if install.shapes.len() <= SHAPES_PER_FRAME {
+            std::mem::take(&mut install.shapes)
+        } else {
+            install.shapes.drain(..SHAPES_PER_FRAME).collect()
+        };
+        commands.queue(move |world: &mut World| {
+            // 排队后可能已热更或撤销。续批也须重新确认同一刚体和来源代次。
+            let current = request_current(world, root, generation)
+                && if first {
+                    world.get_entity(body).is_ok()
                 } else {
-                    world
-                        .resource_mut::<TerrainCollisionGarbage>()
-                        .retain_shape(&collider);
+                    world.get::<PartitionColliderBody>(body).is_some()
+                };
+            if !current {
+                if first && world.get_entity(body).is_ok() {
+                    world.despawn(body);
                 }
-            });
-        }
+                let mut garbage = world.resource_mut::<TerrainCollisionGarbage>();
+                for (collider, _) in shapes {
+                    garbage.retain_shape(&collider);
+                }
+                return;
+            }
+            if first {
+                source_proxy::tag_source_proxy(world, root, body);
+            }
+            let layer = world
+                .get::<ScenePlacementInstance>(root)
+                .map(|p| p.collision_layer)
+                .unwrap_or_default();
+            let prepare = world.resource::<CollisionPreparation<Collider, TriMesh>>().prepare;
+            prepare(world, PartitionBatch { root, body, first, global, layer, shapes });
+            if first {
+                world.entity_mut(root).insert(PartitionColliderPreparing(body));
+            }
+        });
     }
     install.shapes.is_empty().then_some(PartitionColliderReady {
         body: install.body,
         generation: install.generation,
         scale: install.scale,
     })
+}
+
+fn ready_current(world: &World, root: Entity, ready: PartitionColliderReady) -> bool {
+    request_current(world, root, ready.generation)
+        && ready.body.is_none_or(|body| world.get::<PartitionColliderBody>(body).is_some())
+}
+
+/// 完成记录和完成事件也只能由当前请求发布。失效时只撤销自己那一代的准备标记。
+pub(super) fn publish(
+    commands: &mut Commands,
+    root: Entity,
+    global: GlobalTransform,
+    ready: PartitionColliderReady,
+    active: bool,
+) {
+    commands.queue(move |world: &mut World| {
+        if !ready_current(world, root, ready) {
+            if world.get::<PartitionColliderPreparing>(root).is_some_and(|p| Some(p.0) == ready.body) {
+                world.entity_mut(root).remove::<PartitionColliderPreparing>();
+            }
+            return;
+        }
+        world.entity_mut(root)
+            .remove::<(TerrainPatchColliderFailure, TerrainPatchColliderReady)>()
+            .insert(ready)
+            .remove::<PartitionColliderPreparing>();
+        if active {
+            activate(world, root, global, ready);
+        }
+        world.trigger(ColliderConstructorHierarchyReady { entity: root });
+    });
 }
 
 pub(super) fn install(
@@ -100,50 +112,29 @@ pub(super) fn install(
     ready: PartitionColliderReady,
 ) {
     commands.queue(move |world: &mut World| {
-        let current = world
-            .get::<TerrainPatchCollisionRequest>(root)
-            .is_some_and(|request| ready.matches(request))
-            && world.get::<SourceSceneCollision>(root).is_none_or(|source| !source.superseded)
-            && world
-                .get::<PartitionColliderReady>(root)
-                .is_some_and(|current| {
-                    current.body == ready.body && current.generation == ready.generation
-                })
-            && ready
-                .body
-                .is_none_or(|body| world.get::<PartitionColliderBody>(body).is_some());
-        if !current {
-            return;
-        }
-        let previous = world.get::<TerrainColliderProxy>(root).map(|proxy| proxy.0);
-        if previous != ready.body {
-            if let Some(previous) = previous {
-                sync_proxy_participation(world, previous, false);
-            }
-            world.entity_mut(root).remove::<TerrainColliderProxy>();
-        }
-        if let Some(body) = ready.body {
-            let (_, rotation, translation) = global.to_scale_rotation_translation();
-            let pose = Transform::from_translation(translation).with_rotation(rotation);
-            // 位姿通常已在分帧登记时放好，重复写入会再触发整组子形状变换。
-            if world.get::<Transform>(body) != Some(&pose) {
-                world.entity_mut(body).insert((
-                    pose,
-                    GlobalTransform::from(pose),
-                    Position(translation),
-                    Rotation(rotation),
-                ));
-            }
-            if previous == Some(body) {
-                world.get_mut::<TerrainColliderProxy>(root).unwrap().1 = global.to_matrix();
-            } else {
-                world
-                    .entity_mut(root)
-                    .insert(TerrainColliderProxy(body, global.to_matrix()));
-            }
-            source_proxy::refresh_source_proxy(world, root);
+        if ready_current(world, root, ready)
+            && world.get::<PartitionColliderReady>(root).is_some_and(|current| {
+                current.body == ready.body && current.generation == ready.generation
+            })
+        {
+            activate(world, root, global, ready);
         }
     });
+}
+
+fn activate(world: &mut World, root: Entity, global: GlobalTransform, ready: PartitionColliderReady) {
+    let previous = world.get::<TerrainColliderProxy>(root).map(|proxy| proxy.0);
+    if previous != ready.body {
+        if let Some(previous) = previous {
+            sync_proxy_participation(world, previous, false);
+        }
+        world.entity_mut(root).remove::<TerrainColliderProxy>();
+    }
+    if let Some(body) = ready.body {
+        let replace = world.resource::<CollisionPreparation<Collider, TriMesh>>().replace;
+        replace(world, root, body, global, previous == Some(body));
+        source_proxy::refresh_source_proxy(world, root);
+    }
 }
 
 pub(super) fn set_enabled(world: &mut World, body: Entity, enabled: bool) {

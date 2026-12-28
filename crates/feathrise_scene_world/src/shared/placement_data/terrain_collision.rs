@@ -937,20 +937,14 @@ pub(super) fn drive_terrain_collision(
             runtime.release = Some(AsyncComputeTaskPool::get().spawn(async move { drop(install); }));
             return;
         };
-        let Some(ready) = partitioned::prepare(&mut install, &mut commands, *global) else {
+        let Some(ready) = partitioned::stage(&mut install, &mut commands, *global) else {
             runtime.partition = Some(install);
             advance_candidate_progress(root, context.instance(root), &pending_roots, &mut state, &mut status);
             return;
         };
-        commands.entity(root)
-            .try_remove::<(TerrainPatchColliderFailure, TerrainPatchColliderReady)>()
-            .try_insert(ready)
-            .try_remove::<PartitionColliderPreparing>();
         let pending = advance_candidate_progress(root, context.instance(root), &pending_roots, &mut state, &mut status);
-        if !pending && instance.is_active() && !deferred.contains(root) {
-            partitioned::install(&mut commands, root, *global, ready);
-        }
-        commands.trigger(ColliderConstructorHierarchyReady { entity: root });
+        let active = !pending && instance.is_active() && !deferred.contains(root);
+        partitioned::publish(&mut commands, root, *global, ready, active);
         return;
     }
     let mut completed_root = None;

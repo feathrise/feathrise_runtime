@@ -158,6 +158,52 @@ fn pending_plan(index: usize) -> PendingPlacementPlan {
 }
 
 #[test]
+fn waiting_for_binding_resumes_once_and_rejects_a_changed_directory() {
+    use feathrise_scene_model::planning::PlacementPlanner;
+    use feathrise_scene_placement::planning::BatchPlanner;
+
+    let document = ScenePlacementsAsset {
+        schema_version: feathrise_scene_content::SCENE_SCHEMA_VERSION,
+        scene_id: SceneId::parse("MAP-planning-resume").unwrap(),
+        placements: vec![record(0), record(1)],
+    };
+    let registry = empty_building_registry();
+    let mut work = planning::begin_planning(
+        1, 1, document.scene_id.clone(), 1, registry.revision,
+        asset_id::<SceneManifestAsset>(1), asset_id::<ScenePlacementsAsset>(2),
+        Rect::from_corners(Vec2::splat(-10.0), Vec2::splat(10.0)), 2,
+    );
+    let mut requested = Vec::new();
+    let mut load = |source: &ScenePlacementRecord| {
+        requested.push(source.id.clone());
+        Handle::default()
+    };
+    // 第二条等待地面。未取得姿态前不得占用其稳定 ID 或重复请求第一条的句柄。
+    let waiting = BatchPlanner::advance_planning_bound(
+        &mut work, &document, &registry, &mut load, &mut |source| {
+            if source.id == document.placements[1].id { Err("关联地形仍在加载".to_owned()) }
+            else { Ok(None) }
+        },
+    );
+    assert_eq!(waiting.unwrap_err(), "关联地形仍在加载");
+    assert_eq!((work.next_record, work.ids.len(), work.plans.len()), (1, 1, 1));
+
+    let mut changed = empty_building_registry();
+    changed.revision += 1;
+    let stale = BatchPlanner::advance_planning_bound(
+        &mut work, &document, &changed, &mut load, &mut |_| panic!("目录过期时不得访问地面"),
+    );
+    assert!(stale.unwrap_err().contains("换代"));
+    let resumed = planning::advance_planning(&mut work, &document, &registry, &mut load).unwrap();
+    assert!(resumed.complete);
+    assert_eq!(resumed.records_completed, 1);
+    assert_eq!(requested, ["placement-0", "placement-1"]);
+    let (revision, tracker) = planning::finish_planning(work);
+    assert_eq!((revision.plans.len(), tracker.placement_ids.len()), (2, 2));
+    assert_eq!(tracker.scene_checks.len(), 1);
+}
+
+#[test]
 fn eight_thousand_records_are_planned_across_frames_with_fixed_budgets() {
     let scene_id = SceneId::parse("MAP-placement-planning-budget").expect("测试场景ID合法"); // 与文档和规划共用同一身份。
     let document = ScenePlacementsAsset {

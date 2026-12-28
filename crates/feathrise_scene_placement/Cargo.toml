@@ -1,0 +1,15 @@
+[package]
+name = "feathrise_scene_placement"
+description = "Scene placement planning and collision preparation"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/feathrise/feathrise_runtime"
+
+[dependencies]
+feathrise_terrain = { workspace = true }
+bevy = { workspace = true }
+avian3d = { workspace = true }
+bevy-tnua = { workspace = true }
+feathrise_scene_content = { workspace = true }
+feathrise_scene_model = { workspace = true }

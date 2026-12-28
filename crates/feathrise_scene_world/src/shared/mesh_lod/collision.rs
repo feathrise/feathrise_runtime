@@ -6,6 +6,11 @@ mod resources;
 mod systems;
 mod types;
 
+type Preparation = feathrise_scene_model::collision::CollisionPreparation<
+    avian3d::prelude::Collider,
+    avian3d::parry::shape::TriMesh,
+>;
+
 pub(super) fn coarse_empty(world: &World) -> bool {
     world.resource::<resources::Runtime>().coarse.is_empty()
 }
