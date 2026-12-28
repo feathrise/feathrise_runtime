@@ -3,8 +3,9 @@ use super::{
     wire::{self, Packet},
     *,
 };
+use crate::project::app::{install_physics_and_effects, install_scene_runtime};
 use bevy::{
-    app::ScheduleRunnerPlugin,
+    app::{PluginGroupBuilder, ScheduleRunnerPlugin},
     camera::{RenderTarget, visibility::RenderLayers},
     render::{
         render_resource::{TextureFormat, TextureUsages},
@@ -19,18 +20,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) fn requested() -> bool {
-    std::env::args().any(|a| a == "--feathrise-author-preview")
-}
 #[derive(Debug)]
 enum Output {
     Control(Packet),
     Capture(Packet, Image),
 }
-struct Shutdown {
-    reply: Option<Packet>,
-    started: Instant,
-    flushed: bool,
+enum Phase {
+    Running,
+    Stopping { reply: Option<Packet>, started: Instant, flushed: bool },
+    Finished,
 }
 #[derive(Resource)]
 struct Peer {
@@ -39,7 +37,7 @@ struct Peer {
     writer_done: async_channel::Receiver<Result<(), String>>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
-    stopping: Option<Shutdown>,
+    phase: Phase,
     project: String,
     session: u64,
     revision: u64,
@@ -47,47 +45,44 @@ struct Peer {
     // 一次预览可连续定位。序号独立于草稿修订，暂停或跳转前已经发出的异步截图必须失效。
     timeline_sequence: u64,
     capture_floor: u64,
-    error_sent: Option<(u64, String)>,
+    error_sent: bool,
     capture_pending: Option<(Entity, Instant)>,
     last_capture: Instant,
-    scene: Option<Entity>,
     camera: [f32; 3],
+}
+
+impl Peer {
+    fn accepts(&self, revision: u64, kind: &str) -> bool {
+        matches!(self.phase, Phase::Running) && !self.error_sent
+            && self.revision == revision && self.kind == kind
+    }
+
+    fn finish(&mut self, exit: &mut MessageWriter<AppExit>, result: AppExit) {
+        // AppExit 到帧末才被执行。先撤销采集权，阻止同帧 PostUpdate 或迟到的 GPU 回调再发业务包。
+        self.input.close();
+        self.phase = Phase::Finished;
+        exit.write(result);
+    }
 }
 #[derive(Resource)]
 struct Target(Handle<Image>);
 #[derive(Component)]
 struct PreviewCamera;
 
-pub(crate) fn run(project: crate::project::ProjectContext, plugin: impl Plugin) -> Result<(), String> {
-    std::env::set_current_dir(&project.root).map_err(|e| e.to_string())?;
-    let args: Vec<_> = std::env::args().collect();
-    let number = |key: &str| -> Result<u64, String> {
-        let mut positions = args
-            .iter()
-            .enumerate()
-            .filter(|(_, value)| value.as_str() == key);
-        let value = positions
-            .next()
-            .and_then(|(index, _)| args.get(index + 1))
-            .and_then(|value| value.parse().ok())
-            .filter(|v: &u64| *v > 0)
-            .ok_or_else(|| format!("作者预览参数{key}无效"))?;
-        if positions.next().is_some() {
-            return Err(format!("作者预览参数{key}重复"));
-        }
-        Ok(value)
-    };
-    let session = number("--preview-session")?;
-    let input_handle = usize::try_from(number("--ipc-read")?).map_err(|e| e.to_string())?;
-    let output_handle = usize::try_from(number("--ipc-write")?).map_err(|e| e.to_string())?;
-    if input_handle == output_handle || input_handle == usize::MAX || output_handle == usize::MAX {
-        return Err("作者预览必须使用两个不同且有效的继承管道句柄".into());
-    }
-    let (mut read, mut write) = crate::project::embedded::take_author_channels(input_handle, output_handle)?;
+pub(in crate::project) fn run(
+    mut app: App,
+    plugins: PluginGroupBuilder,
+    plugin: impl Plugin,
+    project: String,
+    session: u64,
+    read: usize,
+    write: usize,
+) -> Result<(), String> {
+    let (mut read, mut write) = crate::project::embedded::take_author_channels(read, write)?;
     let (hello, _) = wire::read(&mut read)?.ok_or("作者预览握手前断开")?;
     let actual = crate::project::embedded::author_executable_hash()?;
     if hello.message != "hello"
-        || hello.project != project.id
+        || hello.project != project
         || hello.session != session
         || hello.data["executable_sha256"] != actual
     {
@@ -137,85 +132,56 @@ pub(crate) fn run(project: crate::project::ProjectContext, plugin: impl Plugin) 
             let _ = writer_complete.try_send(Err("作者预览输出队列提前关闭".into()));
         })
         .map_err(|e| e.to_string())?;
-    output
-        .send(Output::Control(Packet {
-            project: project.id.clone(),
-            session,
-            revision: 0,
-            message: "ready".into(),
-            kind: String::new(),
-            data: serde_json::json!({"executable_sha256":actual}),
-        }))
-        .map_err(|e| e.to_string())?;
-    let display = feathrise_settings::StartupDisplayPreferences::default();
-    let policy = feathrise_settings::StartupWindowPolicy {
-        force_windowed: true,
-    };
-    let mut app = App::new();
-    #[cfg(feature = "function_hotpatch")]
-    app.init_resource::<bevy::ecs::HotPatchChanges>().add_message::<bevy::ecs::HotPatched>();
-    crate::app::prepare_vulkan_environment();
-    let assets = crate::project::assets::install(&mut app, &project)?;
-    let plugins = crate::project::config::default_plugins(policy, display, assets, false)
+    let plugins = plugins
         .disable::<WinitPlugin>()
         .set(WindowPlugin {
             primary_window: None,
             exit_condition: ExitCondition::DontExit,
             ..default()
         });
-    app.insert_resource(feathrise_scene_content::RuntimeAssetRoot::new(
-        project.asset_root(),
-    )?)
-    .insert_resource(project.clone())
-    .insert_resource(display)
-    .insert_resource(policy)
-    .insert_resource(crate::project::ProjectViewOrigin(Vec3::ZERO))
-    .insert_resource(feathrise_scene_core::state::EditorStartup)
-    .insert_resource(Peer {
+    app.insert_resource(Peer {
         input,
         output,
         writer_done,
         reader: Some(reader),
         writer: Some(writer),
-        stopping: None,
-        project: project.id,
+        phase: Phase::Running,
+        project: project.clone(),
         session,
         revision: 0,
         kind: String::new(),
         timeline_sequence: 0,
         capture_floor: 0,
-        error_sent: None,
+        error_sent: false,
         capture_pending: None,
         last_capture: Instant::now(),
-        scene: None,
         camera: [0.67, 0.25, 6.5],
     })
     .init_resource::<AuthorRuntimePreviewStatus>()
     .init_resource::<AuthorRuntimePreviewEvidence>()
     .add_plugins(plugins)
-    .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::from_millis(16)))
-    .add_plugins(
-        avian3d::PhysicsPlugins::default()
-            .build()
-            .disable::<avian3d::prelude::ColliderCachePlugin>(),
-    )
-    .add_plugins(bevy_hanabi::HanabiPlugin)
-    .add_plugins(plugin)
-    .add_systems(Startup, setup)
-    .add_systems(PreUpdate, receive)
-    .add_systems(
-        PostUpdate,
-        position_camera.before(bevy::transform::TransformSystems::Propagate),
-    )
-    .add_systems(
-        PostUpdate,
-        capture.in_set(AuthorRuntimePreviewCapture).after(bevy::transform::TransformSystems::Propagate),
-    );
-    if !app.is_plugin_added::<crate::app::game_plugins::SceneRuntimePlugin>() {
-        app.add_plugins(crate::app::game_plugins::SceneRuntimePlugin);
-    }
+    .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::from_millis(16)));
+    // 工程插件在 build 时通过 Status 识别离屏预览，不装玩家菜单、存档和默认工程场景。
+    install_physics_and_effects(&mut app);
+    app.add_plugins(plugin)
+        .add_systems(Startup, setup)
+        .add_systems(PreUpdate, receive)
+        .add_systems(
+            PostUpdate,
+            position_camera.before(bevy::transform::TransformSystems::Propagate),
+        )
+        .add_systems(
+            PostUpdate,
+            capture.in_set(AuthorRuntimePreviewCapture).after(bevy::transform::TransformSystems::Propagate),
+        );
+    install_scene_runtime(&mut app);
     #[cfg(feature = "validation")]
     super::validation::install(&mut app);
+    // 完成资产根校验和插件装配后才能确认本次进程。领域可见状态仍由实际截图回执证明。
+    app.world().resource::<Peer>().output.try_send(Output::Control(Packet {
+        project, session, revision: 0, message: "ready".into(), kind: String::new(),
+        data: serde_json::json!({"executable_sha256":actual}),
+    })).map_err(|e| e.to_string())?;
     match app.run() {
         bevy::app::AppExit::Success => Ok(()),
         e => Err(format!("作者预览退出失败：{e:?}")),
@@ -257,17 +223,19 @@ fn receive(
     mut evidence: ResMut<AuthorRuntimePreviewEvidence>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    if peer.stopping.is_some() {
+    if !matches!(peer.phase, Phase::Running) {
         finish_shutdown(&mut peer, &mut exit);
         return;
     }
-    if let Ok(result) = peer.writer_done.try_recv() {
-        let error = result
-            .err()
-            .unwrap_or_else(|| "输出线程在停止请求前结束".into());
-        error!("作者预览输出失败：{error}");
-        exit.write(AppExit::error());
-        return;
+    match peer.writer_done.try_recv() {
+        Err(async_channel::TryRecvError::Empty) => (),
+        result => {
+            let error = result.ok().and_then(Result::err)
+                .unwrap_or_else(|| "输出线程在停止请求前结束".into());
+            error!("作者预览输出失败：{error}");
+            peer.finish(&mut exit, AppExit::error());
+            return;
+        }
     }
     // Commands 在本次接收结束后才生效；同帧可同时收到暂停和恢复，须跟随队列逐包更新。
     let mut previous = clock.as_deref().map(|clock| (clock.cursor, clock.playing));
@@ -277,7 +245,7 @@ fn receive(
             Err(async_channel::TryRecvError::Empty) => break,
             Err(_) => {
                 error!("作者预览输入管道在停止请求前关闭");
-                exit.write(AppExit::error());
+                peer.finish(&mut exit, AppExit::error());
                 return;
             }
         };
@@ -285,7 +253,7 @@ fn receive(
             continue;
         }
         if packet.message == "timeline" {
-            if packet.revision == peer.revision && packet.kind == peer.kind
+            if peer.accepts(packet.revision, &packet.kind)
                 && let Some((sequence, cursor, playing)) = packet.timeline()
                 && sequence > peer.timeline_sequence
             {
@@ -304,7 +272,7 @@ fn receive(
             continue;
         }
         if packet.message == "camera" {
-            if packet.revision == peer.revision {
+            if packet.revision == peer.revision && !peer.error_sent && !peer.kind.is_empty() {
                 peer.camera = [
                     packet.data["yaw"]
                         .as_f64()
@@ -323,11 +291,11 @@ fn receive(
                 ..packet
             };
             peer.input.close();
-            peer.stopping = Some(Shutdown {
+            peer.phase = Phase::Stopping {
                 reply: Some(reply),
                 started: Instant::now(),
                 flushed: false,
-            });
+            };
             finish_shutdown(&mut peer, &mut exit);
             return;
         }
@@ -343,7 +311,7 @@ fn receive(
         peer.capture_floor = 0;
         previous = None;
         commands.remove_resource::<AuthorRuntimePreviewClock>();
-        peer.error_sent = None;
+        peer.error_sent = false;
         *status = AuthorRuntimePreviewStatus::default();
         *evidence = AuthorRuntimePreviewEvidence::default();
         if packet.message == "preview" {
@@ -352,58 +320,59 @@ fn receive(
                 kind: packet.kind,
                 payload: packet.data,
             });
-        } else if packet.message == "clear" {
+        } else {
+            // 根由领域插件拥有；SDK只清除引用，避免与领域clear在同一帧重复递归销毁。
             commands.remove_resource::<AuthorRuntimePreview>();
             commands.remove_resource::<AuthorRuntimePreviewScene>();
-            // 根由领域插件拥有；SDK只清除引用，避免与领域clear在同一帧重复递归销毁。
-            peer.scene = None;
         }
     }
 }
 
 fn finish_shutdown(peer: &mut Peer, exit: &mut MessageWriter<AppExit>) {
-    let Some(mut shutdown) = peer.stopping.take() else {
+    let Phase::Stopping { reply, started, flushed } = &mut peer.phase else {
         return;
     };
-    if let Some(reply) = shutdown.reply.take() {
-        match peer.output.try_send(Output::Control(reply)) {
+    if let Some(packet) = reply.take() {
+        match peer.output.try_send(Output::Control(packet)) {
             Ok(()) => (),
-            Err(mpsc::TrySendError::Full(Output::Control(reply))) => shutdown.reply = Some(reply),
+            Err(mpsc::TrySendError::Full(Output::Control(packet))) => *reply = Some(packet),
             Err(_) => {
                 error!("作者预览停止回执无法写入：输出线程已关闭");
-                exit.write(AppExit::error());
+                peer.finish(exit, AppExit::error());
                 return;
             }
         }
     }
-    match peer.writer_done.try_recv() {
-        Ok(Ok(())) => shutdown.flushed = true,
-        Ok(Err(error)) => {
-            error!("作者预览停止回执写入失败：{error}");
-            exit.write(AppExit::error());
-            return;
+    if !*flushed {
+        match peer.writer_done.try_recv() {
+            Ok(Ok(())) if reply.is_none() => *flushed = true,
+            Err(async_channel::TryRecvError::Empty) => (),
+            result => {
+                let error = result.ok().and_then(Result::err)
+                    .unwrap_or_else(|| "输出线程未确认本次停止回执".into());
+                error!("作者预览停止回执写入失败：{error}");
+                peer.finish(exit, AppExit::error());
+                return;
+            }
         }
-        Err(_) => (),
     }
     // 只读取完成标志；不join、不等待管道或GPU。父进程已经关闭发送端，读线程会在EOF真实结束。
-    if shutdown.flushed
+    if *flushed
         && peer.reader.as_ref().is_none_or(JoinHandle::is_finished)
         && peer.writer.as_ref().is_none_or(JoinHandle::is_finished)
     {
-        exit.write(AppExit::Success);
+        peer.finish(exit, AppExit::Success);
         return;
     }
-    if shutdown.started.elapsed() >= Duration::from_millis(1500) {
+    if started.elapsed() >= Duration::from_millis(1500) {
         error!(
             "作者预览停止超时：回执已刷入={}，输入线程结束={}，输出线程结束={}",
-            shutdown.flushed,
+            flushed,
             peer.reader.as_ref().is_none_or(JoinHandle::is_finished),
             peer.writer.as_ref().is_none_or(JoinHandle::is_finished)
         );
-        exit.write(AppExit::error());
-        return;
+        peer.finish(exit, AppExit::error());
     }
-    peer.stopping = Some(shutdown);
 }
 
 fn position_camera(
@@ -413,7 +382,7 @@ fn position_camera(
     mut cameras: Query<&mut Transform, With<PreviewCamera>>,
 ) {
     let Some(scene) =
-        scene.filter(|scene| scene.revision == peer.revision && scene.kind == peer.kind)
+        scene.filter(|scene| peer.accepts(scene.revision, &scene.kind))
     else {
         return;
     };
@@ -461,13 +430,6 @@ fn capture_evidence(
 }
 
 fn send_error(peer: &mut Peer, request: &AuthorRuntimePreview, error: &str) {
-    if peer
-        .error_sent
-        .as_ref()
-        .is_some_and(|(revision, kind)| *revision == request.revision && *kind == request.kind)
-    {
-        return;
-    }
     let packet = Packet {
         project: peer.project.clone(),
         session: peer.session,
@@ -477,7 +439,8 @@ fn send_error(peer: &mut Peer, request: &AuthorRuntimePreview, error: &str) {
         data: serde_json::json!({"message":error.chars().take(4096).collect::<String>()}),
     };
     if peer.output.try_send(Output::Control(packet)).is_ok() {
-        peer.error_sent = Some((request.revision, request.kind.clone()));
+        // 与宿主 Expected 一致，本次修订的失败已经交付，下一次 preview 才能恢复采集。
+        peer.error_sent = true;
     }
 }
 
@@ -493,10 +456,7 @@ fn capture(
     #[cfg(feature = "validation")] frame: Res<bevy::diagnostic::FrameCount>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    if peer.stopping.is_some() {
-        return;
-    }
-    let Some(request) = request else {
+    let Some(request) = request.filter(|r| peer.accepts(r.revision, &r.kind)) else {
         return;
     };
     if status.revision == request.revision
@@ -514,12 +474,11 @@ fn capture(
     else {
         return;
     };
-    peer.scene = Some(scene.root);
     if let Some((_, started)) = peer.capture_pending {
         if started.elapsed() >= Duration::from_secs(30) {
             // GPU回读没有结束就不归还槽或另起任务；明确退出，交父Job确认收口再重开。
             error!("作者预览GPU回读30秒内未结束");
-            exit.write(AppExit::error());
+            peer.finish(&mut exit, AppExit::error());
         }
         return;
     }
@@ -556,14 +515,15 @@ fn capture(
         .observe(
             move |mut event: On<ScreenshotCaptured>,
                   mut peer: ResMut<Peer>,
+                  status: Res<AuthorRuntimePreviewStatus>,
                   scene: Option<Res<AuthorRuntimePreviewScene>>| {
                 if peer.capture_pending.as_ref().map(|pending| pending.0) != Some(event.entity) {
                     return;
                 }
                 peer.capture_pending = None;
-                if peer.stopping.is_none()
-                    && peer.revision == packet.revision
-                    && peer.kind == packet.kind
+                if peer.accepts(packet.revision, &packet.kind)
+                    && status.ready && status.error.is_none()
+                    && status.revision == packet.revision && status.kind == packet.kind
                     && sequence >= peer.capture_floor
                     && scene.as_ref().is_some_and(|scene| {
                         scene.root == captured_root

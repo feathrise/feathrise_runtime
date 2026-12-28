@@ -70,6 +70,61 @@ fn stopping_app(runtime: super::resources::Runtime) -> App {
 }
 
 #[test]
+fn only_a_current_host_hello_can_start_the_embedded_channel() {
+    use super::transport::{CAPABILITIES, read_hello};
+    use feathrise_editor_protocol::{Envelope, Limits, Message, SessionGuard, SessionIdentity, write_frame};
+
+    let identity = SessionIdentity { project_id: "fixture".into(), session: 7, generation: 2 };
+    let capabilities = || CAPABILITIES.iter().map(|s| (*s).to_owned()).collect();
+    let hello = || Message::Hello { build_identity: "test".into(), capabilities: capabilities() };
+    let receive = |generation, message| {
+        let sender = SessionIdentity { generation, ..identity.clone() };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &Envelope::new(sender, 1, message), &Limits::default()).unwrap();
+        read_hello(&mut bytes.as_slice(), &mut SessionGuard::new(identity.clone()), "test")
+    };
+    assert!(matches!(receive(2, hello()), Ok(Message::Hello { .. })));
+    assert!(receive(1, hello()).is_err());
+    assert!(receive(3, hello()).is_err());
+    assert!(receive(2, Message::Ready {
+        pid: 1, hwnd: 2, world_id: 3, build_identity: "test".into(), capabilities: capabilities(),
+    }).is_err());
+}
+
+#[test]
+fn commands_before_window_ready_and_disconnects_revoke_gameplay_and_late_handoffs() {
+    use super::transport::{Inbound, test_runtime};
+    use feathrise_editor_protocol::Message;
+    for ready in [false, true] {
+        let (mut runtime, input, output) = test_runtime();
+        runtime.hello = true;
+        runtime.ready = ready;
+        runtime.native_result = Some((7, Ok(())));
+        let mut app = stopping_app(runtime);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
+        let late_mode = || Inbound::Control(Message::SetMode {
+            request_id: 7, mode: Mode::Editing, required_revision: 1,
+        });
+        if ready {
+            input.try_send(Inbound::Disconnected("断链".into())).unwrap();
+        }
+        input.try_send(late_mode()).unwrap();
+        super::systems::drive(app.world_mut());
+        assert_eq!(app.should_exit(), Some(AppExit::error()));
+        let runtime = app.world().non_send::<super::resources::Runtime>();
+        assert!(runtime.failed && runtime.stopping && runtime.input_suspended);
+        assert!(runtime.pending_mode.is_none() && runtime.native_result.is_none());
+        let state = app.world().resource::<EmbeddedProjectState>();
+        assert!(state.transitioning && state.mode == Mode::Playing);
+        assert!(!app.world().resource::<ButtonInput<KeyCode>>().pressed(KeyCode::KeyW));
+        assert!(matches!(output.try_recv().unwrap().message, Message::Failure { .. }));
+        super::systems::drive(app.world_mut());
+        assert!(output.try_recv().is_err());
+        assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
+    }
+}
+
+#[test]
 fn stop_is_terminal_even_when_a_native_mode_result_is_ready_in_the_same_frame() {
     use super::{resources::PendingMode, transport::{Inbound, test_runtime_with_writer, write_outgoing}};
     use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowCloseRequested};
@@ -81,8 +136,8 @@ fn stop_is_terminal_even_when_a_native_mode_result_is_ready_in_the_same_frame() 
     runtime.transport.send(Message::Status {
         world_id: 1, revision: 1, frame: 1, ticks: 0, mode: Mode::Playing,
     }).unwrap();
-    input.try_send(Inbound::Control(Message::Stop)).unwrap();
-    input.try_send(Inbound::Control(Message::Stop)).unwrap();
+    input.try_send(Inbound::Stop(1)).unwrap();
+    input.try_send(Inbound::Stop(1)).unwrap();
     let mut app = stopping_app(runtime);
     let primary = app.world_mut().spawn((Window::default(), PrimaryWindow,
         CursorOptions { grab_mode: CursorGrabMode::Locked, visible: false, ..default() })).id();
@@ -118,9 +173,36 @@ fn stop_is_terminal_even_when_a_native_mode_result_is_ready_in_the_same_frame() 
 }
 
 #[test]
+fn retirement_backpressure_can_wait_but_a_dead_worker_must_end_the_session() {
+    use super::{resources::Runtime, transport::{Inbound, test_runtime}};
+    use feathrise_editor_protocol::Message;
+    let (mut runtime, input, output) = test_runtime();
+    let (retire, receiver) = std::sync::mpsc::sync_channel::<Box<dyn Send>>(1);
+    assert!(retire.try_send(Box::new(())).is_ok());
+    runtime.transport.retire = retire;
+    runtime.retired = Some(Box::new(()));
+    input.try_send(Inbound::Stop(1)).unwrap();
+    let mut app = stopping_app(runtime);
+    app.init_resource::<feathrise_scene_core::input::EditorInputState>();
+    super::systems::drive(app.world_mut());
+    assert!(app.should_exit().is_none());
+    let runtime = app.world().non_send::<Runtime>();
+    assert!(!runtime.stopping && runtime.retired.is_some());
+
+    drop(receiver);
+    super::systems::drive(app.world_mut());
+    let runtime = app.world().non_send::<Runtime>();
+    assert!(runtime.failed && runtime.stopping && runtime.retired.is_some());
+    assert_eq!(app.should_exit(), Some(AppExit::error()));
+    assert!(matches!(output.try_recv().unwrap().message, Message::Failure { .. }));
+    super::systems::drive(app.world_mut());
+    assert!(output.try_recv().is_err());
+    assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
+}
+
+#[test]
 fn stop_write_failure_or_disconnection_exits_once_as_failure() {
     use super::transport::{Inbound, test_runtime_with_writer, write_outgoing};
-    use feathrise_editor_protocol::Message;
     use std::io::{self, Write};
 
     struct FailedFlush;
@@ -135,7 +217,7 @@ fn stop_write_failure_or_disconnection_exits_once_as_failure() {
 
     for writer_returns_error in [true, false] {
         let (runtime, input, output, writer_done) = test_runtime_with_writer(1);
-        input.try_send(Inbound::Control(Message::Stop)).unwrap();
+        input.try_send(Inbound::Stop(1)).unwrap();
         let mut app = stopping_app(runtime);
         super::systems::drive(app.world_mut());
         assert!(app.should_exit().is_none());
@@ -212,12 +294,243 @@ fn only_a_genuinely_empty_initial_world_can_bypass_scene_readiness() {
 }
 
 #[test]
+fn same_scene_drafts_do_not_restart_loading_or_reset_a_live_view() {
+    use feathrise_scene_content::{ActiveDynamicScene, SceneId};
+    use feathrise_scene_core::state::{PendingSceneTransition, ScenePhase};
+    for (phase, exit) in [(ScenePhase::Loading, false), (ScenePhase::Active, false), (ScenePhase::Active, true)] {
+        let mut world = World::new();
+        let id = SceneId("MAP-DRAFT".into());
+        world.insert_resource(State::new(phase));
+        world.insert_resource(ActiveDynamicScene { scene_id: Some(id.clone()) });
+        world.insert_resource(crate::project::ProjectViewOrigin(Vec3::X));
+        world.init_resource::<NextState<ScenePhase>>();
+        if exit {
+            world.resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Idle);
+        }
+        let original = PendingSceneTransition::named(ScenePhase::Active, "加载中");
+        if phase == ScenePhase::Loading {
+            world.insert_resource(original.clone());
+        }
+        super::systems::select_snapshot_scene(&mut world, id, "新草稿".into());
+        let pending = world.get_resource::<PendingSceneTransition>().map(PendingSceneTransition::transaction);
+        assert_eq!(pending, (phase == ScenePhase::Loading).then_some(original.transaction()));
+        let next = world.resource::<NextState<ScenePhase>>();
+        if exit {
+            assert!(matches!(next, NextState::Pending(ScenePhase::Idle)));
+        } else {
+            assert!(matches!(next, NextState::Unchanged));
+        }
+        assert_eq!(world.resource::<crate::project::ProjectViewOrigin>().0, Vec3::X);
+    }
+}
+
+fn tree_snapshot(id: &feathrise_scene_content::SceneId) -> super::snapshot::PreparedSnapshot {
+    super::snapshot::PreparedSnapshot {
+        transaction: 2,
+        revision: 2,
+        generation: 2,
+        scene_id: id.clone(),
+        name: "新场景".into(),
+        files: default(),
+        paths: default(),
+        reload_paths: default(),
+        reads: default(),
+        heights: default(),
+        height_overrides: default(),
+        height_bindings: super::tool_brush::HeightSourceBindings::new(id.clone(), 2),
+        placements: None,
+        scene_motion: feathrise_scene_content::SceneMotionPreviewSource::from_glb(id.clone(), "scenes/TREE-NEW/scene.glb"),
+        clear_vegetation: false,
+        clear_water: false,
+    }
+}
+
+#[test]
+fn stop_before_snapshot_publication_uses_the_hosts_generation_and_waits_for_flush() {
+    check_snapshot_stop(SnapshotStop::Flushed);
+}
+
+#[test]
+fn stopping_an_unapplied_scene_handles_rejection_and_broken_pipes() {
+    for outcome in [SnapshotStop::Rejected, SnapshotStop::WriteFailed, SnapshotStop::WriterClosed] {
+        check_snapshot_stop(outcome);
+    }
+}
+
+enum SnapshotStop { Flushed, Rejected, WriteFailed, WriterClosed }
+
+fn check_snapshot_stop(outcome: SnapshotStop) {
+    use super::{resources::Runtime, systems::drive, transport::{Inbound, test_runtime_with_writer, write_outgoing}};
+    use feathrise_editor_protocol::{Disposition, Limits, Message, SessionGuard, read_frame};
+    use feathrise_scene_content::{ActiveDynamicScene, SceneId};
+    use feathrise_scene_core::{input::EditorInputState, state::PendingSceneTransition};
+
+    // 宿主先推进会话代次再发完整快照。来源尚未发布时旧图仍可发心跳，停止回执必须属于新代。
+    let (mut runtime, input, output, done) = test_runtime_with_writer(1);
+    let mut host = SessionGuard::new(runtime.transport.identity.clone());
+    host.advance_generation(2).unwrap();
+    runtime.hello = true;
+    runtime.ready = true;
+    runtime.last_status = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let mut app = stopping_app(runtime);
+    let old = SceneId("TREE-OLD".into());
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin { watch_for_changes_override: Some(false), ..default() }))
+        .init_resource::<EditorInputState>()
+        .insert_resource(ActiveDynamicScene { scene_id: Some(old.clone()) });
+    app.world_mut().resource_mut::<EmbeddedProjectState>().mode = Mode::Editing;
+    if matches!(outcome, SnapshotStop::Rejected) {
+        input.try_send(Inbound::Rejected { transaction: 2, generation: 2, reason: "无效快照".into() }).unwrap();
+    } else {
+        input.try_send(Inbound::Snapshot(tree_snapshot(&SceneId("TREE-NEW".into())))).unwrap();
+        drive(app.world_mut());
+        let runtime = app.world().non_send::<Runtime>();
+        assert!(runtime.pending.as_ref().is_some_and(|p| !p.published && p.quiescent_frame.is_some()));
+    }
+    input.try_send(Inbound::Stop(2)).unwrap();
+    drive(app.world_mut());
+    assert!(app.should_exit().is_none());
+
+    // 一个槽已由旧图心跳或新图拒绝占据，腾出后只能补发一次 Stopped。
+    let preceding = output.try_recv().unwrap();
+    if matches!(outcome, SnapshotStop::Rejected) {
+        assert!(matches!(preceding.message, Message::Failure { request_id: 2, .. }));
+        assert_eq!(host.accept(&preceding).unwrap(), Disposition::Current);
+    } else {
+        assert!(matches!(preceding.message, Message::Status { revision: 1, .. }));
+        assert_eq!(host.accept(&preceding).unwrap(), Disposition::StaleGeneration);
+    }
+    drive(app.world_mut());
+    let stopped = output.try_recv().unwrap();
+    assert!(matches!(stopped.message, Message::Stopped));
+    assert_eq!(stopped.sequence, preceding.sequence + 1);
+    assert_eq!(stopped.identity.generation, 2);
+    if !matches!(outcome, SnapshotStop::Rejected) {
+        assert_eq!(app.world().non_send::<Runtime>().transport.identity.generation, 1,
+            "只有停止回执切代，不能提前采用旧世界仍在等待的新快照");
+    }
+    drive(app.world_mut());
+    assert!(app.should_exit().is_none(), "停止回执入队后还要等待写线程确认");
+    let expected = match outcome {
+        SnapshotStop::Flushed | SnapshotStop::Rejected => {
+            let mut bytes = Vec::new();
+            done.try_send(write_outgoing(&mut bytes, [stopped])).unwrap();
+            let written = read_frame(&mut bytes.as_slice(), &Limits::default()).unwrap().unwrap();
+            assert_eq!(host.accept(&written).unwrap(), Disposition::Current, "宿主不能丢弃换图期间的停止应答");
+            AppExit::Success
+        }
+        SnapshotStop::WriteFailed => {
+            let result = write_outgoing(&mut [0u8; 0][..], [stopped]);
+            assert!(result.is_err());
+            done.try_send(result).unwrap();
+            AppExit::error()
+        }
+        SnapshotStop::WriterClosed => AppExit::error(),
+    };
+    drop(done);
+    drive(app.world_mut());
+    assert_eq!(app.should_exit(), Some(expected));
+    drive(app.world_mut());
+    assert_eq!(app.world().resource::<Messages<AppExit>>().len(), 1);
+    assert_eq!(app.world().resource::<EmbeddedProjectState>().revision, 1);
+    assert_eq!(app.world().resource::<ActiveDynamicScene>().scene_id.as_ref(), Some(&old));
+    assert!(!app.world().contains_resource::<PendingSceneTransition>());
+    assert!(output.try_recv().is_err(), "已停止的快照不得回填 SnapshotApplied");
+}
+
+#[test]
+fn missing_catalog_entry_waits_for_adoption_but_failure_and_stop_are_terminal() {
+    use super::{resources::{ApplyingSnapshot, Runtime}, systems::drive, transport::{Inbound, test_runtime_with_writer}};
+    use bevy::asset::AssetPlugin;
+    use feathrise_editor_protocol::Message;
+    use feathrise_scene::{DynamicSceneRuntimePhase, DynamicSceneRuntimeStatus};
+    use feathrise_scene_content::{ActiveDynamicScene, SceneContentHandles, SceneContentPlugin, SceneContentRegistry, SceneId, SCENE_CATALOG_ASSET_PATH};
+    use feathrise_scene_core::{input::EditorInputState, state::{PendingSceneTransition, ScenePhase}};
+
+    enum Outcome { Adopt, RecoveredBeforeDrive, Fail, Stop }
+    for outcome in [Outcome::Adopt, Outcome::RecoveredBeforeDrive, Outcome::Fail, Outcome::Stop] {
+        let id = SceneId("TREE-NEW".into());
+        let (mut runtime, input, output, writer) = test_runtime_with_writer(4);
+        let (retire, _retired) = std::sync::mpsc::sync_channel(1);
+        runtime.transport.retire = retire;
+        let mut value = tree_snapshot(&id);
+        value.paths.push(SCENE_CATALOG_ASSET_PATH.into());
+        value.reads = Arc::new(BTreeMap::from([(SCENE_CATALOG_ASSET_PATH.into(), SourceEvidence::default())]));
+        let reads = value.reads.clone();
+        let source = &reads[SCENE_CATALOG_ASSET_PATH];
+        source.read.store(true, Ordering::Release);
+        // 模拟来源表已经发布，生产 loader 读到新目录，尚未发出该版本的资产事件。
+        runtime.transport.identity.generation = value.generation;
+        runtime.source_reads = reads.clone();
+        runtime.paths = std::mem::take(&mut value.paths);
+        runtime.sources_settled = false;
+        runtime.sources_ready = false;
+        runtime.pending = Some(ApplyingSnapshot { value, published: true, cursor: 0, quiescent_frame: None });
+        let mut app = stopping_app(runtime);
+        app.add_plugins((MinimalPlugins, AssetPlugin {
+            file_path: format!("{}/examples/support/assets", env!("CARGO_MANIFEST_DIR")),
+            watch_for_changes_override: Some(false), ..default()
+        }, SceneContentPlugin))
+            .init_resource::<EditorInputState>()
+            .init_resource::<feathrise_portal::PortalDestination>()
+            .init_resource::<NextState<ScenePhase>>()
+            .insert_resource(State::new(ScenePhase::Active))
+            .insert_resource(ActiveDynamicScene { scene_id: Some(id.clone()) })
+            .insert_resource(crate::project::ProjectViewOrigin(Vec3::X));
+        let catalog = app.world().resource::<AssetServer>().load(SCENE_CATALOG_ASSET_PATH);
+        app.insert_resource(SceneContentRegistry { catalog, revision: 1, scenes: default(), last_error: None });
+        drive(app.world_mut());
+        assert!(output.try_recv().is_err());
+        assert!(!app.world().contains_resource::<PendingSceneTransition>());
+        assert_eq!(app.world().resource::<EmbeddedProjectState>().revision, 1);
+
+        match outcome {
+            Outcome::Adopt => super::source_readiness::record_applied(source),
+            Outcome::RecoveredBeforeDrive => {
+                // 旧图检查排入 Idle，接着生产目录已补回同 ID，最后才执行快照采用。
+                app.world_mut().resource_mut::<NextState<ScenePhase>>().set_if_different(ScenePhase::Idle);
+                app.insert_resource(DynamicSceneRuntimeStatus {
+                    phase: DynamicSceneRuntimePhase::Failed, scene_id: Some(id.clone()), ..default()
+                });
+                let mut registry = app.world_mut().resource_mut::<SceneContentRegistry>();
+                registry.revision += 1;
+                registry.scenes.insert(id, SceneContentHandles {
+                    manifest: default(), placements: default(), portals: default(), characters_path: None,
+                    surface: None, vegetation: None, water: None, boundaries: None,
+                });
+                super::source_readiness::record_applied(source);
+            }
+            Outcome::Fail => source.failed.store(true, Ordering::Release),
+            Outcome::Stop => {
+                input.try_send(Inbound::Stop(2)).unwrap();
+                drive(app.world_mut());
+                let stopped = output.try_recv().unwrap();
+                assert!(matches!(stopped.message, Message::Stopped));
+                assert_eq!(stopped.identity.generation, 2);
+                writer.try_send(Ok(())).unwrap();
+                drive(app.world_mut());
+                assert_eq!(app.should_exit(), Some(AppExit::Success));
+                assert!(!app.world().contains_resource::<PendingSceneTransition>());
+                assert_eq!(app.world().resource::<EmbeddedProjectState>().revision, 1);
+                continue;
+            }
+        }
+        drive(app.world_mut());
+        assert!(matches!(output.try_recv().unwrap().message, Message::SnapshotApplied { revision: 2, .. }));
+        assert!(app.world().resource::<PendingSceneTransition>().fresh_world);
+        assert!(matches!(app.world().resource::<NextState<ScenePhase>>(), NextState::Pending(ScenePhase::Loading)));
+        if matches!(outcome, Outcome::Fail) {
+            drive(app.world_mut());
+            let runtime = app.world().non_send::<Runtime>();
+            assert!(runtime.sources_settled && runtime.source_failed && !runtime.sources_ready);
+        }
+    }
+}
+
+#[test]
 fn scene_tree_queries_wait_for_the_new_scene_to_be_active() {
     use super::{
         scene_tree,
-        snapshot::PreparedSnapshot,
         systems::{HeightSources, drive},
-        tool_brush::HeightSourceBindings,
         transport::Inbound,
     };
     use bevy::{asset::AssetPlugin, state::state::StateTransition};
@@ -321,26 +634,7 @@ fn scene_tree_queries_wait_for_the_new_scene_to_be_active() {
     drive(world);
 
     let next = SceneId("TREE-NEW".into());
-    input
-        .try_send(Inbound::Snapshot(PreparedSnapshot {
-            transaction: 2,
-            revision: 2,
-            generation: 2,
-            scene_id: next.clone(),
-            name: "新场景".into(),
-            files: default(),
-            paths: default(),
-            reload_paths: default(),
-            reads: default(),
-            heights: default(),
-            height_overrides: default(),
-            height_bindings: HeightSourceBindings::new(next.clone(), 2),
-            placements: None,
-            scene_motion: SceneMotionPreviewSource::from_glb(next.clone(), "scenes/TREE-NEW/scene.glb"),
-            clear_vegetation: false,
-            clear_water: false,
-        }))
-        .unwrap();
+    input.try_send(Inbound::Snapshot(tree_snapshot(&next))).unwrap();
     drive(world);
     drive(world);
     let applied = output
@@ -351,6 +645,12 @@ fn scene_tree_queries_wait_for_the_new_scene_to_be_active() {
     assert!(matches!(applied.message, Message::SnapshotApplied { transaction: 2, revision: 2 }));
     assert_eq!(*world.resource::<State<ScenePhase>>().get(), ScenePhase::Active);
     assert_eq!(world.resource::<ActiveDynamicScene>().scene_id.as_ref(), Some(&next));
+    let destination = world.resource::<feathrise_portal::PortalDestination>();
+    assert_eq!(destination.dynamic_scene_id.as_deref(), Some(next.as_str()));
+    assert_eq!(destination.spawn_pos, Some(Vec3::ZERO));
+    let transition = world.resource::<feathrise_scene_core::state::PendingSceneTransition>();
+    assert!(transition.fresh_world);
+    assert_eq!(transition.display_name(), "新场景");
     let motion = world.resource::<SceneMotionPreviewSource>();
     assert_eq!(motion.scene_id, next);
     assert_eq!(motion.path.to_string(), "scenes/TREE-NEW/scene.glb#SceneMotion");

@@ -9,7 +9,8 @@ use super::{
 use bevy::prelude::*;
 use feathrise_editor_protocol::{Message, Mode};
 use feathrise_scene_core::input::EditorInputState;
-use feathrise_scene_content::{ActiveDynamicScene, SceneId, SceneMotionPreviewSource, SparseHeightLiveOverride, TerrainId};
+use feathrise_scene_content::{ActiveDynamicScene, SCENE_CATALOG_ASSET_PATH, SceneContentRegistry,
+    SceneId, SceneMotionPreviewSource, SparseHeightLiveOverride, TerrainId};
 use feathrise_scene::{
     DynamicSceneBoundaryPhase, DynamicSceneBoundaryStatus, DynamicSceneRuntimePhase,
     DynamicSceneRuntimeStatus, DynamicVegetationPhase, DynamicVegetationStatus, DynamicWaterPhase,
@@ -49,6 +50,8 @@ pub(super) fn drive(world: &mut World) {
         return;
     };
     if runtime.failed {
+        // First 的原生窗口失败也会进入这一帧，不能再开放后续玩法系统。
+        stop_session(world, &mut runtime);
         world.insert_non_send(runtime);
         return;
     }
@@ -73,11 +76,24 @@ pub(super) fn drive(world: &mut World) {
             message: error,
         });
         runtime.failed = true;
-        #[cfg(feature = "function_hotpatch")]
-        super::hotpatch::stop(world);
+        stop_session(world, &mut runtime);
         world.write_message(AppExit::error());
     }
     world.insert_non_send(runtime);
+}
+
+/// 主动停止、窗口失败和控制断链都立即撤销玩法输入及旧转场的采用权。
+/// 只有收到 Stop 的正常路径才会由 drive 等待写线程确认 Stopped 已送入管道。
+fn stop_session(world: &mut World, runtime: &mut Runtime) {
+    if runtime.stopping { return; }
+    #[cfg(feature = "function_hotpatch")]
+    super::hotpatch::stop(world);
+    runtime.stopping = true;
+    runtime.pending_mode = None;
+    runtime.native_handoff = None;
+    runtime.native_result = None;
+    runtime.window_return_requested = false;
+    super::window::suspend_input(world, runtime);
 }
 
 fn drive_inner(world: &mut World, runtime: &mut Runtime) -> Result<(), String> {
@@ -87,11 +103,15 @@ fn drive_inner(world: &mut World, runtime: &mut Runtime) -> Result<(), String> {
         return Err("生产资产事件超过本次采用预算，来源完成证据丢失，请重连工程视口".into());
     }
     if let Some(value) = runtime.retired.take() {
-        if let Err(error) = runtime.transport.retire.try_send(value) {
-            runtime.retired = Some(match error {
-                std::sync::mpsc::TrySendError::Full(value)
-                | std::sync::mpsc::TrySendError::Disconnected(value) => value,
-            });
+        use std::sync::mpsc::TrySendError;
+        match runtime.transport.retire.try_send(value) {
+            Ok(()) => (),
+            Err(TrySendError::Full(value)) => runtime.retired = Some(value),
+            Err(TrySendError::Disconnected(value)) => {
+                // 退役线程已退出，继续等待会永久阻塞 Stop。大对象随 App 退出释放。
+                runtime.retired = Some(value);
+                return Err("工程来源退役线程已结束".into());
+            }
         }
     }
     // 大来源尚未交给后台释放时暂停消费；管道队列和退役队列各自有界，禁止帧内堆积快照。
@@ -111,6 +131,15 @@ fn drive_inner(world: &mut World, runtime: &mut Runtime) -> Result<(), String> {
             };
             match input {
                 Inbound::Disconnected(reason) => return Err(reason),
+                Inbound::Stop(generation) => {
+                    runtime.transport.begin_stop(generation);
+                    stop_session(world, runtime);
+                    return Ok(());
+                }
+                // Hello 只证明管道身份。窗口尚未实际绑定时，宿主只可取消启动。
+                ref input if !runtime.ready && !matches!(
+                    input, Inbound::Control(Message::Hello { .. })
+                ) => return Err("常驻视口握手就绪前不能接收业务命令".into()),
                 Inbound::Rejected {
                     transaction,
                     generation,
@@ -148,9 +177,8 @@ fn drive_inner(world: &mut World, runtime: &mut Runtime) -> Result<(), String> {
                 Inbound::Preview(value) => super::preview::receive(world, runtime, value)?,
                 Inbound::SceneTree(request) => runtime.scene_tree.request(request),
                 Inbound::Control(message) => {
-                    let terminal = matches!(message, Message::ApplyCodePatch { .. } | Message::Stop);
+                    let terminal = matches!(message, Message::ApplyCodePatch { .. });
                     receive_control(world, runtime, message)?;
-                    if runtime.stopping { return Ok(()); }
                     // 同一帧入槽后也立即结束消费，不能让后续模式／场景消息越过刚开启的补丁事务。
                     if terminal { break; }
                 }
@@ -217,7 +245,7 @@ fn publish_component_catalog(world: &World, runtime: &mut Runtime) -> Result<(),
 mod component_catalog_tests;
 
 fn receive_control(
-    world: &mut World,
+    _world: &mut World,
     runtime: &mut Runtime,
     message: Message,
 ) -> Result<(), String> {
@@ -230,7 +258,7 @@ fn receive_control(
         }
         #[cfg(feature = "function_hotpatch")]
         Message::ApplyCodePatch { patch_id, source_generation, base_build, artifact, sha256 } => {
-            super::hotpatch::receive(world, runtime, patch_id, source_generation, base_build, artifact, sha256);
+            super::hotpatch::receive(_world, runtime, patch_id, source_generation, base_build, artifact, sha256);
         }
         Message::SetCamera { camera } => runtime.camera = Some(camera),
         Message::SetAuthorView { view } => runtime.author_view = Some(view),
@@ -272,16 +300,6 @@ fn receive_control(
                 started: Instant::now(),
                 native_started: false,
             });
-        }
-        Message::Stop => {
-            #[cfg(feature = "function_hotpatch")]
-            super::hotpatch::stop(world);
-            runtime.stopping = true;
-            runtime.pending_mode = None;
-            runtime.native_handoff = None;
-            runtime.native_result = None;
-            runtime.window_return_requested = false;
-            super::window::suspend_input(world, runtime);
         }
         _ => return Err("工程端收到不属于宿主命令方向的消息".into()),
     }
@@ -380,6 +398,16 @@ fn publish_snapshot(world: &mut World, runtime: &mut Runtime) -> Result<(), Stri
     if end != pending.value.reload_paths.len() {
         return Ok(());
     }
+    // 新建图只存在于本次内存目录。旧目录明确缺图时，不能先进入 Active 触发缺图回退。
+    // 只等这次受管目录的生产回执，不等整张图，失败也结束等待。Stop 仍由 drive 优先处理。
+    if catalog_missing(world, &pending.value.scene_id)
+        && let Some(source) = runtime.source_reads.get(SCENE_CATALOG_ASSET_PATH)
+        && !source.failed.load(std::sync::atomic::Ordering::Acquire)
+        && !super::source_readiness::adopted(source)
+        && server.get_handle_untyped(SCENE_CATALOG_ASSET_PATH).is_some()
+    {
+        return Ok(());
+    }
     if let Some(placements) = pending.value.placements.as_mut() {
         let Some(old) = placements.apply(world, &mut runtime.previews)? else { return Ok(()); };
         runtime.retired = Some(Box::new((runtime.retired.take(), old)));
@@ -387,7 +415,6 @@ fn publish_snapshot(world: &mut World, runtime: &mut Runtime) -> Result<(), Stri
     }
     let pending = runtime.pending.take().unwrap();
     let value = pending.value;
-    let scene_changed = world.resource::<ActiveDynamicScene>().scene_id.as_ref() != Some(&value.scene_id);
     if world.get_resource::<SceneMotionPreviewSource>() != value.scene_motion.as_ref() {
         if let Some(source) = value.scene_motion { world.insert_resource(source); }
         else { world.remove_resource::<SceneMotionPreviewSource>(); }
@@ -404,21 +431,7 @@ fn publish_snapshot(world: &mut World, runtime: &mut Runtime) -> Result<(), Stri
         sources: value.height_overrides,
         ..default()
     });
-    if scene_changed {
-        world.resource_mut::<crate::project::ProjectViewOrigin>().0 = Vec3::ZERO;
-        world
-            .resource_mut::<ActiveDynamicScene>()
-            .select(value.scene_id.clone());
-        let mut destination = world.resource_mut::<feathrise_portal::PortalDestination>();
-        destination.dynamic_scene_id = Some(value.scene_id.0.clone());
-        destination.spawn_pos = Some(Vec3::ZERO); // 热切换默认从原点按地面射线落位。
-        world.insert_resource(
-            PendingSceneTransition::named(ScenePhase::Active, &value.name).with_fresh_world(),
-        );
-        world
-            .resource_mut::<NextState<ScenePhase>>()
-            .set(ScenePhase::Loading);
-    }
+    select_snapshot_scene(world, value.scene_id, value.name);
     world.resource_mut::<EmbeddedProjectState>().revision = value.revision;
     runtime.retired = Some(Box::new((
         runtime.retired.take(),
@@ -437,6 +450,30 @@ fn publish_snapshot(world: &mut World, runtime: &mut Runtime) -> Result<(), Stri
         revision: value.revision,
     })?;
     Ok(())
+}
+
+fn catalog_missing(world: &World, id: &SceneId) -> bool {
+    world.get_resource::<SceneContentRegistry>()
+        .is_some_and(|registry| registry.revision != 0 && registry.handles(id).is_none())
+}
+
+/// 缺图回退及回退当帧都保留场景 ID。修复后须重试，同图加载中和正常运行中的草稿则原地更新。
+pub(super) fn select_snapshot_scene(world: &mut World, id: SceneId, name: String) {
+    if world.resource::<ActiveDynamicScene>().scene_id.as_ref() == Some(&id) {
+        // 缺图守卫可能已经要求退出，随后目录才在同一 Update 修复。正常退出仍归调用方。
+        let failed_exit = matches!(world.get_resource::<NextState<ScenePhase>>(),
+            Some(NextState::Pending(ScenePhase::Idle) | NextState::PendingIfDifferent(ScenePhase::Idle)))
+            && world.get_resource::<DynamicSceneRuntimeStatus>().is_some_and(|status| {
+                status.scene_id.as_ref() == Some(&id) && status.phase == DynamicSceneRuntimePhase::Failed
+            });
+        match world.resource::<State<ScenePhase>>().get() {
+            ScenePhase::Idle => (),
+            ScenePhase::Active if catalog_missing(world, &id) || failed_exit => (),
+            _ => return,
+        }
+    }
+    world.resource_mut::<crate::project::ProjectViewOrigin>().0 = Vec3::ZERO;
+    crate::project::app::enter_project_scene(world, id, name);
 }
 
 fn poll_source_readiness(world: &World, runtime: &mut Runtime) {
@@ -676,14 +713,13 @@ mod native_result_tests {
 pub(super) fn reset_mode_input(world: &mut World, mode: Mode) {
     super::input_handoff::clear(world);
     if mode == Mode::Editing {
-        use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+        use bevy::window::{CursorOptions, PrimaryWindow};
         // 角色控制器可能锁住真实游戏子窗口；返回作者前释放锁定，不能只清按键状态。
         for mut cursor in world
             .query_filtered::<&mut CursorOptions, With<PrimaryWindow>>()
             .iter_mut(world)
         {
-            cursor.grab_mode = CursorGrabMode::None;
-            cursor.visible = true;
+            crate::project::app::release_cursor(&mut cursor);
         }
     }
 }

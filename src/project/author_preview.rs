@@ -4,7 +4,7 @@ mod service;
 #[cfg(feature = "validation")]
 pub mod validation;
 pub mod wire;
-pub(crate) use service::{requested, run};
+pub(super) use service::run;
 
 /// 预览独占层，不与场景、玩家及作者手柄共享可见性。
 pub const AUTHOR_RUNTIME_PREVIEW_LAYER: usize = 30;

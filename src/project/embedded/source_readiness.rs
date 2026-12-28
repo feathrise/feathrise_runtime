@@ -128,7 +128,7 @@ mod tests {
         transport::{Inbound, test_runtime},
     };
     use feathrise_editor_protocol::{Message, Mode};
-    use feathrise_scene_core::input::EditorInputState;
+    use feathrise_scene_core::{input::EditorInputState, state::{PendingSceneTransition, ScenePhase}};
     use std::{
         path::Path,
         sync::{Arc, mpsc},
@@ -201,6 +201,10 @@ mod tests {
             .init_asset::<ProbeAsset>()
             .register_asset_loader(ProbeLoader(repair_gate))
             .init_resource::<EditorInputState>()
+            .insert_resource(State::new(ScenePhase::Idle))
+            .init_resource::<NextState<ScenePhase>>()
+            .init_resource::<feathrise_portal::PortalDestination>()
+            .insert_resource(crate::project::ProjectViewOrigin(Vec3::X))
             .insert_resource(EmbeddedProjectState {
                 mode: Mode::Editing,
                 revision: 1,
@@ -223,6 +227,9 @@ mod tests {
         }).is_ok());
 
         let (mut runtime, input, output) = test_runtime();
+        // 只测握手后的资产修复路径，轮询期间的状态心跳不算事务回执。
+        runtime.ready = true;
+        let reply = || output.try_iter().find(|frame| !matches!(frame.message, Message::Status { .. })).unwrap();
         let (retire, _retired) = mpsc::sync_channel(1);
         runtime.transport.retire = retire;
         runtime.paths.push(SOURCE.into());
@@ -250,7 +257,7 @@ mod tests {
             required_revision: 1,
         })).unwrap();
         app.update();
-        assert!(matches!(output.try_recv().unwrap().message,
+        assert!(matches!(reply().message,
             Message::Failure { request_id: 7, code, .. } if code == "source-load-failed"));
 
         let repaired = evidence();
@@ -275,10 +282,15 @@ mod tests {
         update_until(&mut app, |_| repaired[SOURCE].read.load(Ordering::Acquire));
         app.update();
         assert_eq!(app.world().resource::<EmbeddedProjectState>().revision, 2);
+        // 回退到 Idle 后，修复同一张图的完整快照也要重新进入正式加载事务。
+        assert!(matches!(app.world().resource::<NextState<ScenePhase>>(), NextState::Pending(ScenePhase::Loading)));
+        let request = app.world().resource::<PendingSceneTransition>();
+        assert!(request.fresh_world && request.display_name() == "修复后的场景");
+        assert_eq!(app.world().resource::<crate::project::ProjectViewOrigin>().0, Vec3::ZERO);
         assert!(dependencies_failed() && !adopted(&repaired[SOURCE]));
         let runtime = app.world().non_send::<Runtime>();
         assert!(!runtime.sources_settled && !runtime.source_failed);
-        assert!(matches!(output.try_recv().unwrap().message,
+        assert!(matches!(reply().message,
             Message::SnapshotApplied { transaction: 2, revision: 2 }));
 
         release.try_send(()).unwrap();

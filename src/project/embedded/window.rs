@@ -5,6 +5,7 @@ use super::{
     resources::{GameWindowLease, NativeGeometry, NativeHandoff, NativePlacement, NativeStage, Runtime, Viewport},
     transport::CAPABILITIES,
 };
+use crate::project::app::release_cursor;
 use bevy::{
     ecs::system::NonSendMarker,
     prelude::*,
@@ -150,7 +151,7 @@ pub(super) fn close_requested(
 pub(super) fn synchronize(
     _thread: NonSendMarker,
     mut runtime: NonSendMut<Runtime>,
-    state: Res<EmbeddedProjectState>,
+    mut state: ResMut<EmbeddedProjectState>,
     monitors: Option<Res<bevy::winit::WinitMonitors>>,
     mut windows: Query<(Entity, &mut Window, &mut CursorOptions, Option<&RawHandleWrapper>), With<PrimaryWindow>>,
     mut resized: MessageWriter<WindowResized>,
@@ -174,7 +175,12 @@ pub(super) fn synchronize(
             }
             if runtime.input_suspended { release_cursor(&mut cursor); }
         }
-        Err(error) => fail(&mut runtime, error, &mut exit),
+        Err(error) => {
+            // First 早于 FixedUpdate，不能等 Update 的控制系统收口时才暂停角色。
+            state.transitioning = true;
+            release_cursor(&mut cursor);
+            fail(&mut runtime, error, &mut exit);
+        }
     }
 }
 
@@ -225,18 +231,16 @@ pub(super) fn capture_requests(
             let native = windows.get_window(entity).ok_or("鼠标交接缺少本工程Winit窗口")?;
             prepare_cursor_anchor(&mut runtime, native, &mut cursor, allowed)
         });
-        if let Err(error) = result { fail(&mut runtime, error, &mut exit); }
+        if let Err(error) = result {
+            release_cursor(&mut cursor);
+            fail(&mut runtime, error, &mut exit);
+        }
     } else {
         observe_cursor_owner(&mut runtime, false);
     }
     publish_size_events(entity, previous, &window, &mut resized, &mut rescaled);
     #[cfg(not(windows))]
     let _ = (entity, state, monitors, exit, hwnd);
-}
-
-fn release_cursor(cursor: &mut CursorOptions) {
-    cursor.grab_mode = CursorGrabMode::None;
-    cursor.visible = true;
 }
 
 /// 返回意图一经接受即暂停新输入；模式事实只在原生采用完成时改变。
@@ -381,6 +385,8 @@ fn fail(runtime: &mut Runtime, error: String, exit: &mut MessageWriter<AppExit>)
     let request_id = runtime.native_handoff.as_ref().map_or(0, |handoff| handoff.request_id);
     let _ = runtime.transport.send(Message::Failure { request_id, code: "native-window".into(), message: error });
     runtime.failed = true;
+    runtime.input_suspended = true;
+    observe_cursor_owner(runtime, false);
     exit.write(AppExit::error());
 }
 

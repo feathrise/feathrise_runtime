@@ -1,6 +1,7 @@
 //! 工程场景与渲染装配；工程插件负责玩法，不隐式创建原RPG玩家。
 
 use crate::project::{ProjectContext, assets, config, startup};
+use crate::project::config::Launch;
 #[cfg(feature = "validation")]
 use crate::project::smoke;
 use avian3d::{
@@ -42,9 +43,7 @@ impl Plugin for ProjectRuntimePlugin {
         );
         install_physics_and_effects(app);
         // 复用公共场景加载执行器，工程资产由独立的准备系统提供。
-        if !app.is_plugin_added::<SceneRuntimePlugin>() {
-            app.add_plugins(SceneRuntimePlugin);
-        }
+        install_scene_runtime(app);
         if !app.is_plugin_added::<crate::app::scene_loading::ProjectSceneAssetsPlugin>() {
             app.add_plugins(crate::app::scene_loading::ProjectSceneAssetsPlugin);
         }
@@ -57,31 +56,45 @@ impl Plugin for ProjectRuntimePlugin {
 
 /// 工程显式提供自己的身份与插件，并以自身目录作为路径解析根。
 pub fn run(project: ProjectContext, project_plugin: impl Plugin) -> Result<(), String> {
-    if crate::project::author_preview::requested() {
-        return crate::project::author_preview::run(project, project_plugin);
-    }
+    let launch = Launch::parse(
+        &project.id,
+        &std::env::args().collect::<Vec<_>>(),
+        std::env::var_os("EDITOR_SAVED_PLAY").is_some_and(|value| value == "1"),
+    )?;
     // 既有设置使用相对路径；在任务池/窗口创建前绑定本工程，之后终生不换根。
     std::env::set_current_dir(&project.root)
         .map_err(|error| format!("工程目录不可用：{error}"))?;
-    let saved_play = std::env::var_os("EDITOR_SAVED_PLAY").is_some_and(|value| value == "1");
-    let embedded = crate::project::embedded::Configuration::from_args(&project)?;
+    let (saved_play, embedded, preview) = match launch {
+        Launch::Standalone => (false, None, None),
+        Launch::SavedPlay => (true, None, None),
+        Launch::Embedded(config) => (false, Some(config), None),
+        Launch::AuthorPreview { session, read, write } => (false, None, Some((session, read, write))),
+    };
     let is_embedded = embedded.is_some();
-    let startup = if is_embedded { None } else { startup::load_optional(&project, saved_play)? };
+    // 常驻视口只采用宿主完整快照，作者离屏服务由领域插件提供预览根。
+    let startup = if is_embedded || preview.is_some() { None } else { startup::load_optional(&project, saved_play)? };
     crate::app::prepare_vulkan_environment();
     let mut app = App::new();
     #[cfg(feature = "function_hotpatch")]
     app.init_resource::<bevy::ecs::HotPatchChanges>().add_message::<bevy::ecs::HotPatched>();
-    if let Some(config) = embedded { crate::project::embedded::prepare(&mut app, config, &project)?; }
+    if let Some(config) = embedded {
+        // 默认资产源在准备时捕获本次会话的草稿覆盖表，必须先绑定常驻会话。
+        crate::project::embedded::prepare(&mut app, config, &project)?;
+    }
     // 工程拥有自己的设置策略；公共启动不读取原游戏的 settings.json 聚合文件。
     let display = StartupDisplayPreferences::default();
     let policy = StartupWindowPolicy {
         // 嵌入只是作者临时租用窗口，不能压掉工程PostStartup表达的玩家全屏偏好。
         // SDK窗口租约会先保存工程请求，再在编辑态临时窗口化；预览归还同一原生窗口。
-        force_windowed: saved_play,
+        force_windowed: saved_play || preview.is_some(),
     };
     app.insert_resource(display).insert_resource(policy);
     let assets = prepare_project_app(&mut app, &project, startup)?;
-    app.add_plugins(config::default_plugins(policy, display, assets, is_embedded));
+    let plugins = config::default_plugins(policy, display, assets, is_embedded);
+    if let Some((session, read, write)) = preview {
+        return super::author_preview::run(app, plugins, project_plugin, project.id, session, read, write);
+    }
+    app.add_plugins(plugins);
     // 保留便捷入口的装配顺序，工程插件可在 build 中使用既有的物理和粒子资源。
     install_physics_and_effects(&mut app);
     app.add_plugins(FramepacePlugin)
@@ -92,7 +105,7 @@ pub fn run(project: ProjectContext, project_plugin: impl Plugin) -> Result<(), S
     crate::project::embedded::install(&mut app);
     #[cfg(feature = "validation")]
     if !is_embedded { smoke::install(&mut app, &project, saved_play)?; }
-    if saved_play && !is_embedded {
+    if saved_play {
         app.add_systems(Update, exit_saved_play);
     }
     println!(
@@ -157,7 +170,7 @@ fn prepare_project_app(
     Ok(assets)
 }
 
-fn install_physics_and_effects(app: &mut App) {
+pub(super) fn install_physics_and_effects(app: &mut App) {
     // 自定义物理步进与粒子插件由宿主先安装，SDK 复用它们的资源。
     if !app.is_plugin_added::<PhysicsSchedulePlugin>() {
         app.add_plugins(PhysicsPlugins::default().build().disable::<ColliderCachePlugin>());
@@ -167,22 +180,26 @@ fn install_physics_and_effects(app: &mut App) {
     }
 }
 
-fn enter_saved_scene(
-    mut commands: Commands,
-    startup: Res<startup::SavedGameStartup>,
-    mut active: ResMut<feathrise_scene_content::ActiveDynamicScene>,
-    mut destination: ResMut<feathrise_portal::PortalDestination>,
-    mut next: ResMut<NextState<ScenePhase>>,
-) {
-    active.select(startup.scene_id.clone());
-    destination.dynamic_scene_id = Some(startup.scene_id.0.clone());
+pub(super) fn install_scene_runtime(app: &mut App) {
+    if !app.is_plugin_added::<SceneRuntimePlugin>() {
+        app.add_plugins(SceneRuntimePlugin);
+    }
+}
+
+fn enter_saved_scene(world: &mut World) {
+    let startup = world.resource::<startup::SavedGameStartup>();
+    let (id, name) = (startup.scene_id.clone(), startup.name.clone());
+    enter_project_scene(world, id, name);
+}
+
+/// 已保存场景与常驻视口的跨场景快照共用新世界事务。同场景草稿更新不重新进入加载。
+pub(super) fn enter_project_scene(world: &mut World, id: feathrise_scene_content::SceneId, name: String) {
+    world.resource_mut::<feathrise_scene_content::ActiveDynamicScene>().select(id.clone());
+    let mut destination = world.resource_mut::<feathrise_portal::PortalDestination>();
+    destination.dynamic_scene_id = Some(id.0);
     destination.spawn_pos = Some(Vec3::ZERO); // 玩家随后由统一地面射线求实际站立高度。
-    // false保留明确启动场景及工程配置，不经原游戏菜单选择或重置。
-    commands.insert_resource(
-        PendingSceneTransition::named(ScenePhase::Active, &startup.name)
-            .with_fresh_world(),
-    );
-    next.set(ScenePhase::Loading);
+    world.insert_resource(PendingSceneTransition::named(ScenePhase::Active, name).with_fresh_world());
+    world.resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Loading);
 }
 
 fn exit_saved_play(
@@ -194,10 +211,14 @@ fn exit_saved_play(
         return;
     }
     for mut cursor in &mut cursors {
-        cursor.grab_mode = CursorGrabMode::None;
-        cursor.visible = true;
+        release_cursor(&mut cursor);
     }
     exit.write(AppExit::Success);
+}
+
+pub(super) fn release_cursor(cursor: &mut CursorOptions) {
+    cursor.grab_mode = CursorGrabMode::None;
+    cursor.visible = true;
 }
 
 #[cfg(test)]
@@ -209,6 +230,58 @@ mod tests {
         winit::WinitPlugin,
     };
     use feathrise_settings::GraphicsSettingsPlugin;
+
+    #[test]
+    fn switching_projects_keeps_the_saved_startup_and_preview_roots_in_their_own_worlds() {
+        use feathrise_scene_content::{ActiveDynamicScene, RuntimeAssetRoot};
+        let first = startup::tests::Fixture::new();
+        let mut second = startup::tests::Fixture::new();
+        second.0.id = "second".into();
+        let mut game = App::new();
+        prepare_project(&mut game, &first.0).unwrap();
+        assert!(prepare_project(&mut game, &second.0).is_err());
+        game.init_resource::<ActiveDynamicScene>()
+            .init_resource::<feathrise_portal::PortalDestination>()
+            .init_resource::<NextState<ScenePhase>>()
+            .add_systems(Startup, enter_saved_scene);
+        game.update();
+        let mut preview = App::new();
+        prepare_project_app(&mut preview, &second.0, None).unwrap();
+
+        for (app, project) in [(&game, &first.0), (&preview, &second.0)] {
+            assert_eq!(app.world().resource::<ProjectContext>().id, project.id);
+            assert_eq!(app.world().resource::<RuntimeAssetRoot>().asset_root(), project.asset_root());
+        }
+        let world = game.world();
+        assert_eq!(world.resource::<ActiveDynamicScene>().scene_id.as_ref().unwrap().as_str(), "SELECTED");
+        let destination = world.resource::<feathrise_portal::PortalDestination>();
+        assert_eq!(destination.dynamic_scene_id.as_deref(), Some("SELECTED"));
+        assert_eq!(destination.spawn_pos, Some(Vec3::ZERO));
+        let transition = world.resource::<PendingSceneTransition>();
+        assert!(transition.fresh_world);
+        assert_eq!(transition.display_name(), "已保存图");
+        assert!(matches!(world.resource::<NextState<ScenePhase>>(), NextState::Pending(ScenePhase::Loading)));
+        assert!(preview.world().contains_resource::<feathrise_scene_core::state::EditorStartup>());
+        assert!(!preview.world().contains_resource::<startup::SavedGameStartup>());
+        assert!(!preview.world().contains_resource::<HostManagedPresentMode>());
+    }
+
+    #[test]
+    fn saved_play_exits_on_f12_and_releases_only_the_primary_cursor() {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>().add_systems(Update, exit_saved_play);
+        let locked = || CursorOptions { grab_mode: CursorGrabMode::Locked, visible: false, ..default() };
+        let primary = app.world_mut().spawn((PrimaryWindow, locked())).id();
+        let other = app.world_mut().spawn(locked()).id();
+        app.update();
+        assert!(app.should_exit().is_none());
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F12);
+        app.update();
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
+        let cursor = app.world().get::<CursorOptions>(primary).unwrap();
+        assert!(cursor.visible && cursor.grab_mode == CursorGrabMode::None);
+        assert_eq!(app.world().get::<CursorOptions>(other).unwrap().grab_mode, CursorGrabMode::Locked);
+    }
 
     #[test]
     fn prepare_project_binds_assets_without_taking_over_the_host_app() {

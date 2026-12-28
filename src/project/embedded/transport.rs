@@ -30,50 +30,13 @@ pub(crate) struct Configuration {
     pub identity: SessionIdentity,
     pub parent: usize,
     pub parent_pid: u32,
-    read: usize,
-    write: usize,
-}
-
-impl Configuration {
-    pub(crate) fn from_args(project: &crate::project::ProjectContext) -> Result<Option<Self>, String> {
-        let args: Vec<_> = std::env::args().collect();
-        if !args.iter().any(|arg| arg == "--feathrise-embedded") {
-            return Ok(None);
-        }
-        let number = |key: &str| -> Result<u64, String> {
-            let positions: Vec<_> = args
-                .iter()
-                .enumerate()
-                .filter(|(_, value)| value.as_str() == key)
-                .collect();
-            if positions.len() != 1 {
-                return Err(format!("嵌入启动参数 {key} 缺少或重复"));
-            }
-            args.get(positions[0].0 + 1)
-                .and_then(|value| value.parse::<u64>().ok())
-                .filter(|value| *value > 0)
-                .ok_or_else(|| format!("嵌入启动参数 {key} 无效"))
-        };
-        let config = Self {
-            identity: SessionIdentity {
-                project_id: project.id.clone(),
-                session: number("--session")?,
-                generation: number("--generation")?,
-            },
-            parent: usize::try_from(number("--parent-window")?).map_err(|e| e.to_string())?,
-            parent_pid: u32::try_from(number("--parent-pid")?).map_err(|e| e.to_string())?,
-            read: usize::try_from(number("--ipc-read")?).map_err(|e| e.to_string())?,
-            write: usize::try_from(number("--ipc-write")?).map_err(|e| e.to_string())?,
-        };
-        if config.read == config.write || config.read == usize::MAX || config.write == usize::MAX {
-            return Err("控制管道需要两个有效且不同的继承句柄".into());
-        }
-        Ok(Some(config))
-    }
+    pub(in crate::project) read: usize,
+    pub(in crate::project) write: usize,
 }
 
 pub(super) enum Inbound {
     Control(Message),
+    Stop(u64),
     Snapshot(PreparedSnapshot),
     Preview(super::preview::PreparedPreview),
     SceneTree(scene_tree::Request),
@@ -88,7 +51,7 @@ pub(super) enum Inbound {
 #[derive(PartialEq, Eq)]
 enum Shutdown {
     Running,
-    WaitingToSend,
+    WaitingToSend(u64),
     WaitingForWrite,
     Finished,
 }
@@ -113,16 +76,18 @@ impl Transport {
         if self.shutdown != Shutdown::Running {
             return Err("工程控制正停止发送业务回执".into());
         }
-        self.enqueue(message, payload)
+        self.enqueue(message, payload, self.identity.generation)
+    }
+
+    /// 宿主切图后可立即停止。仅停止应答沿用已校验的来包代次，不能提前采用待验快照。
+    pub(super) fn begin_stop(&mut self, generation: u64) {
+        self.shutdown = Shutdown::WaitingToSend(generation);
     }
 
     /// 停止回执仍沿同一有界队列排序，只有写线程确认刷入才允许退出 App。
     pub(super) fn poll_stop(&mut self) -> Result<bool, String> {
-        if self.shutdown == Shutdown::Finished {
+        if matches!(self.shutdown, Shutdown::Running | Shutdown::Finished) {
             return Ok(false);
-        }
-        if self.shutdown == Shutdown::Running {
-            self.shutdown = Shutdown::WaitingToSend;
         }
         match self.writer_done.try_recv() {
             Ok(result) => {
@@ -132,15 +97,18 @@ impl Transport {
             Err(mpsc::TryRecvError::Empty) => (),
             Err(mpsc::TryRecvError::Disconnected) => return Err("工程控制写线程已结束".into()),
         }
-        if self.shutdown == Shutdown::WaitingToSend && self.enqueue(Message::Stopped, None)? {
+        if let Shutdown::WaitingToSend(generation) = self.shutdown
+            && self.enqueue(Message::Stopped, None, generation)?
+        {
             self.shutdown = Shutdown::WaitingForWrite;
         }
         Ok(false)
     }
 
-    fn enqueue(&mut self, message: Message, payload: Option<Arc<Vec<u8>>>) -> Result<bool, String> {
+    fn enqueue(&mut self, message: Message, payload: Option<Arc<Vec<u8>>>, generation: u64) -> Result<bool, String> {
         let sequence = self.sequence.checked_add(1).ok_or("控制顺序号已耗尽")?;
-        let mut frame = Envelope::new(self.identity.clone(), sequence, message);
+        let identity = SessionIdentity { generation, ..self.identity.clone() };
+        let mut frame = Envelope::new(identity, sequence, message);
         frame.payload = payload;
         match self.outgoing.try_send(frame) {
             Ok(()) => { self.sequence = sequence; Ok(true) }
@@ -180,6 +148,24 @@ pub(super) fn test_runtime_with_writer(capacity: usize) -> (
     (runtime, input, output, writer_complete)
 }
 
+/// 建立会话只认当前代的宿主 Hello。通用握手同时支持反向 Ready，不能独自判断首包方向。
+pub(super) fn read_hello(
+    reader: &mut impl Read,
+    guard: &mut SessionGuard,
+    expected: &str,
+) -> Result<Message, String> {
+    let hello = feathrise_editor_protocol::read_frame(reader, &Limits::default())
+        .map_err(|e| e.to_string())?
+        .ok_or("握手前控制管道关闭")?;
+    if guard.accept(&hello).map_err(|e| e.to_string())? != Disposition::Current
+        || !matches!(hello.message, Message::Hello { .. })
+    {
+        return Err("工程控制首包必须是当前场景代次的 Hello".into());
+    }
+    SessionGuard::verify_handshake(&hello, expected, &CAPABILITIES).map_err(|e| e.to_string())?;
+    Ok(hello.message)
+}
+
 pub(super) fn start(
     config: &Configuration,
     project: &crate::project::ProjectContext,
@@ -201,15 +187,9 @@ pub(super) fn start(
             let mut accepted_revision = 0;
             let mut selected_scene: Option<String> = None;
             let result = (|| -> Result<(), String> {
-                let hello =
-                    feathrise_editor_protocol::read_frame(&mut read, &Limits::default())
-                        .map_err(|e| e.to_string())?
-                        .ok_or("握手前控制管道关闭")?;
-                guard.accept(&hello).map_err(|e| e.to_string())?;
-                SessionGuard::verify_handshake(&hello, &expected, &CAPABILITIES)
-                    .map_err(|e| e.to_string())?;
+                let hello = read_hello(&mut read, &mut guard, &expected)?;
                 input_tx
-                    .send(Inbound::Control(hello.message))
+                    .send(Inbound::Control(hello))
                     .map_err(|e| e.to_string())?;
                 while let Some(envelope) =
                     feathrise_editor_protocol::read_frame(&mut read, &Limits::default())
@@ -302,6 +282,7 @@ pub(super) fn start(
                                 }
                             }
                         }
+                        Message::Stop => Inbound::Stop(generation),
                         message => Inbound::Control(message),
                     };
                     input_tx.send(input).map_err(|e| e.to_string())?; // 后台有界阻塞形成背压，主帧只 try_recv。

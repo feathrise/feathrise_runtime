@@ -23,17 +23,16 @@ fn app() -> Fixture {
             writer_done,
             reader: None,
             writer: None,
-            stopping: None,
+            phase: Phase::Running,
             project: "fixture".into(),
             session: 7,
             revision: 1,
             kind: "fixture.preview".into(),
             timeline_sequence: 0,
             capture_floor: 0,
-            error_sent: None,
+            error_sent: false,
             capture_pending: None,
             last_capture: Instant::now() - Duration::from_secs(1),
-            scene: None,
             camera: [0.67, 0.25, 6.5],
         })
         .add_systems(PreUpdate, receive)
@@ -246,17 +245,88 @@ fn not_ready_or_foreign_status_never_starts_gpu_capture() {
     assert!(app.world().resource::<Peer>().capture_pending.is_none());
 }
 
-#[test]
-fn stop_retries_full_queue_and_exits_only_after_background_flush() {
-    let (mut app, input, output, done) = app();
-    let packet = Packet {
+fn stop() -> Packet {
+    Packet {
         project: "fixture".into(),
         session: 7,
         revision: 1,
         message: "stop".into(),
         kind: String::new(),
         data: serde_json::Value::Null,
-    };
+    }
+}
+
+#[test]
+fn another_project_or_session_cannot_stop_or_replace_the_current_preview() {
+    let (mut app, input, output, _done) = app();
+    ready(&mut app);
+    input.try_send(Packet { project: "old-project".into(), ..stop() }).unwrap();
+    input.try_send(Packet {
+        session: 6, revision: 2, message: "clear".into(), ..stop()
+    }).unwrap();
+    app.update();
+    let (entity, image, _) = screenshot(&mut app);
+    app.world_mut().trigger(ScreenshotCaptured { entity, image });
+    let Output::Capture(packet, _) = output.try_recv().unwrap() else { panic!("当前预览被中断") };
+    assert_eq!(packet.revision, 1);
+    assert_eq!(packet.project, "fixture");
+    assert_eq!(packet.session, 7);
+    assert!(app.should_exit().is_none());
+}
+
+#[test]
+fn rejected_preview_cannot_publish_an_older_capture_or_restart_until_the_next_request() {
+    let (mut app, input, output, _done) = app();
+    ready(&mut app);
+    app.update();
+    let (entity, image, _) = screenshot(&mut app);
+    app.world_mut().resource_mut::<AuthorRuntimePreviewStatus>().error = Some("领域失败".into());
+    app.update();
+    let Output::Control(error) = output.try_recv().unwrap() else { panic!("缺少领域失败回执") };
+    assert_eq!(error.message, "error");
+    app.world_mut().resource_mut::<AuthorRuntimePreviewStatus>().error = None;
+    app.world_mut().trigger(ScreenshotCaptured { entity, image });
+    app.world_mut().resource_mut::<Peer>().last_capture = Instant::now() - Duration::from_secs(1);
+    app.update();
+    assert!(output.try_recv().is_err());
+    assert!(app.world().resource::<Peer>().capture_pending.is_none());
+
+    input.try_send(Packet {
+        message: "preview".into(), revision: 2, kind: "fixture.preview".into(), ..stop()
+    }).unwrap();
+    app.update();
+    assert_eq!(app.world().resource::<AuthorRuntimePreview>().revision, 2);
+    assert!(!app.world().resource::<Peer>().error_sent);
+}
+
+#[test]
+fn stopped_or_disconnected_writer_rejects_late_gpu_callbacks_on_the_exit_frame() {
+    for flushed in [true, false] {
+        let (mut app, input, output, done) = app();
+        ready(&mut app);
+        app.update();
+        let (entity, image, _) = screenshot(&mut app);
+        input.try_send(stop()).unwrap();
+        app.update();
+        let Output::Control(reply) = output.try_recv().unwrap() else { panic!("缺少停止回执") };
+        assert_eq!(reply.message, "stopped");
+        if flushed {
+            done.try_send(Ok(())).unwrap();
+        }
+        drop(done);
+        app.update();
+        assert_eq!(app.should_exit(), Some(if flushed { AppExit::Success } else { AppExit::error() }));
+        app.world_mut().trigger(ScreenshotCaptured { entity, image });
+        assert!(output.try_recv().is_err());
+        assert!(app.world().resource::<Peer>().capture_pending.is_none());
+    }
+}
+
+#[test]
+fn stop_retries_full_queue_and_exits_only_after_background_flush() {
+    let (mut app, input, output, done) = app();
+    ready(&mut app);
+    let packet = stop();
     for _ in 0..2 {
         app.world()
             .resource::<Peer>()
@@ -282,6 +352,7 @@ fn stop_retries_full_queue_and_exits_only_after_background_flush() {
     done.try_send(Ok(())).unwrap();
     app.update();
     assert_eq!(app.should_exit(), Some(AppExit::Success));
+    assert!(app.world().resource::<Peer>().capture_pending.is_none(), "退出帧不得再申请截图");
 }
 
 #[test]
