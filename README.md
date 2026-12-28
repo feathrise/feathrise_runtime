@@ -25,6 +25,14 @@
 
 要为编辑器添加工具，可以单独使用 `feathrise_plugin_api` 提供的原生插件接口，无需依赖 Bevy 或编辑器源码。[插件开发说明](docs/native-plugins.md) · [计数器示例](examples/native_plugin/README.md)
 
+### 启动模式与自定义场景加载
+
+`run` 每次选择一种启动模式。普通运行和保存后试玩从工程目录读取启动场景。常驻视口使用编辑器提供的快照，作者预览按当前请求加载内容。两种预览模式互斥，切换工程后旧会话的消息会被拒收。
+
+自建 `App` 时，在安装 `AssetPlugin` 前调用一次 `prepare_project`。宿主可以在 `ProjectRuntimePlugin` 之前安装 Avian 物理插件和 `HanabiPlugin`。SDK 会复用已有的物理调度、粒子插件、`SceneContentPlugin`、`SceneLoadingPlugin` 和 `GameScenePlugin`。`ProjectRuntimePlugin` 自动提交加载许可。若当前请求没有配套的关键资产清单，它会绑定一份空清单。
+
+若宿主直接使用 `game_plugins::SceneRuntimePlugin` 并自行决定何时切场，在 `Update` 的 [`SceneLoadingSet::Prepare`](src/app/scene_loading/mod.rs) 中用 `CriticalSceneAssets::for_transition` 绑定当前请求，即使清单为空也要绑定。每帧准备时先调用 `SceneLoadingPrerequisites::block_application`，条件满足后调用 `allow_transition`。换地图或重新开局时创建新请求。新局需要丢弃驻留世界时，对新请求调用 `with_fresh_world()`。只改显示名称时保留原请求。在 `Last` 中用 `scene_loading_complete` 作为运行条件，在 `SceneLoadingSet::Finish` 前关闭加载界面。
+
 ### 给场景对象添加工程组件
 
 在工程插件的 `build` 中引入 `feathrise_runtime::EditorComponentAppExt`，调用 `app.register_editor_component_as::<TreasureChest>("example.TreasureChest")`。工程通过 `run` 连接「工程 3D」后，选中场景中的一个摆放，在属性栏「自定义组件」中添加、编辑并保存。每个摆放有自己的字段，运行时可用 Bevy 查询读取。[宝箱示例](examples/support/treasure_chest.rs) · [注册、支持的字段和运行时行为](docs/editor-components.md)

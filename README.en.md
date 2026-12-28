@@ -25,6 +25,14 @@ When starting from the project directory, use `ProjectContext::load(&directory, 
 
 To extend the editor, use the standalone `feathrise_plugin_api` package. Its native authoring plugin interface works independently of Bevy and the editor source. [Plugin development](docs/native-plugins.md) · [Counter example](examples/native_plugin/README.md)
 
+### Launch modes and custom scene loading
+
+Each call to `run` selects one launch mode. Standalone runs and saved play read the startup scene from the project directory. The embedded viewport uses snapshots from the editor. Author preview loads the content requested for the current session. The two preview modes are mutually exclusive, and a new project session rejects messages from earlier sessions.
+
+If you create the `App`, call `prepare_project` once before installing `AssetPlugin`. You can install Avian physics and `HanabiPlugin` before adding `ProjectRuntimePlugin`. The SDK reuses an existing physics schedule, particle plugin, `SceneContentPlugin`, `SceneLoadingPlugin`, and `GameScenePlugin`. `ProjectRuntimePlugin` grants permission to load the scene and binds an empty critical asset list if the current request has none.
+
+If your host uses `game_plugins::SceneRuntimePlugin` directly and controls scene transitions, bind the critical asset list to the current request with `CriticalSceneAssets::for_transition` in [`SceneLoadingSet::Prepare`](src/app/scene_loading/mod.rs) during `Update`, even for an empty list. Start each preparation frame with `SceneLoadingPrerequisites::block_application` and call `allow_transition` when ready. Create a new request when switching maps or starting a new game. Call `with_fresh_world()` on the new request to discard the resident world when starting a new game. Keep the existing request when only the display name changes. In `Last`, use `scene_loading_complete` as the run condition for dismissing the loading screen before `SceneLoadingSet::Finish`.
+
 ### Add Project Components to Scene Objects
 
 Import `feathrise_runtime::EditorComponentAppExt` and call `app.register_editor_component_as::<TreasureChest>("example.TreasureChest")` in your plugin’s `build` method. Connect Project 3D through `run`, select a placement, and use **Inspector → Custom Components** (自定义组件). Apply the fields and save the scene. Each placement stores its own values. Query the registered component on active placement roots at runtime. [Treasure chest example](examples/support/treasure_chest.rs)

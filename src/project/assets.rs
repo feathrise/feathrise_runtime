@@ -251,6 +251,25 @@ mod tests {
     }
 
     #[test]
+    fn example_assets_ship_the_default_collision_catalog() {
+        use feathrise_scene_content::{COLLISION_CATALOG_PATH, CollisionCatalog};
+
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        for name in ["support", "minimal_project", "minimal_project_plugin"] {
+            let root = examples.join(name);
+            // SDK 发布包只携带 support，两个工作区示例在源码检出中随各自的清单提供。
+            if name != "support" && !root.is_dir() {
+                continue;
+            }
+            let assets = root.join("assets");
+            let path = assets.join(COLLISION_CATALOG_PATH);
+            // 旧工程缺表时 read 会回退默认层，示例首次启动仍需让 AssetServer 读到真实文件。
+            assert!(path.is_file(), "示例缺少碰撞表 {}", path.display());
+            assert_eq!(CollisionCatalog::read(&assets).unwrap(), CollisionCatalog::default(), "{name}");
+        }
+    }
+
+    #[test]
     fn project_rules_use_the_primary_asset_root_and_a_failed_open_can_be_retried() {
         use feathrise_project_rules::{ProjectVariables, Value, RULES_FILE};
         let fixture = Fixture::new();

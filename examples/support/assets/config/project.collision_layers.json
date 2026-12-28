@@ -1,0 +1,1 @@
+{"layers":[{"id":0,"name":"默认环境","slot":0,"source":"默认地形与未指定层的碰撞体"}],"rules":[{"pair":[0,0],"response":"block"}],"next_id":1}
