@@ -6,7 +6,7 @@ pub(in crate::shared::placement_data) struct TerrainCollisionRuntime {
     pub(super) capture_cursor: Option<Entity>,
     pub(super) pending_mesh_changes: HashSet<AssetId<Mesh>>,
     pub(super) mesh_sweep: Option<MeshChangeSweep>,
-    pub(super) started: Option<(Entity, u64, Instant)>,
+    pub(super) active_time: Option<(Entity, u64, Duration)>,
     pub(super) capture: Option<Capture>,
     pub(super) task: Option<Task<Cooked>>,
     pub(super) partition: Option<PartitionInstall>,

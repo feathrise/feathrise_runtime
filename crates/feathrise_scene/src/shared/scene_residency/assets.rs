@@ -115,6 +115,23 @@ struct AssetChanges<A: Asset> {
     collected_through: Option<MessageId<AssetEvent<A>>>,
     native_available: usize,
 }
+
+/// 暖采用发生在 PreUpdate 之后。首批回放到达前以及分帧交付期间，旧任务都不能接管。
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct ResidentAssetReplay<'w, A: Asset> {
+    changes: Option<Res<'w, AssetChanges<A>>>,
+    activity: Option<Res<'w, SceneResidencyActivity>>,
+}
+
+impl<A: Asset> ResidentAssetReplay<'_, A> {
+    pub(crate) fn pending(&self) -> bool {
+        self.activity.as_deref().is_some_and(|activity| {
+            activity.enabled && self.changes.as_deref().and_then(|changes| changes.replay)
+                .is_some_and(|replay| Some(replay.token) == activity.active)
+        })
+    }
+}
+
 impl<A: Asset> Default for AssetChanges<A> {
     fn default() -> Self {
         Self {

@@ -20,13 +20,15 @@ use feathrise_scene_content::{
     resolve_scene_environment,
 }; // 动态场景读取编辑器共享的清单和当前SceneId。
 use feathrise_portal::PortalDestination; // 跨场景传送可在进入前携带动态SceneId。
-use feathrise_scene_core::state::{ScenePhase, LoadingProgress, LoadingStage, SceneFallBoundary}; // 动态场景同时发布启动状态、失败回退进度和地形量程下方虚空边界。
+use feathrise_scene_core::state::{
+    LoadingProgress, LoadingStage, PendingSceneTransition, SceneFallBoundary, ScenePhase, SceneStartupGate,
+};
 
 use super::resources::{DynamicSceneRuntimePhase, DynamicSceneRuntimeState, DynamicSceneRuntimeStatus};
 use super::terrain_derived::{DynamicTerrainHeightPhase, DynamicTerrainHeightStatus}; // 首载失败桥接统一读取GLB派生阶段，不让输入错误停在SceneInit。
 use crate::gpu_grass_content::dynamic_scene_blade_view_lod; // 新场景相机复用HN-01已验收的屏幕LOD启动基线。
 use crate::shared::scene_runtime::{
-    SceneEnvironment, mark_scene_collision_ready, spawn_scene_common,
+    SceneEnvironment, mark_scene_collision_ready, scene_load_requested, spawn_scene_common,
 };
 
 /// 玩家低于高度场编码下限后仍保留的物理容错距离，避免贴近最低河床时误判死亡。
@@ -162,6 +164,7 @@ pub(super) fn observe_dynamic_scene_assets(
     active_scene: InstanceRes<ActiveDynamicScene>,
     registry: Option<crate::scenes::dynamic_scene::sources::SceneRuntimeCatalog>,
     mut manifest_events: feathrise_scene_core::residency::ResidentAssetEventReader<SceneManifestAsset>,
+    roots: Query<&WorldAssetRoot>,
     mut glb_failures: MessageReader<AssetLoadFailedEvent<WorldAsset>>,
     mut manifest_failures: MessageReader<AssetLoadFailedEvent<SceneManifestAsset>>,
     mut state: InstanceResMut<DynamicSceneRuntimeState>,
@@ -192,10 +195,8 @@ pub(super) fn observe_dynamic_scene_assets(
         error!("{}", status.detail);
     }
     for failure in glb_failures.read() {
-        if state
-            .glb_path
-            .as_deref()
-            .is_some_and(|path| failure.path.to_string().contains(path))
+        // 只接受当前地形根持有的 Scene0。路径后缀相同或已经换代的旧模型不能令新图失败。
+        if state.root.and_then(|root| roots.get(root).ok()).is_some_and(|root| root.0.id() == failure.id)
         {
             status.phase = DynamicSceneRuntimePhase::Failed;
             status.detail = format!(
@@ -218,8 +219,12 @@ pub(super) fn return_to_main_menu_if_dynamic_scene_missing(
     mut state: InstanceResMut<DynamicSceneRuntimeState>, // 关闭本代次地形准备，避免同帧继续生成半套世界。
     mut status: InstanceResMut<DynamicSceneRuntimeStatus>, // F3和日志保留导致回退的精确场景身份。
     mut progress: Option<ResMut<LoadingProgress>>, // 加载遮罩在状态切换前显示一次真实失败原因。
+    pending: Option<Res<PendingSceneTransition>>,
     mut next_scene: ResMut<NextState<ScenePhase>>, // 目录身份确定缺失后直接请求正式主菜单状态。
 ) {
+    if scene_load_requested(pending.as_deref(), Some(&next_scene)) {
+        return; // 新图可能尚未纳入本帧目录，不能覆盖其加载请求或发布旧图失败。
+    }
     let (Some(scene_id), Some(registry)) = (active_scene.scene_id.as_ref(), registry.as_deref()) else {
         return; // 尚未选择场景沿用既有作者错误页；目录未就绪则继续异步等待。
     };
@@ -246,7 +251,12 @@ pub(super) fn return_to_main_menu_if_dynamic_scene_missing(
 pub(super) fn dynamic_scene_target_is_registered(
     active_scene: InstanceRes<ActiveDynamicScene>, // 读取当前动态场景稳定身份。
     registry: Option<crate::scenes::dynamic_scene::sources::SceneRuntimeCatalog>, // 目录未完成首次采用时仍应让各系统发布Loading状态。
+    pending: Option<Res<PendingSceneTransition>>,
+    next: Option<Res<NextState<ScenePhase>>>,
 ) -> bool {
+    if scene_load_requested(pending.as_deref(), next.as_deref()) {
+        return false;
+    }
     let Some(scene_id) = active_scene.scene_id.as_ref() else {
         return true; // 无SceneId继续交给既有作者错误页处理，不擅自改变其恢复契约。
     };
@@ -620,8 +630,10 @@ pub(super) fn publish_dynamic_scene_initial_failure(
     display_status: InstanceRes<feathrise_scene_content::SceneTerrainDisplayLodStatus>,
     mut runtime_status: InstanceResMut<DynamicSceneRuntimeStatus>, // 统一形成F3、F12和加载页可读取的失败原因。
     mut progress: Option<ResMut<LoadingProgress>>,       // 只有真实加载事务存在时才更新跨场景遮罩。
+    pending: Option<Res<PendingSceneTransition>>,
+    next: Option<Res<NextState<ScenePhase>>>,
 ) {
-    if state.ready_released {
+    if state.ready_released || scene_load_requested(pending.as_deref(), next.as_deref()) {
         return; // 热更失败不得重新盖住已经进入的玩法画面，也不得撤销上一完整地形。
     }
     if state.sparse_height_path.is_some()
@@ -676,7 +688,9 @@ pub(super) fn dynamic_scene_startup_inputs_ready(state: &DynamicSceneRuntimeStat
 
 /// 碰撞、可选内容与稀疏首屏都完整就绪后才放行玩法；热更失败不重复撤销已生成角色。
 pub(super) fn finalize_dynamic_scene_ready(
-    mut commands: Commands,
+    active: InstanceRes<ActiveDynamicScene>,
+    gate: Option<ResMut<SceneStartupGate>>,
+    progress: Option<ResMut<LoadingProgress>>,
     mut state: InstanceResMut<DynamicSceneRuntimeState>,
     mut status: InstanceResMut<DynamicSceneRuntimeStatus>,
     subscenes: Option<Res<super::SubsceneRuntimeStatus>>,
@@ -697,9 +711,11 @@ pub(super) fn finalize_dynamic_scene_ready(
         return;
     }
     if !state.ready_released {
+        // 目录和后台几何可以跨过切图帧；两个场景共用 Active，必须按实际场景 ID 交付。
+        let Some(scene_id) = state.active_scene_id.as_ref() else { return; };
+        if active.scene_id.as_ref() != Some(scene_id) { return; }
         // 空地形场景的可走地面可以全部来自 GLB 摆放，须先采用同一场景的网格与碰撞。
-        if let Some(scene_id) = state.active_scene_id.as_ref()
-            && registry.as_deref().and_then(|registry| registry.handles(scene_id))
+        if registry.as_deref().and_then(|registry| registry.handles(scene_id))
                 .and_then(|handles| handles.placements.path())
                 .is_some_and(|path| path.path().extension().is_some_and(|ext| ext == "glb"))
         {
@@ -719,7 +735,7 @@ pub(super) fn finalize_dynamic_scene_ready(
                 return;
             }
         }
-        mark_scene_collision_ready(&mut commands, ScenePhase::Active);
+        mark_scene_collision_ready(ScenePhase::Active, gate, progress);
         state.ready_released = true;
         status.revision = status.revision.wrapping_add(1);
     }
@@ -853,8 +869,7 @@ mod tests {
         probe.0 = true; // 若运行条件失效，测试通过该标记精确失败。
     }
 
-    #[test] // 已删除场景不能停在永远无法放行的DynamicSceneRoot启动门。
-    fn missing_catalog_entry_requests_main_menu_and_blocks_subloaders() {
+    fn missing_catalog_app() -> (App, SceneId) {
         let scene_id = SceneId::parse("MAP-missing-runtime").expect("测试SceneId必须合法"); // 模拟存档仍引用已删除场景。
         let mut loading_progress = LoadingProgress::default(); // 从公共构造入口创建含私有名称快照的加载进度。
         loading_progress.stage = LoadingStage::SceneInit; // 模拟从加载页进入动态场景后遮罩仍在等待。
@@ -863,7 +878,7 @@ mod tests {
         loading_progress.label = "正在初始化动态场景".to_owned(); // 旧实现会永久停留在这条提示。
         let mut app = App::new(); // 最小ECS App只运行目录守卫和一个子加载探针。
         app.add_plugins(StatesPlugin) // 提供StateTransition调度和NextState正式采用边界。
-            .init_state::<ScenePhase>() // 提供与正式游戏相同的当前状态与NextState资源。
+            .insert_state(ScenePhase::Active)
             .insert_resource(ActiveDynamicScene {
                 scene_id: Some(scene_id.clone()), // 读档已在LoadingScene前恢复目标身份。
             })
@@ -875,6 +890,8 @@ mod tests {
             })
             .init_resource::<DynamicSceneRuntimeState>() // 守卫关闭当前准备代次。
             .init_resource::<DynamicSceneRuntimeStatus>() // 守卫发布可诊断失败状态。
+            .init_resource::<DynamicTerrainHeightStatus>()
+            .init_resource::<feathrise_scene_content::SceneTerrainDisplayLodStatus>()
             .init_resource::<DynamicPreparationProbe>() // 记录子加载器是否被错误执行。
             .insert_resource(loading_progress) // 使用公共构造的测试进度，名称快照保持封装。
             .add_systems(
@@ -882,9 +899,49 @@ mod tests {
                 (
                     return_to_main_menu_if_dynamic_scene_missing, // 生产守卫先发布失败并请求主菜单。
                     mark_dynamic_preparation_ran.run_if(dynamic_scene_target_is_registered), // 同帧模拟完整子加载链。
+                    publish_dynamic_scene_initial_failure,
                 )
-                    .chain(), // 保证运行条件读取守卫相同帧的最终目录事实。
+                    .chain()
+                    .run_if(in_state(ScenePhase::Active)),
             );
+        (app, scene_id)
+    }
+
+    #[test]
+    fn missing_catalog_and_late_failure_cannot_preempt_a_new_scene_load() {
+        // 只收到请求、只排入状态切换，以及嵌入快照同时提交两者。零修订覆盖新目录仍在途的帧。
+        for (request, loading, revision) in [
+            (true, false, 7), (false, true, 7), (true, true, 7), (true, true, 0),
+        ] {
+            let (mut app, _) = missing_catalog_app();
+            app.world_mut().resource_mut::<SceneContentRegistry>().revision = revision;
+            app.world_mut().resource_mut::<DynamicTerrainHeightStatus>().phase = DynamicTerrainHeightPhase::Failed;
+            app.add_systems(Update, (move |world: &mut World| {
+                if request {
+                    world.resource_mut::<ActiveDynamicScene>().select(SceneId::parse("MAP-new").unwrap());
+                    world.insert_resource(PendingSceneTransition::named(ScenePhase::Active, "新场景").with_fresh_world());
+                }
+                if loading {
+                    let mut next = world.resource_mut::<NextState<ScenePhase>>();
+                    if request { next.set(ScenePhase::Loading); }
+                    else { next.set_if_different(ScenePhase::Loading); }
+                }
+            }).before(return_to_main_menu_if_dynamic_scene_missing).run_if(run_once));
+            app.update();
+            let world = app.world();
+            assert_eq!(world.contains_resource::<PendingSceneTransition>(), request);
+            assert_eq!(world.resource::<DynamicSceneRuntimeStatus>().phase, DynamicSceneRuntimePhase::Waiting);
+            assert_eq!(world.resource::<LoadingProgress>().stage, LoadingStage::SceneInit);
+            assert!(!world.resource::<DynamicPreparationProbe>().0);
+            app.update();
+            let expected = if loading { ScenePhase::Loading } else { ScenePhase::Active };
+            assert_eq!(*app.world().resource::<State<ScenePhase>>().get(), expected);
+        }
+    }
+
+    #[test] // 已删除场景不能停在永远无法放行的DynamicSceneRoot启动门。
+    fn missing_catalog_entry_requests_main_menu_and_blocks_subloaders() {
+        let (mut app, scene_id) = missing_catalog_app();
 
         app.update(); // 首个Update验证零修订目录仍按异步加载处理。
 

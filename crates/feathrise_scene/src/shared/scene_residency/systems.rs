@@ -55,9 +55,25 @@ pub(super) fn begin_fresh_world(
     pending: Option<Res<PendingSceneTransition>>,
     mut scenes: ResMut<ResidentScenes>,
 ) {
-    if pending.is_some_and(|pending| pending.fresh_world) {
+    if let Some(request) = pending.filter(|request| request.fresh_world)
+        && scenes.last_fresh_transaction != Some(request.transaction())
+    {
+        scenes.last_fresh_transaction = Some(request.transaction());
         scenes.world_epoch = scenes.world_epoch.wrapping_add(1);
         scenes.restored = None;
+    }
+}
+
+/// Loading 内直接换单不会重走 OnEnter。只采纳加载器绑定到当前请求的进度，迟到旧进度不能换代。
+pub(super) fn refresh_loading_world(
+    _: On<Insert<LoadingProgress>>,
+    scene: Option<Res<State<ScenePhase>>>,
+    progress: Res<LoadingProgress>,
+    pending: Option<Res<PendingSceneTransition>>,
+    scenes: ResMut<ResidentScenes>,
+) {
+    if scene.is_some_and(|scene| *scene.get() == ScenePhase::Loading) {
+        begin_fresh_world(pending.filter(|request| request.transaction() == progress.transaction()), scenes);
     }
 }
 

@@ -7,9 +7,11 @@ mod project_locations;
 #[cfg(feature = "test_panel")]
 mod wireframe_view_specialization;
 
+use crate::app::scene_loading::SceneLoadingPlugin;
 use bevy::prelude::*;
 use feathrise_atmosphere::{WeatherPlugin, WorldTimePlugin};
 use feathrise_grounding::GroundingPlugin;
+use feathrise_scene::GameScenePlugin;
 use feathrise_settings::GraphicsSettingsPlugin;
 
 pub use feathrise_settings::{StartupDisplayPreferences, StartupWindowPolicy};
@@ -37,8 +39,10 @@ impl Plugin for SceneRuntimePlugin {
             bevy::pbr::wireframe::WireframePlugin::default(),
             wireframe_view_specialization::WireframeViewSpecializationPlugin,
         ));
-        app.init_state::<ScenePhase>()
-            .insert_resource(ClearColor(Color::srgb(0.5, 0.7, 1.0)));
+        if !app.world().contains_resource::<State<ScenePhase>>() {
+            app.init_state::<ScenePhase>();
+        }
+        app.insert_resource(ClearColor(Color::srgb(0.5, 0.7, 1.0)));
         // 宿主可自行安装共享画质插件，场景装配沿用既有窗口和相机设置系统。
         if !app.is_plugin_added::<GraphicsSettingsPlugin>() {
             app.add_plugins(GraphicsSettingsPlugin);
@@ -58,13 +62,15 @@ impl Plugin for SceneRuntimePlugin {
                 .run_if(project_locations::configured)
                 .run_if(feathrise_scene_core::state::in_active_scene())
                 .run_if(feathrise_scene_core::state::scene_startup_ready))
-            .add_plugins((WorldTimePlugin, WeatherPlugin, GroundingPlugin))
-            .add_plugins((
-                crate::app::scene_loading::SceneLoadingPlugin,
-                feathrise_scene::GameScenePlugin,
-                feathrise_portal::PortalPlugin,
-                WorldInteractionPlugin,
-            ));
+            .add_plugins((WorldTimePlugin, WeatherPlugin, GroundingPlugin));
+        // 自行组装的宿主可以先接入加载执行器或场景库。每个 App 只保留一套切场和驻留系统。
+        if !app.is_plugin_added::<SceneLoadingPlugin>() {
+            app.add_plugins(SceneLoadingPlugin);
+        }
+        if !app.is_plugin_added::<GameScenePlugin>() {
+            app.add_plugins(GameScenePlugin);
+        }
+        app.add_plugins((feathrise_portal::PortalPlugin, WorldInteractionPlugin));
         #[cfg(any(feature = "test_panel", feature = "raytracing", feature = "rtx_rendering"))]
         app.add_plugins(feathrise_raytracing::RaytracingPlugin);
         #[cfg(feature = "dlss_frame_generation")]

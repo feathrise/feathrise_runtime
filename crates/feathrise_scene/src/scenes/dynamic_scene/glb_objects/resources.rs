@@ -5,7 +5,13 @@ use std::collections::BTreeSet;
 use super::capture::Capture;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Identity { pub root: Entity, pub epoch: u64, pub revision: u64, pub scale: [u32;3] }
+pub(super) struct Identity {
+    pub root: Entity,
+    pub asset: AssetId<WorldAsset>, // 同一根换绑另一份 GLB 时，两个资产的首次 epoch 都可能为零。
+    pub epoch: u64,
+    pub revision: u64,
+    pub scale: [u32;3],
+}
 #[derive(Resource, Default)]
 pub(in crate::scenes::dynamic_scene) struct GlbObjectRuntime {
     pub(super) revision: u64,
@@ -25,7 +31,7 @@ impl GlbObjectRuntime {
 }
 
 #[derive(Resource, Default)]
-pub(super) struct CaptureBudget { stamp: u64, pub bytes: usize, pub nodes: usize }
+pub(in crate::scenes::dynamic_scene) struct CaptureBudget { stamp: u64, pub bytes: usize, pub nodes: usize }
 impl CaptureBudget {
     pub(super) fn begin(&mut self, stamp: u64) {
         if self.stamp != stamp { self.stamp = stamp; self.bytes = 128 * 1024; self.nodes = 64; }

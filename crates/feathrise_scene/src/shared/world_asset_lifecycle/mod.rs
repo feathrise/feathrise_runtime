@@ -8,19 +8,23 @@ mod index;
 
 use bevy::asset::{AssetEvent, AssetId};
 use bevy::diagnostic::FrameCount;
+use bevy::ecs::entity_disabling::Disabled;
 use bevy::ecs::message::{MessageCursor, Messages};
+use bevy::ecs::query::Allow;
 use bevy::ecs::schedule::ApplyDeferred;
 use bevy::prelude::*;
-use bevy::world_serialization::{WorldAsset, WorldAssetRoot};
+use bevy::world_serialization::{WorldAsset, WorldAssetRoot, WorldInstance, WorldInstanceReady};
 use std::collections::VecDeque;
 
+use crate::scenes::dynamic_scene::DynamicSceneTerrainRoot;
 use crate::shared::placement_data::{
-    ScenePlacementRuntimeState, ScenePlacementRuntimeStatus, complete_world_asset_invalidation,
+    PlacementPendingInstance, ScenePlacementInstance, ScenePlacementRuntimeState,
+    ScenePlacementRuntimeStatus, complete_world_asset_invalidation,
     observe_world_asset_event, world_asset_event_is_relevant,
 };
 
 use index::WorldAssetInvalidationStep;
-pub(crate) use index::WorldAssetLifecycleIndex;
+pub(crate) use index::{WorldAssetInstanceGuard, WorldAssetLifecycleIndex};
 
 /// 单帧最多分发的精确根失效数；与placement生成/结算预算一致。
 pub(crate) const WORLD_ASSET_ROOT_INVALIDATION_BUDGET_PER_FRAME: usize = 128;
@@ -68,7 +72,7 @@ fn synchronize_placement_message_gate(
 /// 同一 WorldAsset 消息游标驱动资产版本与候选场景的加载状态。
 fn collect_world_asset_lifecycle_events(
     mut cursor: Local<MessageCursor<AssetEvent<WorldAsset>>>,
-    mut pending: Local<VecDeque<AssetEvent<WorldAsset>>>,
+    mut pending: Local<VecDeque<(AssetEvent<WorldAsset>, usize)>>,
     messages: Res<Messages<AssetEvent<WorldAsset>>>,
     frame_count: Res<FrameCount>,
     mut index: ResMut<WorldAssetLifecycleIndex>,
@@ -92,20 +96,22 @@ fn collect_world_asset_lifecycle_events(
         }
     }
     // Bevy 只短期保留消息。先转移实际相关的事件，再分帧推进资产代次，避免突发加载丢事件。
-    pending.extend(cursor.read(&messages).copied().filter(|event| {
+    pending.extend(cursor.read_with_id(&messages).filter_map(|(event, message)| {
         let asset_id = event_asset_id(event);
-        index.contains_asset(asset_id)
-            || placement_state.as_deref().is_some_and(|state| world_asset_event_is_relevant(state, asset_id))
+        (index.contains_asset(asset_id)
+            || placement_state.as_deref().is_some_and(|state| world_asset_event_is_relevant(state, asset_id)))
+            .then_some((*event, message.id + 1))
     }));
-    let backlog_generation =
-        index.begin_event_collection(pending.len(), WORLD_ASSET_EVENT_BUDGET_PER_FRAME);
+    index.begin_event_collection(
+        pending.len(), WORLD_ASSET_EVENT_BUDGET_PER_FRAME, messages.oldest_message_count() + messages.len(),
+    );
     if let Some(state) = placement_state.as_deref_mut()
         && !index.events_caught_up()
     {
         state.world_asset_events_caught_up = false; // 必须早于本帧候选采用关闭全局门。
     }
     let count = pending.len().min(WORLD_ASSET_EVENT_BUDGET_PER_FRAME);
-    for event in pending.drain(..count) {
+    for (event, message) in pending.drain(..count) {
         let event = &event;
         let asset_id = event_asset_id(event);
         let placement_relevant = placement_state
@@ -118,7 +124,7 @@ fn collect_world_asset_lifecycle_events(
             }
             AssetEvent::Modified { .. } => {
                 (indexed || placement_relevant).then(|| {
-                    index.begin_modified_invalidation(asset_id, backlog_generation, frame_count.0)
+                    index.begin_modified_invalidation(asset_id, message, frame_count.0)
                 }) // 是否真重生由下一Update观察WorldReady精确确认，不按续读帧猜Bevy debounce。
             }
             AssetEvent::Removed { .. } => {
@@ -182,26 +188,44 @@ fn process_world_asset_root_invalidations(
     }
 }
 
-/// 只为摆放实例登记资产根，替换资源时迁到新资产桶。
+/// 摆放和原始 GLB 地形共用资产桶。停放中的根仍须接收热重载和移除。
 fn register_inserted_world_asset_root(
     insert: On<Insert<WorldAssetRoot>>,
-    roots: Query<&WorldAssetRoot, Or<(With<crate::shared::placement_data::PlacementPendingInstance>, With<crate::shared::placement_data::ScenePlacementInstance>)>>,
+    roots: Query<
+        (&WorldAssetRoot, Option<&WorldInstance>, Has<DynamicSceneTerrainRoot>),
+        (Or<(With<PlacementPendingInstance>, With<ScenePlacementInstance>, With<DynamicSceneTerrainRoot>)>, Allow<Disabled>),
+    >,
     mut index: ResMut<WorldAssetLifecycleIndex>,
 ) {
-    let Ok(root) = roots.get(insert.entity) else {
+    let Ok((root, previous, terrain)) = roots.get(insert.entity) else {
         return;
     };
     index.register(insert.entity, root.0.id());
+    if terrain && let Some(previous) = previous {
+        index.terrain_replacements.block(insert.entity, **previous);
+    }
+}
+
+/// GLB 地形没有摆放候选。只有 SpawnScene 实际完成的当前实例才能开始捕获碰撞。
+fn on_terrain_instance_ready(
+    ready: On<WorldInstanceReady>,
+    roots: Query<(&WorldAssetRoot, &WorldInstance), (With<DynamicSceneTerrainRoot>, Allow<Disabled>)>,
+    mut index: ResMut<WorldAssetLifecycleIndex>,
+) {
+    if let Ok((asset, instance)) = roots.get(ready.entity)
+        && **instance == ready.instance_id
+        && index.terrain_replacements.accept_ready(ready.entity, ready.instance_id)
+    {
+        index.mark_world_ready(ready.entity, asset.0.id());
+    }
 }
 
 fn unregister_discarded_world_asset_root(
     discard: On<Discard<WorldAssetRoot>>,
-    roots: Query<(), Or<(With<crate::shared::placement_data::PlacementPendingInstance>, With<crate::shared::placement_data::ScenePlacementInstance>)>>,
     mut index: ResMut<WorldAssetLifecycleIndex>,
 ) {
-    if roots.contains(discard.entity) {
-        index.unregister(discard.entity);
-    }
+    // 关闭停放场景时根仍有 Disabled，且摆放标记可能已移除。以登记表为准幂等释放。
+    index.unregister(discard.entity);
 }
 
 /// 复用同一个消息游标，防止重复安装。
@@ -229,6 +253,7 @@ pub(crate) fn install_world_asset_lifecycle(app: &mut App) {
                 .in_set(WorldAssetLifecycleSystems::InvalidateRoots), // 候选采用前先应用根换代命令。
         )
         .add_observer(register_inserted_world_asset_root)
+        .add_observer(on_terrain_instance_ready)
         .add_observer(unregister_discarded_world_asset_root);
 }
 

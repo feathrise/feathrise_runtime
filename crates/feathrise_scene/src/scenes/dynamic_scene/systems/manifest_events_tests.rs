@@ -20,6 +20,29 @@ use std::{collections::BTreeMap, sync::Arc};
 
 const INITIAL_ENVIRONMENT_REVISION: u64 = 11;
 
+#[test]
+fn world_failure_is_scoped_to_the_selected_terrain_handle() {
+    let mut fixture = Fixture::new();
+    let app = &mut fixture.app;
+    let assets = Assets::<WorldAsset>::default();
+    let current = assets.reserve_handle();
+    let other = assets.reserve_handle();
+    let root = app.world_mut().spawn(WorldAssetRoot(current.clone())).id();
+    let mut state = app.world_mut().resource_mut::<DynamicSceneRuntimeState>();
+    state.root = Some(root);
+    state.glb_path = Some("terrain.glb".into());
+    let failure = |id, path: &'static str| AssetLoadFailedEvent::<WorldAsset> {
+        id, path: path.into(), error: AssetLoadError::AssetMetaReadError,
+    };
+    app.world_mut().write_message(failure(other.id(), "backup/terrain.glb#Scene0"));
+    app.world_mut().write_message(failure(other.id(), "terrain.glb#Scene0"));
+    app.update();
+    fixture.assert_root_stable();
+    fixture.app.world_mut().write_message(failure(current.id(), "terrain.glb#Scene0"));
+    fixture.app.update();
+    assert_eq!(fixture.app.world().resource::<DynamicSceneRuntimeStatus>().phase, DynamicSceneRuntimePhase::Failed);
+}
+
 struct Fixture {
     app: App,
     map: SceneId,

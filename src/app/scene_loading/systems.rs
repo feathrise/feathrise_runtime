@@ -10,6 +10,7 @@ use super::{CriticalSceneAssets, SceneLoadingPrerequisites, has_failed_asset};
 pub(super) fn begin_scene_loading(
     mut commands: Commands,
     pending: Option<Res<PendingSceneTransition>>,
+    mut prerequisites: ResMut<SceneLoadingPrerequisites>,
 ) {
     commands.insert_resource(
         pending
@@ -19,14 +20,45 @@ pub(super) fn begin_scene_loading(
     );
     commands.remove_resource::<CriticalSceneAssets>();
     commands.remove_resource::<SceneStartupGate>();
-    commands.insert_resource(SceneLoadingPrerequisites::default());
+    prerequisites.block_application(); // 角色等应用资源的退出状态只由原领域更新。
 }
 
-pub(super) fn clear_scene_loading(mut commands: Commands) {
+/// 同处 Loading 时可以换单。先替换整份旧进度，再让应用写入本次准备结果与目录名称。
+pub(super) fn refresh_scene_request(
+    mut commands: Commands,
+    pending: Option<Res<PendingSceneTransition>>,
+    progress: Option<Res<LoadingProgress>>,
+    critical: Option<Res<CriticalSceneAssets>>,
+    mut prerequisites: ResMut<SceneLoadingPrerequisites>,
+) {
+    let Some(request) = pending else { return; };
+    if progress.is_some_and(|value| value.transaction() == request.transaction()) {
+        return;
+    }
+    commands.insert_resource(LoadingProgress::for_transition(&request));
+    commands.remove_resource::<SceneStartupGate>();
+    // 调用方可以随请求一起提交新清单和许可，不能把它们当作旧事务的残留回收。
+    if critical.is_some_and(|assets| !assets.is_for(&request)) {
+        commands.remove_resource::<CriticalSceneAssets>();
+    }
+    if !prerequisites.ready_for(&request) {
+        prerequisites.block_application();
+    }
+}
+
+pub(super) fn clear_scene_loading(
+    mut commands: Commands,
+    pending: Option<Res<PendingSceneTransition>>,
+    mut prerequisites: ResMut<SceneLoadingPrerequisites>,
+) {
+    prerequisites.block_application();
     commands.remove_resource::<LoadingProgress>();
     commands.remove_resource::<CriticalSceneAssets>();
     commands.remove_resource::<SceneStartupGate>();
-    commands.remove_resource::<PendingSceneTransition>();
+    if pending.is_some() {
+        // 仅退回 Idle 时可能还有待处理请求。正常完成不能排队删除随后提交的新请求。
+        commands.remove_resource::<PendingSceneTransition>();
+    }
 }
 
 /// 场景专用入口明确不安装应用角色域；空关键清单仍需后续真实场景/碰撞启动门。
@@ -50,25 +82,24 @@ pub(super) fn poll_scene_loading(
     critical: Option<Res<CriticalSceneAssets>>,
     prerequisites: Res<SceneLoadingPrerequisites>,
     assets: Res<AssetServer>,
-    mut progress: Option<ResMut<LoadingProgress>>,
+    progress: Option<ResMut<LoadingProgress>>,
     mut next: ResMut<NextState<ScenePhase>>,
 ) {
     let Some(transition) = pending else { return; };
-    if let Some(progress) = progress.as_deref_mut()
-        && progress.transaction() != transition.transaction()
-    {
-        progress.remember_transition(&transition); // 加载期间替换请求也必须换代，不能领取上一请求的暖回执。
+    // Prepare 已请求取消或重新进入 Loading 时，旧清单恰好就绪也不能覆盖该决定。
+    if matches!(*next, NextState::Pending(ScenePhase::Idle | ScenePhase::Loading)
+        | NextState::PendingIfDifferent(ScenePhase::Idle)) {
+        return;
     }
+    let Some(mut progress) = progress.filter(|value| value.transaction() == transition.transaction()) else {
+        return; // Prepare 期间换单，等下一轮 Initialize 绑定新进度后再交接。
+    };
     if !prerequisites.ready_for(&transition) { return; }
     let Some(critical) = critical.filter(|assets| assets.is_for(&transition)) else {
         return; // 同为Loading时也必须等当前请求清单，上一请求已就绪不能放行后来的场景。
     };
     let target = transition.target;
-    let name = progress
-        .as_deref()
-        .map(|value| value.target_display_name(target))
-        .unwrap_or_else(|| transition.display_name())
-        .to_owned();
+    let name = progress.target_display_name(target);
     let total = critical.handles.len(); // 有效空清单必须通过；不能将进度条的占位分母作为加载门。
     let completed = critical
         .handles
@@ -96,36 +127,23 @@ pub(super) fn poll_scene_loading(
         next.set(target);
         (LoadingStage::SceneInit, format!("正在初始化{name}场景..."))
     };
-    if let Some(progress) = progress.as_deref_mut() {
-        progress.stage = stage;
-        progress.completed = if stage == LoadingStage::SceneInit {
-            0
-        } else {
-            completed
-        };
-        progress.total = if stage == LoadingStage::SceneInit {
-            1
-        } else {
-            total.max(1)
-        };
-        progress.label = label;
-    }
+    progress.stage = stage;
+    progress.completed = if stage == LoadingStage::SceneInit { 0 } else { completed };
+    progress.total = if stage == LoadingStage::SceneInit { 1 } else { total.max(1) };
+    progress.label = label;
 }
 
-pub(super) fn finish_scene_loading(
-    mut commands: Commands,
+/// 场景与应用遮罩共用的冷启动或驻留恢复完成条件。
+/// 应用在 Last 的 [`super::SceneLoadingSet::Finish`] 之前以此条件回收自己的过场界面。
+pub fn scene_loading_complete(
+    pending: Option<Res<PendingSceneTransition>>,
     progress: Option<Res<LoadingProgress>>,
     gate: Option<Res<SceneStartupGate>>,
     scene: Option<Res<State<ScenePhase>>>,
     residency: Option<Res<feathrise_scene_core::state::SceneResidencyActivity>>,
-) {
-    // 运行生命周期和应用遮罩共用同一冷／暖证明，不能把进度文本当成真实就绪。
-    if progress.as_deref().zip(scene.as_deref()).is_some_and(|(progress, scene)| {
+) -> bool {
+    // 新请求尚未交接时，旧场景的完成证明不能收走新清单与进度。
+    pending.is_none() && progress.as_deref().zip(scene.as_deref()).is_some_and(|(progress, scene)| {
         progress.completion_ready(*scene.get(), gate.as_deref(), residency.as_deref())
     })
-    {
-        commands.remove_resource::<LoadingProgress>();
-        commands.remove_resource::<CriticalSceneAssets>();
-        commands.remove_resource::<SceneStartupGate>();
-    }
 }

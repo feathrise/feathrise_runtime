@@ -236,6 +236,8 @@ impl Plugin for DynamicScenePlugin {
                     (
                         (
                             systems::prepare_dynamic_scene_terrain, // 总清单仍存在时才建立正式地形根。
+                            // 旧单地形与独立对象共用 Scene0 捕获。先撤销本帧失效的资产，再采用后台碰撞。
+                            glb_objects::drive.after(crate::shared::world_asset_lifecycle::WorldAssetLifecycleSystems::InvalidateRoots),
                             session_crater::prepare_crater_surface, // AssetServer有界读取作者raw，匹配预设后只发布完整快照。
                             session_crater::receive_crater_requests, // 核对场景身份与真实地面后发布会话覆盖。
                             session_crater::apply_pending_craters, // 根只消费旧单地形队列；独立对象队列由各自实例调度推进。

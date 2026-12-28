@@ -6,8 +6,9 @@ mod entities;
 mod resources;
 mod systems;
 #[cfg(test)]
-mod tests;
+pub(in crate::shared) mod tests;
 
+pub(crate) use assets::ResidentAssetReplay;
 pub use resources::{ResidentEntityIndex, ResidentScenePreparation, ResidentScenes};
 pub use assets::watch_scene_application_asset;
 pub use systems::{
@@ -55,7 +56,8 @@ pub(crate) fn install(app: &mut App) {
             systems::finish_scene_transition
                 .after(bevy::state::state::StateTransitionSystems::EnterSchedules),
         );
-    app.add_systems(OnEnter(ScenePhase::Loading), systems::begin_fresh_world);
+    app.add_systems(OnEnter(ScenePhase::Loading), systems::begin_fresh_world)
+        .add_observer(systems::refresh_loading_world);
     app.world_mut().init_resource::<SceneResidencyActivity>();
     assets::install(app);
     app.configure_sets(

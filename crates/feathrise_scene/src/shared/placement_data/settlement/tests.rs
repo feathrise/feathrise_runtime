@@ -3,6 +3,7 @@
 use super::super::components::PlacementInstanceGate; // 测试根与候选批次共享正式Pending门。
 use super::*; // 测试直接验证私有联合门状态机和observer入口。
 use crate::shared::placement_data::resources::{ScenePlacementRuntimePhase, PlacementStaging}; // 构造最小隐藏候选并读取公开失败阶段。
+use crate::shared::world_asset_lifecycle::WorldAssetLifecycleSystems;
 use bevy::world_serialization::{WorldAsset, WorldAssetRoot, WorldInstanceSpawner}; // 根移除与不可伪造实例票据回归共用正式类型。
 use feathrise_scene_content::{SceneId, ScenePlacementHeightMode, ScenePlacementRecord}; // 联合结算查询读取普通非建筑根的完整作者身份。
 
@@ -45,7 +46,7 @@ fn install_settlement_runtime(app: &mut App) {
         .add_observer(queue_inserted_placement_world_ready)
         .add_observer(queue_inserted_placement_grounding_ready)
         .add_observer(queue_inserted_placement_collision_ready)
-        .add_systems(Update, process_pending_placement_settlements); // Update只消费FIFO，不迭代全部候选Query。
+        .add_systems(Update, process_pending_placement_settlements.after(WorldAssetLifecycleSystems::InvalidateRoots));
 }
 
 /// 为碰撞代次回归构造一条 Scene0 建筑记录。
@@ -145,6 +146,56 @@ fn settled_root_keeps_pending_marker_until_whole_candidate_adoption() {
             .ready_roots
             .contains(&candidate)
     ); // 当前根取得可撤销的联合Ready信用。
+}
+
+#[test]
+fn world_ready_survives_asset_backlog_but_not_a_queued_removal() {
+    use bevy::world_serialization::WorldSerializationPlugin;
+    use crate::shared::world_asset_lifecycle::{
+        WORLD_ASSET_EVENT_BUDGET_PER_FRAME, install_world_asset_lifecycle,
+    };
+
+    for removed in [false, true] {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), WorldSerializationPlugin));
+        install_world_asset_lifecycle(&mut app);
+        install_settlement_runtime(&mut app);
+        app.add_observer(invalidate_candidate_world_asset_epoch);
+
+        // 让其它资产先用完当帧消息预算，真实 SpawnScene 为候选生成的 Ready 只到达一次。
+        let world = app.world_mut();
+        let add_world = |world: &mut World| {
+            world.resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(World::new()))
+        };
+        for _ in 0..WORLD_ASSET_EVENT_BUDGET_PER_FRAME {
+            let other = add_world(world);
+            world.spawn((WorldAssetRoot(other), PlacementPendingInstance));
+        }
+        let asset = add_world(world);
+        let id = asset.id();
+        let staging = world.spawn_empty().id();
+        let gate = PlacementInstanceGate::new(false);
+        let root = world.spawn((
+            ordinary_pending_instance("backlog", gate.clone()), WorldAssetRoot(asset),
+            PlacementPendingInstance, PlacementPendingRevision { generation: 4, revision: 7 },
+        )).observe(on_placement_instance_ready).id();
+        world.insert_resource(state_with_candidate(staging, root, 4, 7, false, gate));
+        app.update();
+        assert!(app.world().get::<PlacementWorldInstanceReady>(root).is_some());
+        if removed {
+            app.world_mut().resource_mut::<Assets<WorldAsset>>().remove(id).unwrap();
+        }
+        let ready = |app: &App| app.world().resource::<ScenePlacementRuntimeState>()
+            .staging.as_ref().unwrap().ready_roots.contains(&root);
+        app.update();
+        assert!(!app.world().resource::<WorldAssetLifecycleIndex>().events_caught_up());
+        assert_eq!(app.world().resource::<PlacementSettlementQueue>().len(), 1);
+        assert!(!ready(&app));
+        app.update(); // 队尾的新增与随后可能到达的移除消息先结算，旧实例不能抢先通过。
+        assert!(app.world().resource::<WorldAssetLifecycleIndex>().events_caught_up());
+        assert_eq!(app.world().resource::<PlacementSettlementQueue>().len(), 0);
+        assert_eq!(ready(&app), !removed);
+    }
 }
 
 #[test]

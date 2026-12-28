@@ -11,11 +11,17 @@ use super::{
     source_grounding::{SourceGroundingReady, SourceGroundingRequired},
     source_mesh_properties::{SourceMeshProperties, collision_summary},
 };
-use crate::{MeshLodAuxiliary, StaticMeshLodOriginal, SubsceneInstance,
-    scenes::dynamic_scene::SubsceneRetiring, shared::world_asset_lifecycle::WorldAssetLifecycleIndex};
+use crate::{
+    MeshLodAuxiliary, StaticMeshLodOriginal, SubsceneInstance,
+    scenes::dynamic_scene::SubsceneRetiring,
+    shared::{scene_residency::ResidentAssetReplay, world_asset_lifecycle::WorldAssetLifecycleIndex},
+};
 use avian3d::prelude::{Collider, ColliderConstructorHierarchyReady, ColliderDisabled, RigidBody, TrimeshFlags};
 use bevy::world_serialization::{WorldAsset, WorldInstance, WorldInstanceReady};
-use feathrise_scene_core::residency::{EntitySceneScope, InstanceAssetJournalEpoch, InstanceResMut};
+use feathrise_scene_core::residency::{
+    EntitySceneScope, InstanceAssetJournalEpoch, InstanceResMut, ResidentAssetEventReader,
+    ResidentSceneEntity,
+};
 use bevy::{
     asset::{AssetEvent, AssetId},
     ecs::{entity_disabling::Disabled, query::Allow},
@@ -27,7 +33,7 @@ use feathrise_scene_content::MeshLodMode;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     ops::Bound::{Excluded, Unbounded},
-    time::Instant,
+    time::Duration,
 };
 
 mod components;
@@ -183,6 +189,9 @@ fn install_physics_proxy(
                 source_proxy::tag_source_proxy(world, root, proxy);
                 // 单体同样先安装禁用标记，再插入 Collider，避免候选进入真实查询树。
                 world.entity_mut(proxy).insert((ColliderDisabled, ProxyCollisionSuppression));
+            } else if let Some(owner) = world.get::<ResidentSceneEntity>(root).copied() {
+                // 地形代理独立于可视树，也要随所属场景停放，避免切页后仍能命中上一张图。
+                world.entity_mut(proxy).insert(owner);
             }
             world.entity_mut(proxy).insert((bundle, TerrainPhysicsProxy, RigidBody::Static, Name::new("三维地形独立物理根")));
             world
@@ -773,7 +782,7 @@ pub(super) fn drive_terrain_collision(
     mut commands: Commands,
     mut runtime: ResMut<TerrainCollisionRuntime>,
     meshes: Res<Assets<Mesh>>,
-    mut events: MessageReader<AssetEvent<Mesh>>,
+    (mut events, replay, time): (ResidentAssetEventReader<Mesh>, ResidentAssetReplay<Mesh>, Res<Time<Real>>),
     (children, cleanup_children): (Query<&Children>, Query<&Children, Allow<Disabled>>),
     visuals: Query<(&Mesh3d, &GlobalTransform, Option<&ChildOf>, Option<&StaticMeshLodOriginal>), Without<MeshLodAuxiliary>>,
     properties: Query<&SourceMeshProperties>,
@@ -820,7 +829,7 @@ pub(super) fn drive_terrain_collision(
     let mesh_events_caught_up = {
         let runtime = &mut *runtime;
         // Bevy消息只有短寿命，先合并真实换代ID，再分帧撤销受影响根的旧就绪证明。
-        runtime.pending_mesh_changes.extend(events.read().filter_map(|event| match event {
+        runtime.pending_mesh_changes.extend(events.read_invalidations().filter_map(|event| match event {
             AssetEvent::Modified { id } | AssetEvent::Removed { id } => Some(*id),
             _ => None,
         }));
@@ -865,7 +874,10 @@ pub(super) fn drive_terrain_collision(
                 epoch.0 = epoch.0.wrapping_add(1);
             }
         }
+        // 后台烘焙随场景停放，暖恢复时原生消息可能已过期。等本图的回放和根扫描都结束，
+        // 再按现有请求代次采用；期间旧代理继续承托，不影响别的活动场景。
         runtime.mesh_sweep.is_none() && runtime.pending_mesh_changes.is_empty()
+            && (runtime.registered.is_empty() || !replay.pending())
     };
     if state.collision_mesh_events_caught_up != mesh_events_caught_up {
         state.collision_mesh_events_caught_up = mesh_events_caught_up;
@@ -873,12 +885,17 @@ pub(super) fn drive_terrain_collision(
     if !mesh_events_caught_up {
         return; // 队尾根还可能持有旧形状，暂不继续捕获或采用后台完成值。
     }
-    if let Some((root, generation, started)) = runtime.started
-        && started.elapsed().as_secs() >= 30
+    // 休眠时系统不运行，回放和扫尾帧也没有采用资格，不能把切到别页的时间记成工作超时。
+    if let Some((_, _, elapsed)) = &mut runtime.active_time {
+        *elapsed += time.delta();
+    }
+    if let Some((root, generation, elapsed)) = runtime.active_time
+        && elapsed.as_secs() >= 30
         && roots
             .get(root)
-            .is_ok_and(|(_, _, instance, _, _, _, _, _, _, source, ..)| {
-                source_current(root, source) && !instance.terrain_patch().is_some_and(|p| p.streamed_volume)
+            .is_ok_and(|(_, request, instance, _, _, _, _, _, _, source, ..)| {
+                request.generation == generation && source_current(root, source)
+                    && !instance.terrain_patch().is_some_and(|p| p.streamed_volume)
             })
         && runtime.failed.get(&root) != Some(&generation)
     {
@@ -939,7 +956,7 @@ pub(super) fn drive_terrain_collision(
     let mut completed_root = None;
     if let Some(result) = runtime.task.as_mut().and_then(check_ready) {
         runtime.task = None;
-        runtime.started = None;
+        runtime.active_time = None;
         let valid = runtime.failed.get(&result.root) != Some(&result.generation)
             && roots.get(result.root).is_ok_and(
                 |(_, request, instance, world, _, _, _, transform, _, source, _, requires_ground, ground)| {
@@ -1021,7 +1038,7 @@ pub(super) fn drive_terrain_collision(
                         || !grounded(requires_ground, ground, capture.root, world)
                 })
     }) {
-        runtime.started = None;
+        runtime.active_time = None;
         let capture = runtime.capture.take();
         runtime.release = Some(AsyncComputeTaskPool::get().spawn(async move {
             drop(capture);
@@ -1077,7 +1094,7 @@ pub(super) fn drive_terrain_collision(
                 child_cursor: None,
             });
             // 普通GLB保留分帧进度和同代采用门，持续处理的大网格不受旧地形的累计秒数约束。
-            runtime.started = (!scene_collision).then(|| (root, request.generation, Instant::now()));
+            runtime.active_time = (!scene_collision).then_some((root, request.generation, Duration::ZERO));
             break;
         }
     }
@@ -1116,7 +1133,7 @@ pub(super) fn drive_terrain_collision(
             runtime.task = Some(AsyncComputeTaskPool::get().spawn(async move { cook(capture) }));
         }
         Ok(CaptureStep::Invalidated) => {
-            runtime.started = None;
+            runtime.active_time = None;
             let capture = runtime.capture.take();
             runtime.release = Some(AsyncComputeTaskPool::get().spawn(async move { drop(capture); }));
         }

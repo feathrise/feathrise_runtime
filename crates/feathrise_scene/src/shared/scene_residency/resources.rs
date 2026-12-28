@@ -3,7 +3,7 @@
 use bevy::{prelude::*, tasks::Task};
 use feathrise_scene_content::SceneId;
 use feathrise_scene_core::residency::{ResidentSceneToken, ResidentResourceSnapshot};
-use feathrise_scene_core::state::ScenePhase;
+use feathrise_scene_core::state::{LoadingTransactionId, ScenePhase};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 pub(super) struct ResidentScene {
@@ -40,7 +40,7 @@ pub(super) struct ResidentTransfer {
     pub warm: bool,
     pub deferred_next: Option<NextState<ScenePhase>>,
     pub transition_scene: Option<ScenePhase>, // 真正执行过StateTransition后才解除全图锁。
-    pub loading_transaction: Option<feathrise_scene_core::state::LoadingTransactionId>, // Armed时捕获，完成时不能覆盖后来请求的进度。
+    pub loading_transaction: Option<LoadingTransactionId>, // Armed时捕获，完成时不能覆盖后来请求的进度。
 }
 
 /// 作者宿主只读取准备状态；资源快照和Entity归属由场景域唯一采用。
@@ -52,6 +52,7 @@ pub struct ResidentScenes {
     pub(super) restored: Option<SceneId>,
     pub(super) serial: u64,
     pub(super) world_epoch: u64,
+    pub(super) last_fresh_transaction: Option<LoadingTransactionId>,
     pub(super) retired_scenes: VecDeque<ResidentScene>, // 同SceneId新世代采用后，旧实体按原预算回收。
     pub(super) saved_schedules: Vec<Schedule>,
     pub(super) closing: VecDeque<SceneId>,

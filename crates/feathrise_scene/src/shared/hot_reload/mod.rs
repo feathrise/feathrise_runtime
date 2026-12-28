@@ -10,6 +10,7 @@ use feathrise_scene_core::input::{GamePauseSystemSet, WorldPauseBlockers}; // �
 use systems::{
     // 导入本功能域注册到 Bevy App 的系统与 observer。
     begin_modified_scene_reloads, // 处理全部 Scene 修改事件并安全移除匹配场景的旧碰撞。
+    cancel_scene_reload,
     finish_scene_reload_collision, // Avian碰撞完成后只清理等待身份，统一暂停门随后自然解除。
     respawn_pending_scenes,       // 下一帧基于 Bevy 已更新的场景层级重新插入碰撞配置。
     sync_scene_reload_pause_blocker, // 把Pending/Awaiting集合投影到公共世界暂停门。
@@ -31,6 +32,7 @@ impl Plugin for SceneHotReloadPlugin {
                     .chain() // 命令边界后立即发布本帧最终Pending/Awaiting集合。
                     .in_set(GamePauseSystemSet::CollectBlockers), // 统一Apply同帧暂停，不允许碰撞空窗推进世界。
             )
+            .add_observer(cancel_scene_reload)
             .add_observer(finish_scene_reload_collision); // 统一接收所有已登记场景的 Avian 碰撞完成事件。
     } // 结束场景热重载插件构建。
 } // 结束 SceneHotReloadPlugin 实现。

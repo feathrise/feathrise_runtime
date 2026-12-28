@@ -2,6 +2,7 @@
 use super::*;
 use feathrise_scene_content::{SceneId, ScenePlacementRecord};
 use feathrise_scene_core::residency::SceneInstanceOwner;
+use std::time::Instant;
 
 fn installed(world: &World, root: Entity) -> &Collider {
     world
@@ -446,7 +447,7 @@ fn dense_scene0_cooks_and_installs_exact_collision_across_frames() {
     let current = runtime.capture.as_ref().unwrap().current.as_ref().unwrap();
     assert_eq!(current.mesh.vertices.len(), COPY_BYTES / 12);
     assert!(current.mesh.indices.is_empty());
-    assert!(runtime.started.is_none()); // 已持续推进的普通GLB不受旧地形的累计超时限制。
+    assert!(runtime.active_time.is_none()); // 已持续推进的普通GLB不受旧地形的累计超时限制。
     wait_ready_within(&mut app, root, 30);
     assert!(app.world().get::<TerrainColliderProxy>(root).is_none());
     app.world_mut().entity_mut(root).insert(InstallTerrainPatchCollider);
@@ -523,15 +524,8 @@ fn volume_stream_chunked_upload_captures_more_than_legacy_mesh_vertex_and_triang
         );
     }
     app.update();
-    if let Some((entity, generation, _)) = app.world().resource::<TerrainCollisionRuntime>().started
-    {
-        app.world_mut()
-            .resource_mut::<TerrainCollisionRuntime>()
-            .started = Some((
-            entity,
-            generation,
-            Instant::now() - std::time::Duration::from_secs(31),
-        ));
+    if let Some((_, _, elapsed)) = &mut app.world_mut().resource_mut::<TerrainCollisionRuntime>().active_time {
+        *elapsed = Duration::from_secs(31);
     }
     wait_ready(&mut app, root);
     let ready = app.world().get::<TerrainPatchColliderReady>(root).unwrap();
@@ -830,6 +824,64 @@ fn formal_hot_reload_keeps_old_physics_after_cooking_until_joint_install() {
 #[test]
 fn scene0_collision_hot_reload_updates_the_active_static_proxy() {
     check_same_handle_hot_reload(true, true);
+}
+
+#[test]
+fn dormant_mesh_reload_rejects_completed_cook_before_replay_and_restores_one_proxy() {
+    use crate::shared::scene_residency::tests::{adopt, enter_first, fixture, prepare};
+    use feathrise_scene_core::residency::SceneResidencyAppExt;
+
+    let mut app = fixture();
+    app.init_asset::<Mesh>()
+        .init_resident_resource::<TerrainCollisionRuntime>()
+        .init_resident_resource::<ScenePlacementRuntimeState>()
+        .init_resident_resource::<ScenePlacementRuntimeStatus>()
+        .add_resident_systems(Update, drive_terrain_collision);
+    super::super::terrain_topology_test_support::install_proxy_observers(&mut app);
+    let a = SceneId("MAP-collision-a".into());
+    let b = SceneId("MAP-collision-b".into());
+    let parent = enter_first(&mut app, &a);
+    let record: ScenePlacementRecord = serde_json::from_str(
+        r#"{"id":"patch","asset_path":"scenes/patch.glb","translation":[0,0,0],"yaw_degrees":0,"scale":[1,1,1],"terrain_patch":{}}"#,
+    ).unwrap();
+    let root = app.world_mut().spawn((
+        ScenePlacementInstance::new(&a, &record), terrain_placement_collision(&record).unwrap(),
+        GlobalTransform::IDENTITY, ChildOf(parent),
+    )).id();
+    let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(floor(-3.0));
+    app.world_mut().spawn((Mesh3d(mesh.clone()), GlobalTransform::IDENTITY, ChildOf(root)));
+    wait_ready(&mut app, root);
+    let proxy = app.world().get::<TerrainColliderProxy>(root).unwrap().0;
+    let ray = avian3d::parry::query::Ray::new(Vec3::new(0., 10., 0.), Vec3::NEG_Y);
+    let distance = |app: &App| installed(app.world(), root).shape().cast_local_ray(&ray, 30., false);
+    assert_eq!(distance(&app), Some(13.0));
+
+    // 第二份形状已提交给真实后台槽，停放前不再轮询。第三份变更在 B 活动时才到达。
+    app.world_mut().resource_mut::<Assets<Mesh>>().insert(mesh.id(), floor(-4.0)).unwrap();
+    for _ in 0..4 {
+        app.update();
+        if app.world().resource::<TerrainCollisionRuntime>().task.is_some() { break; }
+    }
+    assert!(app.world().resource::<TerrainCollisionRuntime>().task.is_some());
+    prepare(&mut app, &b);
+    adopt(&mut app, &b, false);
+    assert!(app.world().get::<ColliderDisabled>(proxy).is_some());
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::from_secs(8)));
+    app.world_mut().resource_mut::<Assets<Mesh>>().insert(mesh.id(), floor(-6.0)).unwrap();
+    for _ in 0..5 { app.update(); }
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::from_millis(17)));
+    prepare(&mut app, &a);
+    adopt(&mut app, &a, true);
+    assert!(!app.world().resource::<ScenePlacementRuntimeState>().collision_mesh_events_caught_up);
+    assert!(app.world().resource::<TerrainCollisionRuntime>().active_time.unwrap().2 < Duration::from_secs(1));
+    assert!(app.world().get::<ColliderDisabled>(proxy).is_none());
+    assert_eq!(distance(&app), Some(13.0), "回放前不得安装第二份过期形状");
+    app.update();
+    assert_eq!(distance(&app), Some(13.0), "回放确认前沿用旧代理");
+    wait_ready(&mut app, root);
+    assert!(app.world().resource::<TerrainCollisionRuntime>().failed.is_empty());
+    assert_eq!(app.world().get::<TerrainColliderProxy>(root).unwrap().0, proxy);
+    assert_eq!(distance(&app), Some(16.0));
 }
 
 #[test]

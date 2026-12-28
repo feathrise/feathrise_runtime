@@ -7,6 +7,7 @@ mod tests;
 use bevy::prelude::*;
 use feathrise_scene_core::residency::SceneInstanceContextAppExt;
 pub(super) use resources::GlbObjectRuntime;
+pub(super) use systems::drive;
 pub(super) fn install(app: &mut App) {
     app.init_instance_resource::<GlbObjectRuntime>().init_resource::<resources::CaptureBudget>();
 }

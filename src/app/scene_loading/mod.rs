@@ -7,6 +7,7 @@ mod systems;
 
 pub use assets::has_failed_asset;
 pub use resources::{CriticalSceneAssets, SceneLoadingPrerequisites};
+pub use systems::scene_loading_complete;
 
 use bevy::prelude::*;
 use feathrise_scene_core::state::ScenePhase;
@@ -26,13 +27,19 @@ impl Plugin for SceneLoadingPlugin {
         app.init_resource::<SceneLoadingPrerequisites>()
             .configure_sets(
                 Update,
-                (SceneLoadingSet::Prepare, SceneLoadingSet::Poll).chain(),
+                (SceneLoadingSet::Initialize, SceneLoadingSet::Prepare, SceneLoadingSet::Poll).chain(),
             )
             .add_systems(
                 OnEnter(ScenePhase::Loading),
                 systems::begin_scene_loading.in_set(SceneLoadingSet::Initialize),
             )
             .add_systems(OnEnter(ScenePhase::Idle), systems::clear_scene_loading)
+            .add_systems(
+                Update,
+                systems::refresh_scene_request
+                    .in_set(SceneLoadingSet::Initialize)
+                    .run_if(in_state(ScenePhase::Loading)),
+            )
             .add_systems(
                 Update,
                 systems::poll_scene_loading
@@ -42,7 +49,9 @@ impl Plugin for SceneLoadingPlugin {
             // Complete由scene的真实碰撞/资产/应用门产生；Update界面看完最终值再统一回收。
             .add_systems(
                 Last,
-                systems::finish_scene_loading.in_set(SceneLoadingSet::Finish),
+                systems::clear_scene_loading
+                    .in_set(SceneLoadingSet::Finish)
+                    .run_if(scene_loading_complete),
             );
     }
 }

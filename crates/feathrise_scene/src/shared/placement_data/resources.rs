@@ -5,7 +5,7 @@ use std::sync::{Arc, atomic::{AtomicU64, Ordering}}; // 批次凭据与完整建
 
 use bevy::asset::AssetId; // 规划身份冻结清单、摆放JSON与去重Scene资产ID。
 use bevy::prelude::*; // Entity、Transform、Rect与Resource。
-use bevy::world_serialization::{InstanceId, WorldAsset}; // 候选场景强句柄与换代阻断票据都只保存轻量身份。
+use bevy::world_serialization::WorldAsset;
 use feathrise_scene_content::{
     BuildingWorldQuad, SceneId, SceneManifestAsset, ScenePlacementRecord,
     SceneMotionAsset, SceneMotionClips, SceneMotionTrack, ScenePlacementsAsset,
@@ -159,35 +159,7 @@ impl PlacementSettlementQueue {
     }
 }
 
-/// `WorldAssetRoot`替换到新`WorldInstanceReady`之间阻断旧实例迟到事件。
-#[derive(Resource, Default)]
-pub(super) struct PlacementWorldAssetInvalidations {
-    blocked_instances: HashMap<Entity, InstanceId>, // 每个正在换代的根只保留被废弃的旧票据。
-}
-
-impl PlacementWorldAssetInvalidations {
-    /// 记录资产根刚刚废弃的旧World实例身份。
-    pub(super) fn block(&mut self, entity: Entity, instance_id: InstanceId) {
-        self.blocked_instances.insert(entity, instance_id); // 同根连续替换只保留最新旧票据。
-    }
-
-    /// 只有不同于被废弃票据的新Ready才能解除换代间隙。
-    pub(super) fn accept_ready(&mut self, entity: Entity, instance_id: InstanceId) -> bool {
-        let Some(blocked) = self.blocked_instances.get(&entity).copied() else {
-            return true; // 未发生资产根替换时，GLB同实例热重载Ready仍然合法。
-        };
-        if blocked == instance_id {
-            return false; // 旧实例迟到Ready不得重新授信。
-        }
-        self.blocked_instances.remove(&entity); // 新InstanceId首次Ready结束换代间隙。
-        true
-    }
-
-    /// 根真实移除后不再等待任何新实例票据。
-    pub(super) fn clear(&mut self, entity: Entity) {
-        self.blocked_instances.remove(&entity); // O(1)释放轻量换代身份。
-    }
-}
+pub(super) use crate::shared::world_asset_lifecycle::WorldAssetInstanceGuard as PlacementWorldAssetInvalidations;
 
 /// 请求当前场景用现有正式`ScenePlacementsAsset`重新建立一次隐藏候选。
 ///

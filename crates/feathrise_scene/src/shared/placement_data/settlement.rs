@@ -456,6 +456,10 @@ pub(super) fn process_pending_placement_settlements(
     mut state: InstanceResMut<ScenePlacementRuntimeState>, // 按Entity登记或撤销唯一隐藏候选的Ready信用。
     mut status: InstanceResMut<ScenePlacementRuntimeStatus>, // 记录当前候选的就绪进度。
 ) {
+    // 积压只表示尚未核完资产事件。保留一次性的 WorldReady 和队列位置，追平后再逐根核对代次。
+    if !asset_index.events_caught_up() && state.staging.is_some() {
+        return;
+    }
     for _ in 0..PLACEMENT_SETTLEMENT_BUDGET_PER_FRAME {
         let Some(entity) = settlements.pop_front() else {
             return; // 队列耗尽后立即结束，稳定帧成本与候选总数无关。

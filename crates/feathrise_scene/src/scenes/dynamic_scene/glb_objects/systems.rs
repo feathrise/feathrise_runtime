@@ -4,7 +4,7 @@ use feathrise_scene_core::residency::{InstanceResMut, ResidentAssetEventReader};
 use super::{resources::*, capture::Capture};
 use crate::scenes::dynamic_scene::resources::{DynamicSceneRuntimeState, DynamicSceneRuntimeStatus, DynamicSceneRuntimePhase};
 
-pub(super) fn drive(mut commands: Commands, mut state: InstanceResMut<GlbObjectRuntime>,
+pub(in crate::scenes::dynamic_scene) fn drive(mut commands: Commands, mut state: InstanceResMut<GlbObjectRuntime>,
     mut map: InstanceResMut<DynamicSceneRuntimeState>, mut status: InstanceResMut<DynamicSceneRuntimeStatus>,
     roots: Query<(&WorldAssetRoot, &GlobalTransform)>, lifecycle: Res<crate::shared::world_asset_lifecycle::WorldAssetLifecycleIndex>,
     meshes: Res<Assets<Mesh>>, children: Query<&Children>, visuals: Query<(&Mesh3d, &GlobalTransform, Option<&crate::StaticMeshLodOriginal>)>,
@@ -13,11 +13,19 @@ pub(super) fn drive(mut commands: Commands, mut state: InstanceResMut<GlbObjectR
     if map.glb_path.is_none() || map.derive_glb_height { return; }
     let Some(root) = map.root else { return; };
     let Ok((asset, pose)) = roots.get(root) else { return; };
-    for event in events.read() {
-        if matches!(event, AssetEvent::Modified { id } | AssetEvent::Removed { id } if state.sources.contains(id)) { state.revision = state.revision.wrapping_add(1); }
+    for event in events.read_invalidations() {
+        // 首次捕获的来源还没交给后台。即使顶点数不变，也必须作废已经复制的旧坐标片段。
+        if let AssetEvent::Modified { id } | AssetEvent::Removed { id } = event
+            && (state.sources.contains(id) || state.capture.as_ref().is_some_and(|capture| capture.sources.contains(id)))
+        {
+            state.revision = state.revision.wrapping_add(1);
+        }
     }
     let Some(epoch) = lifecycle.current_ready_epoch(root, asset.0.id()) else { map.collision_ready = false; return; };
-    let desired = Identity { root, epoch, revision: state.revision, scale: pose.compute_transform().scale.to_array().map(f32::to_bits) };
+    let desired = Identity {
+        root, asset: asset.0.id(), epoch, revision: state.revision,
+        scale: pose.compute_transform().scale.to_array().map(f32::to_bits),
+    };
     state.desired = Some(desired);
     if state.release.as_mut().and_then(check_ready).is_some() { state.release = None; }
     if let Some((identity, result)) = state.task.as_mut().and_then(check_ready) {

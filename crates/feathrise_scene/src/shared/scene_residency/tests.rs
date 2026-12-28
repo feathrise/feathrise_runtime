@@ -77,7 +77,7 @@ fn update_actors(mut actors: Query<&mut SceneActor>) {
     }
 }
 
-fn fixture() -> App {
+pub(in crate::shared) fn fixture() -> App {
     let mut app = App::new();
     install_fixture(&mut app);
     app
@@ -149,7 +149,7 @@ fn cancelled_cold_loading_placeholder_is_retired_without_touching_other_scenes()
     assert!(!app.world().resource::<ResidentScenes>().contains(&target));
     assert!(app.world().resource::<ResidentScenes>().contains(&other));
 }
-fn enter_first(app: &mut App, map: &SceneId) -> Entity {
+pub(in crate::shared) fn enter_first(app: &mut App, map: &SceneId) -> Entity {
     app.world_mut()
         .resource_mut::<ActiveDynamicScene>()
         .select(map.clone());
@@ -163,7 +163,7 @@ fn enter_first(app: &mut App, map: &SceneId) -> Entity {
         .single(app.world())
         .unwrap()
 }
-fn prepare(app: &mut App, map: &SceneId) -> ResidentScenePreparation {
+pub(in crate::shared) fn prepare(app: &mut App, map: &SceneId) -> ResidentScenePreparation {
     prepare_resident_scene(app.world_mut(), map.clone(), ScenePhase::Active);
     for _ in 0..100 {
         app.update();
@@ -178,7 +178,7 @@ fn prepare(app: &mut App, map: &SceneId) -> ResidentScenePreparation {
     }
     panic!("有界实体交接必须最终完成");
 }
-fn adopt(app: &mut App, map: &SceneId, warm: bool) {
+pub(in crate::shared) fn adopt(app: &mut App, map: &SceneId, warm: bool) {
     app.world_mut()
         .resource_mut::<ActiveDynamicScene>()
         .select(map.clone());
@@ -636,14 +636,24 @@ fn warm_identity_survives_resource_move_during_multiframe_restoration() {
 
 #[test]
 fn fresh_load_reconstructs_world_while_ordinary_return_reuses_it() {
+    check_fresh_load(false);
+}
+
+#[test]
+fn replacing_a_loading_request_for_the_same_map_starts_one_fresh_world() {
+    check_fresh_load(true);
+}
+
+fn check_fresh_load(replace: bool) {
+    use feathrise_scene_core::state::{LoadingProgress, PendingSceneTransition};
+
     let mut app = fixture();
     let a = id("MAP-save-reload");
     let root = enter_first(&mut app, &a);
     let pixels = app.world().resource::<SceneRuntimeProof>().pixels.clone();
-    app.world_mut().insert_resource(
-        feathrise_scene_core::state::PendingSceneTransition::new(ScenePhase::Active)
-            .with_fresh_world(),
-    );
+    let ordinary = PendingSceneTransition::new(ScenePhase::Active);
+    let fresh = PendingSceneTransition::new(ScenePhase::Active).with_fresh_world();
+    app.insert_resource(if replace { ordinary.clone() } else { fresh.clone() });
     app.world_mut()
         .resource_mut::<NextState<ScenePhase>>()
         .set(ScenePhase::Loading);
@@ -653,7 +663,22 @@ fn fresh_load_reconstructs_world_while_ordinary_return_reuses_it() {
             break;
         }
     }
+    assert_eq!(*app.world().resource::<State<ScenePhase>>().get(), ScenePhase::Loading);
+    if replace {
+        app.insert_resource(LoadingProgress::for_transition(&ordinary));
+        assert!(app.world().resource::<ResidentScenes>().sleeping(&a));
+        app.insert_resource(fresh.clone())
+            .insert_resource(LoadingProgress::for_transition(&ordinary));
+        assert_eq!(app.world().resource::<ResidentScenes>().world_epoch, 0);
+        app.insert_resource(LoadingProgress::for_transition(&fresh));
+    }
+    // 无加载器的 OnEnter 和同态换单都必须在进入 Active 前撤销旧快照。
+    assert_eq!(app.world().resource::<ResidentScenes>().world_epoch, 1);
     assert!(!app.world().resource::<ResidentScenes>().sleeping(&a));
+    app.insert_resource(LoadingProgress::for_transition(&fresh));
+    app.world_mut().resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Loading);
+    app.update();
+    assert_eq!(app.world().resource::<ResidentScenes>().world_epoch, 1, "同一请求重入不能二次换代");
     app.world_mut()
         .remove_resource::<feathrise_scene_core::state::PendingSceneTransition>();
     app.world_mut()

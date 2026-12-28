@@ -7,7 +7,7 @@ use bevy::prelude::*;
 use feathrise_atmosphere::{WorldCelestialLight, WorldCelestialLightKind}; // 动态场景显式生成太阳灯和月亮灯。
 use feathrise_scene_core::view::PrimarySceneView;
 use feathrise_settings::SceneDisplaySettings; // 读取 F1 测试面板已加载的场景规划显隐设置。
-use feathrise_scene_core::state::{ScenePhase, LoadingProgress, LoadingStage, SceneStartupGate};
+use feathrise_scene_core::state::{LoadingProgress, LoadingStage, PendingSceneTransition, ScenePhase, SceneStartupGate};
 
 use super::types::SceneEnvironment;
 
@@ -85,48 +85,48 @@ pub fn sync_blender_planning_visibility(
     *previous_setting = Some(show_planning); // 保存本帧状态供下一帧判断按钮是否变化。
 } // 结束Blender场景规划对象显隐同步。
 
-/// 标记当前玩法场景的地形碰撞已经可用于生成动态角色。
-pub fn mark_scene_collision_ready(commands: &mut Commands, scene: ScenePhase) {
-    commands.queue(move |world: &mut World| {
-        let scene_display_name = world
-            .get_resource::<LoadingProgress>()
-            .map(|progress| progress.target_display_name(scene).to_owned())
-            .unwrap_or_else(|| scene.display_name().to_owned()); // 无加载事务时才使用场景枚举名称兜底。
-        let mut gate_matched = false;
-        if let Some(mut gate) = world.get_resource_mut::<SceneStartupGate>()
-            && gate.target == scene
-        {
-            gate.collision_ready = true;
-            gate_matched = true;
+/// 碰撞证明只交给本次检查时借到的门。延迟命令可能取得下一张同为 Active 的场景。
+pub(crate) fn mark_scene_collision_ready(
+    scene: ScenePhase,
+    gate: Option<ResMut<SceneStartupGate>>,
+    progress: Option<ResMut<LoadingProgress>>,
+) {
+    let Some(mut gate) = gate.filter(|gate| gate.target == scene && !gate.collision_ready) else { return; };
+    gate.collision_ready = true;
+    let name = progress.as_deref()
+        .map_or(scene.display_name(), |p| p.target_display_name(scene)).to_owned();
+    if let Some(mut progress) = progress {
+        // 应用域或场景资源队列随后发布真实计数，碰撞完成不能提前打开整个启动门。
+        progress.completed = 0;
+        progress.total = 1;
+        if gate.scene_assets_ready {
+            progress.stage = LoadingStage::DynamicEntities;
+            progress.label = format!("正在生成{name}应用内容...");
+        } else {
+            progress.stage = LoadingStage::SceneAssets;
+            progress.label = format!("正在准备{name}大资源队列...");
         }
+    }
+    info!("{name}场景碰撞已就绪");
+}
 
-        if gate_matched {
-            let scene_assets_ready = world
-                .get_resource::<SceneStartupGate>()
-                .is_none_or(|gate| gate.scene_assets_ready); // 先结束不可变借用，再写加载进度资源。
-            if let Some(mut progress) = world.get_resource_mut::<LoadingProgress>() {
-                if scene_assets_ready {
-                    progress.stage = LoadingStage::DynamicEntities; // 无阻塞大资源时直接进入角色生成阶段。
-                    progress.completed = 0; // 应用域与子场景尚待完成门统计。
-                    progress.total = 1; // 应用域稍后发布自己的真实进度。
-                    progress.label = format!("正在生成{scene_display_name}应用内容..."); // 显示编辑器场景清单中的实际名称。
-                } else {
-                    progress.stage = LoadingStage::SceneAssets; // 保留场景资源加载阶段。
-                    progress.completed = 0; // 场景私有队列将在下一帧写入真实包数。
-                    progress.total = 1; // 防止队列首次更新前出现零分母。
-                    progress.label = format!("正在准备{scene_display_name}大资源队列..."); // 明确具体场景碰撞已完成但仍需资源。
-                } // 完成场景是否存在阻塞资源队列的分支。
-            }
-            info!("{scene_display_name}场景碰撞已就绪，开始生成动态实体"); // 日志与玩家加载提示使用同一名称快照。
-        }
-    });
+/// 视口快照同步改选场景，传送门先写 NextState 再延迟提交请求。两者都可能早于本帧的旧图检查。
+pub(crate) fn scene_load_requested(
+    pending: Option<&PendingSceneTransition>,
+    next: Option<&NextState<ScenePhase>>,
+) -> bool {
+    pending.is_some() || matches!(
+        next,
+        Some(NextState::Pending(ScenePhase::Loading) | NextState::PendingIfDifferent(ScenePhase::Loading))
+    )
 }
 
 /// 几何、资产、子场景和显式注册应用域全数完成后，解除当前场景门。
 pub fn complete_scene_startup(world: &mut World) {
     let Some(gate) = world.get_resource::<SceneStartupGate>() else { return; };
     if gate.ready || gate.target != *world.resource::<State<ScenePhase>>().get()
-        || !gate.collision_ready || !gate.scene_assets_ready { return; }
+        || !gate.collision_ready || !gate.scene_assets_ready
+        || scene_load_requested(world.get_resource(), world.get_resource()) { return; }
     let status = world.get_resource::<crate::SceneApplicationHooks>().map_or(
         crate::SceneApplicationStartupStatus { completed: 0, total: 0, error: None },
         |hooks| (hooks.startup)(world, gate));
@@ -214,6 +214,56 @@ pub fn spawn_scene_common(
 mod tests {
     use super::*; // 复用统一前缀匹配函数和运行时显隐系统。
     const AUXILIARY_TEST_LAYER: usize = 5; // 独立辅助视图夹具，不从应用库读取层号。
+
+    #[test]
+    fn collision_receipt_cannot_release_a_replacement_gate_at_the_same_phase() {
+        let mut app = App::new();
+        let mut gate = SceneStartupGate::waiting_for_collision(ScenePhase::Active);
+        gate.scene_assets_ready = false;
+        app.insert_resource(gate)
+            .insert_resource(State::new(ScenePhase::Active))
+            .init_resource::<LoadingProgress>()
+            .add_systems(Update, (|mut commands: Commands, gate: Option<ResMut<SceneStartupGate>>,
+                                    progress: Option<ResMut<LoadingProgress>>| {
+                // 同一命令队列先排入另一张图。旧场景检测到碰撞完成时仍借用原门。
+                commands.queue(|world: &mut World| {
+                    let old = world.resource::<SceneStartupGate>();
+                    assert!(old.collision_ready && !old.ready);
+                    assert_eq!(world.resource::<LoadingProgress>().stage, LoadingStage::SceneAssets);
+                    world.insert_resource(SceneStartupGate::waiting_for_collision(ScenePhase::Active));
+                    world.insert_resource(LoadingProgress::default());
+                });
+                mark_scene_collision_ready(ScenePhase::Active, gate, progress);
+            }, complete_scene_startup).chain());
+        app.update();
+        let replacement = app.world().resource::<SceneStartupGate>();
+        assert!(!replacement.collision_ready && !replacement.ready);
+        assert_eq!(app.world().resource::<LoadingProgress>().stage, LoadingStage::ApplicationPreparation);
+    }
+
+    #[test]
+    fn old_scene_cannot_finish_a_new_request_before_the_loading_transition() {
+        let mut app = App::new();
+        let mut gate = SceneStartupGate::waiting_for_collision(ScenePhase::Active);
+        gate.collision_ready = true;
+        gate.scene_assets_ready = true;
+        let request = PendingSceneTransition::new(ScenePhase::Active);
+        app.insert_resource(State::new(ScenePhase::Active))
+            .insert_resource(gate)
+            .insert_resource(LoadingProgress::for_transition(&request))
+            .insert_resource(request)
+            .add_systems(Update, complete_scene_startup);
+        app.update();
+        assert!(!app.world().resource::<SceneStartupGate>().ready);
+        assert_eq!(app.world().resource::<LoadingProgress>().stage, LoadingStage::ApplicationPreparation);
+        app.world_mut().remove_resource::<PendingSceneTransition>();
+        app.insert_resource(NextState::Pending(ScenePhase::Loading));
+        app.update();
+        assert!(!app.world().resource::<SceneStartupGate>().ready);
+        app.world_mut().remove_resource::<NextState<ScenePhase>>();
+        app.update();
+        assert!(app.world().resource::<SceneStartupGate>().ready);
+    }
 
     #[test]
     fn default_scene_layers_exclude_application_and_authoring_layers() {

@@ -17,7 +17,6 @@ pub(crate) use systems::{
 }; // 场景根插件注册唯一写侧与离场会话失效门。
 
 use bevy::prelude::*; // App、Plugin和Update调度。
-use feathrise_scene_content::SceneContentPlugin; // 传送运行时先注册公共场景资产目录。
 
 /// 为所有玩法场景安装数据驱动传送图。
 #[derive(Default)]
@@ -25,8 +24,7 @@ pub(crate) struct ScenePortalDataPlugin;
 
 impl Plugin for ScenePortalDataPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(SceneContentPlugin)
-            .init_resident_resource::<bindings::PortalBindingResolver>()
+        app.init_resident_resource::<bindings::PortalBindingResolver>()
             .init_instance_resource::<resources::ScenePortalRuntimeState>()
             .init_instance_resource::<ScenePortalRuntimeStatus>();
         for &scene in feathrise_scene_core::state::ScenePhase::active_phases() {

@@ -192,13 +192,17 @@ impl Plugin for GameScenePlugin {
         #[cfg(any(feature = "test_panel", feature = "author_view"))]
         shared::large_scene::terrain_backfaces::install(app); // 全局覆盖不随任何父/子场景实例资源切换。
         character_animation::AnimationControllerPlugin::install(app);
+        // 传送图、摆放和热重载共用本 App 的资产目录。宿主已安装目录时保留原句柄与修订。
+        if !app.is_plugin_added::<feathrise_scene_content::SceneContentPlugin>() {
+            app.add_plugins(feathrise_scene_content::SceneContentPlugin);
+        }
         app.add_plugins((
-            shared::portal_data::ScenePortalDataPlugin, // 先加载场景目录并为所有玩法场景安装JSON传送图热更新。
+            shared::portal_data::ScenePortalDataPlugin,
             shared::placement_data::ScenePlacementDataPlugin, // 复用同一目录加载每图显式GLB/GLTF实例。
             shared::hot_reload::SceneHotReloadPlugin,         // 先注册公共热重载与碰撞恢复。
             shared::vegetation_quality::VegetationQualityPlugin, // 所有场景玩法视图统一继承持久植被质量。
             shared::scene_detail_quality::SceneDetailQualityPlugin, // 固定景观新旧 LOD 节点统一继承持久场景细节档。
-            ScenesPlugin, // 最后装配当前三个场景及其 GPU 叶片内容。
+            ScenesPlugin, // 目录和公共服务就绪后，装配数据驱动场景和环境后端。
             shared::surface_weather::SurfaceWeatherPlugin, // 场景材质与区域天气只通过唯一固定GPU桥交汇。
             shared::vegetation_weather::VegetationWeatherPlugin, // 天气解析后同步背景风与共享动画时钟。
             shared::rain_shelter::RainShelterPlugin, // 无碰撞屋檐通过显式小代理接入所有雨效。

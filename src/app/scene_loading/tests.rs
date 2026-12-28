@@ -41,10 +41,9 @@ fn loading_app() -> App {
     .init_asset::<ReadyAsset>()
     .register_asset_loader(ReadyAssetLoader);
     app.update(); // 初始首页清理已执行，后续只测试同一个明确加载事务。
-    let transition = PendingSceneTransition::named(ScenePhase::Active, "作者场景");
-    app.insert_resource(State::new(ScenePhase::Loading))
-        .insert_resource(LoadingProgress::for_transition(&transition))
-        .insert_resource(transition);
+    app.insert_resource(PendingSceneTransition::named(ScenePhase::Active, "作者场景"));
+    app.world_mut().resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Loading);
+    app.update(); // 由正式 OnEnter 创建进度和应用门，后续测试只提交各自拥有的准备结果。
     app
 }
 
@@ -57,6 +56,79 @@ fn submit_assets(app: &mut App, handles: Vec<bevy::asset::UntypedHandle>) {
 fn allow_application(app: &mut App) {
     let request = app.world().resource::<PendingSceneTransition>().clone();
     app.world_mut().resource_mut::<SceneLoadingPrerequisites>().allow_transition(&request);
+}
+
+#[test]
+fn cancel_in_prepare_wins_over_ready_assets_and_retry_rejects_late_receipts() {
+    let mut app = loading_app();
+    let first = app.world().resource::<PendingSceneTransition>().clone();
+    submit_assets(&mut app, vec![]);
+    allow_application(&mut app);
+    app.add_systems(
+        Update,
+        (|mut next: ResMut<NextState<ScenePhase>>| next.set(ScenePhase::Idle))
+            .in_set(SceneLoadingSet::Prepare)
+            .run_if(run_once),
+    );
+    app.update();
+    assert!(!app.world().contains_resource::<SceneStartupGate>());
+    assert!(matches!(app.world().resource::<NextState<ScenePhase>>(), NextState::Pending(ScenePhase::Idle)));
+    app.world_mut().resource_mut::<SceneLoadingPrerequisites>().retirement_pending = true;
+    app.update();
+    assert_eq!(*app.world().resource::<State<ScenePhase>>().get(), ScenePhase::Idle);
+    assert!(!app.world().contains_resource::<PendingSceneTransition>());
+    assert!(!app.world().contains_resource::<LoadingProgress>());
+    assert!(!app.world().contains_resource::<CriticalSceneAssets>());
+    assert!(!app.world().resource::<SceneLoadingPrerequisites>().ready_for(&first));
+
+    let retry = PendingSceneTransition::named(first.target, first.display_name());
+    app.insert_resource(retry.clone());
+    app.world_mut().resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Loading);
+    app.update();
+    assert!(app.world().resource::<SceneLoadingPrerequisites>().retirement_pending);
+    // 同名重试期间，先后抵达的旧清单和旧许可分别都不能放行。
+    app.insert_resource(CriticalSceneAssets::for_transition(&first, vec![]));
+    allow_application(&mut app);
+    app.world_mut().resource_mut::<SceneLoadingPrerequisites>().retirement_pending = false;
+    app.update();
+    assert!(!app.world().contains_resource::<SceneStartupGate>());
+    submit_assets(&mut app, vec![]);
+    app.world_mut().resource_mut::<SceneLoadingPrerequisites>().allow_transition(&first);
+    app.update();
+    assert!(!app.world().contains_resource::<SceneStartupGate>());
+    allow_application(&mut app);
+    app.update();
+    assert_eq!(app.world().resource::<LoadingProgress>().transaction(), retry.transaction());
+    assert!(app.world().contains_resource::<SceneStartupGate>());
+    assert!(!app.world().contains_resource::<PendingSceneTransition>());
+}
+
+#[test]
+fn prepare_can_replace_a_request_but_only_its_own_progress_can_launch_it() {
+    for remove_progress in [false, true] {
+        let mut app = loading_app();
+        app.add_systems(
+            Update,
+            (move |mut commands: Commands, mut prerequisites: ResMut<SceneLoadingPrerequisites>| {
+                let retry = PendingSceneTransition::editor_scene(ScenePhase::Active, "改选场景");
+                prerequisites.allow_transition(&retry);
+                commands.insert_resource(CriticalSceneAssets::for_transition(&retry, vec![]));
+                commands.insert_resource(retry);
+                if remove_progress {
+                    commands.remove_resource::<LoadingProgress>();
+                }
+            }).in_set(SceneLoadingSet::Prepare).run_if(run_once),
+        );
+        app.update();
+        assert!(!app.world().contains_resource::<SceneStartupGate>());
+        let retry = app.world().resource::<PendingSceneTransition>().transaction();
+        app.update();
+        let progress = app.world().resource::<LoadingProgress>();
+        assert_eq!(progress.transaction(), retry);
+        assert_eq!(progress.stage, LoadingStage::SceneInit);
+        assert!(progress.label.contains("改选场景"));
+        assert!(app.world().contains_resource::<SceneStartupGate>());
+    }
 }
 
 #[test]
@@ -165,11 +237,32 @@ fn failed_critical_asset_cannot_create_a_startup_gate_even_with_ready_applicatio
         std::thread::yield_now();
     }
     assert!(app.world().resource::<LoadingProgress>().label.contains("关键资源加载失败"));
+
+    // 同处 Loading 换单时，应用在 Prepare 看见的应是新请求，不能沿用失败原因。
+    let next = PendingSceneTransition::editor_scene(ScenePhase::Active, "待查目录");
+    let transaction = next.transaction();
+    app.insert_resource(next).add_systems(
+        Update,
+        (move |mut progress: ResMut<LoadingProgress>| {
+            assert_eq!(progress.transaction(), transaction);
+            assert_eq!(progress.stage, LoadingStage::ApplicationPreparation);
+            assert_eq!((progress.completed, progress.total), (0, 1));
+            assert!(!progress.label.contains("失败"));
+            progress.set_target_display_name("目录中的名称");
+        }).in_set(SceneLoadingSet::Prepare).run_if(run_once),
+    );
+    app.update();
+    assert!(!app.world().contains_resource::<CriticalSceneAssets>());
+    submit_assets(&mut app, vec![]);
+    allow_application(&mut app);
+    app.update();
+    assert!(app.world().resource::<LoadingProgress>().label.contains("目录中的名称"));
 }
 
 #[test]
 fn scene_gates_survive_until_real_scene_completion_then_release_without_a_menu_overlay() {
     let mut app = loading_app();
+    app.world_mut().remove_resource::<PendingSceneTransition>(); // 模拟已交接给场景的请求。
     app.insert_resource(SceneStartupGate::waiting_for_collision(
         ScenePhase::Active,
     ))
@@ -225,6 +318,18 @@ fn warm_restore_releases_complete_progress_without_recreating_a_startup_gate() {
     app.update();
     assert!(!app.world().contains_resource::<LoadingProgress>());
     assert!(!app.world().contains_resource::<CriticalSceneAssets>());
+}
+
+#[test]
+fn previous_completion_cannot_release_a_new_request_submitted_before_finish() {
+    let mut app = restored_loading_app();
+    let next = PendingSceneTransition::new(ScenePhase::Active);
+    app.insert_resource(CriticalSceneAssets::for_transition(&next, vec![]))
+        .insert_resource(next);
+    app.update();
+    let request = app.world().resource::<PendingSceneTransition>();
+    assert!(app.world().resource::<CriticalSceneAssets>().is_for(request));
+    assert!(app.world().contains_resource::<LoadingProgress>());
 }
 
 #[test]

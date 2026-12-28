@@ -4,7 +4,34 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use bevy::asset::AssetId;
 use bevy::prelude::*;
-use bevy::world_serialization::WorldAsset;
+use bevy::world_serialization::{InstanceId, WorldAsset};
+
+/// 摆放与地形共用换绑规则。只在替换根后、Spawner 更新实例前保留旧票据。
+#[derive(Resource, Default)]
+pub(crate) struct WorldAssetInstanceGuard {
+    blocked_instances: HashMap<Entity, InstanceId>,
+}
+
+impl WorldAssetInstanceGuard {
+    pub(crate) fn block(&mut self, entity: Entity, instance_id: InstanceId) {
+        self.blocked_instances.insert(entity, instance_id);
+    }
+
+    pub(crate) fn accept_ready(&mut self, entity: Entity, instance_id: InstanceId) -> bool {
+        let Some(blocked) = self.blocked_instances.get(&entity).copied() else {
+            return true; // 同句柄热重载会复用 InstanceId，不能一概拒绝。
+        };
+        if blocked == instance_id {
+            return false;
+        }
+        self.clear(entity);
+        true
+    }
+
+    pub(crate) fn clear(&mut self, entity: Entity) {
+        self.blocked_instances.remove(&entity);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 enum AssetSweepMode {
@@ -15,24 +42,18 @@ enum AssetSweepMode {
     RestorePreviousReady,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ProvisionalModification {
-    epoch: u64,
-    observed_frame: u32,
-    confirmed_by_world_ready: bool,
-}
-
 #[derive(Debug, Default)]
 struct AssetRootBucket {
     roots: Vec<Entity>, // 交换删除保持登记/移除O(1)，游标按环形槽位容忍换位。
     epoch: u64,         // 每条待确认Modified或确定Removed推进一次。
+    confirmed_epoch: u64, // 最近真实换代或移除；被抑制的修改不能恢复这之前的旧根。
     sweep_serial: u64,  // 同epoch也可能先失效、后恢复，独立序号避免第二轮被误判已处理。
     sweep_cursor: usize,
     sweep_remaining: usize,
     sweep_mode: AssetSweepMode,
-    accepted_backlog_generation: Option<u64>,
-    last_ready_backlog_generation: Option<u64>,
-    provisional: Option<ProvisionalModification>,
+    confirmed_message: Option<usize>, // 积压消息已由原生重生确认，根扫描可能仍未完成。
+    ready_through: usize,
+    provisional_frame: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -40,7 +61,7 @@ struct IndexedRoot {
     asset_id: AssetId<WorldAsset>,
     bucket_index: usize,
     ready_epoch: Option<u64>, // 只有当前epoch的WorldInstanceReady才能给运行时授信。
-    ready_backlog_generation: Option<u64>,
+    ready_through: usize,
     settled_sweep_serial: u64,
 }
 
@@ -68,6 +89,7 @@ pub(crate) enum WorldAssetInvalidationStep {
 /// 生命周期observer维护的唯一索引；稳定帧只检查固定队首，不枚举`WorldAssetRoot`。
 #[derive(Resource)]
 pub(crate) struct WorldAssetLifecycleIndex {
+    pub(super) terrain_replacements: WorldAssetInstanceGuard,
     roots: HashMap<Entity, IndexedRoot>,
     assets: HashMap<AssetId<WorldAsset>, AssetRootBucket>,
     pending_assets: VecDeque<AssetId<WorldAsset>>,
@@ -75,14 +97,14 @@ pub(crate) struct WorldAssetLifecycleIndex {
     pending_resolutions: VecDeque<AssetId<WorldAsset>>,
     queued_resolutions: HashSet<AssetId<WorldAsset>>,
     events_caught_up: bool,
-    next_backlog_generation: u64,
-    active_backlog_generation: Option<u64>,
+    backlog_through: usize, // 原生消息序号加一，零表示没有等待分发的消息。
     missed_message_count: usize, // 双缓冲淘汰后无法恢复资产ID，必须永久失败关闭到应用重启。
 }
 
 impl Default for WorldAssetLifecycleIndex {
     fn default() -> Self {
         Self {
+            terrain_replacements: WorldAssetInstanceGuard::default(),
             roots: HashMap::new(),
             assets: HashMap::new(),
             pending_assets: VecDeque::new(),
@@ -90,8 +112,7 @@ impl Default for WorldAssetLifecycleIndex {
             pending_resolutions: VecDeque::new(),
             queued_resolutions: HashSet::new(),
             events_caught_up: true,
-            next_backlog_generation: 0,
-            active_backlog_generation: None,
+            backlog_through: 0,
             missed_message_count: 0,
         }
     }
@@ -115,7 +136,7 @@ impl WorldAssetLifecycleIndex {
                 asset_id,
                 bucket_index,
                 ready_epoch: None,
-                ready_backlog_generation: None,
+                ready_through: 0,
                 settled_sweep_serial: bucket.sweep_serial,
             },
         );
@@ -125,6 +146,7 @@ impl WorldAssetLifecycleIndex {
         let Some(removed) = self.roots.remove(&entity) else {
             return;
         };
+        self.terrain_replacements.clear(entity);
         let mut remove_bucket = false;
         if let Some(bucket) = self.assets.get_mut(&removed.asset_id) {
             if removed.settled_sweep_serial != bucket.sweep_serial {
@@ -140,7 +162,7 @@ impl WorldAssetLifecycleIndex {
             }
             if bucket.roots.is_empty() {
                 // 最后一根退役后，正在排队的撤销仍要把原代次回执交给摆放候选。
-                remove_bucket = bucket.provisional.is_none()
+                remove_bucket = bucket.provisional_frame.is_none()
                     && !self.queued_assets.contains(&removed.asset_id);
             } else {
                 bucket.sweep_cursor %= bucket.roots.len();
@@ -157,19 +179,16 @@ impl WorldAssetLifecycleIndex {
             .is_some_and(|bucket| !bucket.roots.is_empty())
     }
 
-    pub(crate) fn begin_event_collection(&mut self, unread: usize, budget: usize) -> Option<u64> {
-        if unread > budget && self.active_backlog_generation.is_none() {
-            self.next_backlog_generation = self.next_backlog_generation.wrapping_add(1).max(1);
-            self.active_backlog_generation = Some(self.next_backlog_generation);
-        }
+    pub(crate) fn begin_event_collection(&mut self, unread: usize, budget: usize, received_through: usize) {
+        // 同一次积压可能跨过多次保存，Ready 只能确认其发生前已收到的消息。
+        self.backlog_through = if unread > budget { received_through } else { 0 };
         self.events_caught_up = unread <= budget && self.missed_message_count == 0;
-        self.active_backlog_generation
     }
 
     pub(crate) fn finish_event_collection(&mut self, caught_up: bool) {
         self.events_caught_up = caught_up && self.missed_message_count == 0;
         if self.events_caught_up {
-            self.active_backlog_generation = None;
+            self.backlog_through = 0;
         }
     }
 
@@ -194,7 +213,7 @@ impl WorldAssetLifecycleIndex {
     pub(crate) fn begin_modified_invalidation(
         &mut self,
         asset_id: AssetId<WorldAsset>,
-        accepted_backlog_generation: Option<u64>,
+        message: usize,
         frame: u32,
     ) -> (u64, bool) {
         let (epoch, needs_resolution) = {
@@ -202,26 +221,21 @@ impl WorldAssetLifecycleIndex {
                 .filter(|bucket| !bucket.roots.is_empty()) else {
                 return (0, false); // 空桶只保留原撤销回执，本次只需重查摆放资源依赖。
             };
-            if let Some(provisional) = bucket.provisional.as_mut() {
-                if accepted_backlog_generation.is_some()
-                    && bucket.last_ready_backlog_generation == accepted_backlog_generation
-                {
-                    provisional.confirmed_by_world_ready = true;
-                }
-                return (provisional.epoch, true);
+            // 只有同一帧、同一批 SpawnScene 之前的重复消息可以合并。
+            // 下一帧先收消息后结算，不能让上一帧的 Ready 提前放行新碰撞。
+            if bucket.provisional_frame == Some(frame) {
+                return (bucket.epoch, true);
             }
             bucket.epoch = bucket.epoch.wrapping_add(1).max(1);
             let epoch = bucket.epoch;
-            let confirmed_by_world_ready = accepted_backlog_generation.is_some()
-                && bucket.last_ready_backlog_generation == accepted_backlog_generation;
-            bucket.provisional = (!confirmed_by_world_ready).then_some(ProvisionalModification {
-                epoch,
-                observed_frame: frame,
-                confirmed_by_world_ready: false,
-            });
-            bucket.accepted_backlog_generation = accepted_backlog_generation;
+            let confirmed_by_world_ready = bucket.ready_through >= message;
+            if confirmed_by_world_ready {
+                bucket.confirmed_epoch = epoch;
+                bucket.confirmed_message = Some(message);
+            }
+            bucket.provisional_frame = (!confirmed_by_world_ready).then_some(frame);
             Self::start_sweep(bucket, AssetSweepMode::Invalidate);
-            (epoch, bucket.provisional.is_some())
+            (epoch, bucket.provisional_frame.is_some())
         };
         self.requeue_asset(asset_id);
         if needs_resolution {
@@ -240,8 +254,10 @@ impl WorldAssetLifecycleIndex {
             return (0, false);
         };
         bucket.epoch = bucket.epoch.wrapping_add(1).max(1);
-        bucket.provisional = None;
-        bucket.accepted_backlog_generation = None;
+        bucket.confirmed_epoch = bucket.epoch;
+        bucket.provisional_frame = None;
+        bucket.ready_through = 0;
+        bucket.confirmed_message = None;
         Self::start_sweep(bucket, AssetSweepMode::Invalidate);
         let epoch = bucket.epoch;
         self.requeue_asset(asset_id);
@@ -250,7 +266,8 @@ impl WorldAssetLifecycleIndex {
 
     /// 下一帧最多判定固定数量资产；没收到WorldReady的Modified按Bevy真实抑制结果恢复旧信用。
     pub(crate) fn resolve_provisional_modifications(&mut self, frame: u32, budget: usize) {
-        for _ in 0..budget {
+        // 本帧才登记的项需要等 SpawnScene，一轮中不重复出队。
+        for _ in 0..budget.min(self.pending_resolutions.len()) {
             let Some(asset_id) = self.pending_resolutions.pop_front() else {
                 return;
             };
@@ -258,16 +275,15 @@ impl WorldAssetLifecycleIndex {
             let Some(bucket) = self.assets.get_mut(&asset_id) else {
                 continue;
             };
-            let Some(provisional) = bucket.provisional else {
+            let Some(observed_frame) = bucket.provisional_frame else {
                 continue;
             };
-            if frame.wrapping_sub(provisional.observed_frame) < 1 {
+            if frame == observed_frame {
                 self.requeue_resolution(asset_id);
                 continue;
             }
-            bucket.provisional = None;
-            if !provisional.confirmed_by_world_ready {
-                bucket.accepted_backlog_generation = None;
+            bucket.provisional_frame = None;
+            if bucket.confirmed_epoch != bucket.epoch {
                 Self::start_sweep(bucket, AssetSweepMode::RestorePreviousReady);
             }
             self.requeue_asset(asset_id);
@@ -277,7 +293,6 @@ impl WorldAssetLifecycleIndex {
     /// `WorldInstanceReady`即使复用相同InstanceId，也会把根授信推进到当前资产epoch。
     pub(crate) fn mark_world_ready(&mut self, entity: Entity, asset_id: AssetId<WorldAsset>) -> u64 {
         self.register(entity, asset_id);
-        let ready_backlog_generation = self.active_backlog_generation;
         let entry = self.roots.get_mut(&entity).expect("根登记成功后必须存在");
         let bucket = self
             .assets
@@ -288,14 +303,11 @@ impl WorldAssetLifecycleIndex {
             bucket.sweep_remaining = bucket.sweep_remaining.saturating_sub(1);
         }
         entry.ready_epoch = Some(bucket.epoch);
-        entry.ready_backlog_generation = ready_backlog_generation;
-        if let Some(generation) = ready_backlog_generation {
-            bucket.last_ready_backlog_generation = Some(generation);
-        }
-        if let Some(provisional) = bucket.provisional.as_mut()
-            && provisional.epoch == bucket.epoch
-        {
-            provisional.confirmed_by_world_ready = true;
+        entry.ready_through = self.backlog_through;
+        bucket.ready_through = bucket.ready_through.max(self.backlog_through);
+        if bucket.provisional_frame.is_some() {
+            bucket.confirmed_epoch = bucket.epoch;
+            bucket.confirmed_message = None;
         }
         bucket.epoch
     }
@@ -330,7 +342,7 @@ impl WorldAssetLifecycleIndex {
         let epoch = bucket.epoch;
         if bucket.sweep_remaining == 0 || bucket.roots.is_empty() {
             bucket.sweep_remaining = 0;
-            if bucket.provisional.is_some() {
+            if bucket.provisional_frame.is_some() {
                 return Some(WorldAssetInvalidationStep::Skipped);
             }
             if bucket.roots.is_empty() {
@@ -343,8 +355,7 @@ impl WorldAssetLifecycleIndex {
         let entity = bucket.roots[index];
         let sweep_serial = bucket.sweep_serial;
         let mode = bucket.sweep_mode;
-        let accepted_generation = bucket.accepted_backlog_generation;
-        let provisional = bucket.provisional.is_some();
+        let provisional = bucket.provisional_frame.is_some();
         let (step, should_requeue) = match self.roots.get_mut(&entity) {
             None => (WorldAssetInvalidationStep::Skipped, true),
             Some(entry) if entry.settled_sweep_serial == sweep_serial => {
@@ -352,12 +363,14 @@ impl WorldAssetLifecycleIndex {
             }
             Some(entry) => {
                 entry.settled_sweep_serial = sweep_serial;
+                // 积压修改和新保存同帧结算时，前者可能还未逐根追授。先阻断，待后者
+                // 确认被抑制后才可恢复前者，不能让旧 Ready 证明它之后的保存已就绪。
+                let confirmed = bucket.confirmed_message.is_some_and(|id| entry.ready_through >= id);
                 let ready_after_event = match mode {
-                    AssetSweepMode::Invalidate => {
-                        accepted_generation.is_some()
-                            && entry.ready_backlog_generation == accepted_generation
-                    }
-                    AssetSweepMode::RestorePreviousReady => entry.ready_epoch.is_some(),
+                    AssetSweepMode::Invalidate => !provisional && confirmed,
+                    AssetSweepMode::RestorePreviousReady => confirmed || entry.ready_epoch.is_some_and(|ready| {
+                        epoch.wrapping_sub(ready) <= epoch.wrapping_sub(bucket.confirmed_epoch)
+                    }),
                 };
                 if ready_after_event {
                     entry.ready_epoch = Some(epoch);
@@ -365,7 +378,7 @@ impl WorldAssetLifecycleIndex {
                     entry.ready_epoch = None;
                 }
                 bucket.sweep_remaining = bucket.sweep_remaining.saturating_sub(1);
-                let sweep_complete = bucket.sweep_remaining == 0 && bucket.provisional.is_none();
+                let sweep_complete = bucket.sweep_remaining == 0 && !provisional;
                 (
                     WorldAssetInvalidationStep::Root(WorldAssetRootInvalidation {
                         entity,

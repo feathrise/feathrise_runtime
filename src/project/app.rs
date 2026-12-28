@@ -212,6 +212,15 @@ mod tests {
 
     #[test]
     fn prepare_project_binds_assets_without_taking_over_the_host_app() {
+        check_host_app(false);
+    }
+
+    #[test]
+    fn project_reuses_the_hosts_scene_lifecycle() {
+        check_host_app(true);
+    }
+
+    fn check_host_app(host_scene: bool) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("examples/support")
             .canonicalize()
@@ -274,8 +283,21 @@ mod tests {
             Err(error) if error.contains("AssetPlugin")
         ));
 
-        // 宿主可先安装公共画质插件，项目运行时装配必须复用同一注册。
-        app.add_plugins((GraphicsSettingsPlugin, ProjectRuntimePlugin));
+        // 宿主可先登记资产和加载器。工程入口应复用它们，且仍补齐唯一的场景和工程准备系统。
+        use crate::app::scene_loading::{ProjectSceneAssetsPlugin, SceneLoadingPlugin};
+        use feathrise_scene::GameScenePlugin;
+        use feathrise_scene_content::SceneContentPlugin;
+        app.add_plugins(GraphicsSettingsPlugin);
+        if host_scene {
+            app.init_state::<ScenePhase>()
+                .add_plugins((SceneContentPlugin, SceneLoadingPlugin, GameScenePlugin));
+        }
+        app.add_plugins(ProjectRuntimePlugin);
         assert_eq!(app.get_added_plugins::<GraphicsSettingsPlugin>().len(), 1);
+        assert_eq!(app.get_added_plugins::<SceneContentPlugin>().len(), 1);
+        assert_eq!(app.get_added_plugins::<SceneLoadingPlugin>().len(), 1);
+        assert_eq!(app.get_added_plugins::<GameScenePlugin>().len(), 1);
+        assert_eq!(app.get_added_plugins::<SceneRuntimePlugin>().len(), 1);
+        assert_eq!(app.get_added_plugins::<ProjectSceneAssetsPlugin>().len(), 1);
     }
 }

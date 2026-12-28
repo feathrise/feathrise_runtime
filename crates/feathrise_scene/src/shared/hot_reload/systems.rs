@@ -11,10 +11,12 @@ use avian3d::prelude::{
     LinearVelocity, // 冻结玩家前清空线速度，防止恢复后继续下坠。
 }; // 完成 Avian 类型导入。
 use bevy::diagnostic::FrameCount; // F12暂停虚拟时间时仍递增，用于保证热重载至少跨一个真实帧。
+use bevy::ecs::{entity_disabling::Disabled, query::Allow};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*; // 引入 AssetEvent、MessageReader、WorldAssetRoot、Query 和 Commands 等类型。
 use crate::SceneRuntimeObserver; // 精确筛选唯一玩家，不冻结 NPC 和怪物。
 use feathrise_scene_core::input::WorldPauseBlockers; // 热重载只登记暂停原因，由游戏组合根唯一写入时间资源。
+use feathrise_scene_core::residency::ResidentAssetEventReader;
 
 use crate::components::{
     // 导入全局场景热重载的登记与生命周期组件。
@@ -31,7 +33,7 @@ type ReloadPlayerData = (
 /// 场景 GLB 修改事件、碰撞层级查询和物理暂停所有权。
 #[derive(SystemParam)]
 pub(super) struct SceneReloadContext<'w, 's> {
-    scene_events: MessageReader<'w, 's, AssetEvent<WorldAsset>>,
+    scene_events: ResidentAssetEventReader<'w, 's, WorldAsset>,
     scenes: Query<
         'w,
         's,
@@ -65,11 +67,16 @@ pub(super) fn begin_modified_scene_reloads(
         mut players,
         frame_count,
     } = context;
-    for event in scene_events.read() {
+    if scenes.is_empty() {
+        scene_events.clear();
+        return;
+    }
+    // 停放时由驻留系统保留变更，恢复后与原生消息共用同一次碰撞重建。
+    for event in scene_events.read_invalidations() {
         // 逐个处理本帧 Scene 资产事件，支持多个场景文件连续保存。
         let AssetEvent::Modified { id } = event else {
             // 只有现有 Scene 内容修改需要强制重建。
-            continue; // Added、Removed 等事件交给 Bevy 默认资产生命周期处理。
+            continue; // 移除交给原有资产生命周期处理。
         }; // 完成修改事件筛选。
         for (scene_entity, hot_reload, pending, awaiting) in &mut scenes {
             // 在所有已登记场景根中寻找相同 Scene AssetId。
@@ -152,9 +159,26 @@ pub(super) fn respawn_pending_scenes(
     } // 完成所有待重生场景处理。
 } // 结束待重生场景恢复系统。
 
+type ReloadInFlight = Or<(With<SceneReloadPending>, With<SceneReloadAwaitingCollision>)>;
+
+/// 只撤回热重载自己插入的构造器，初载或已交付的碰撞仍归原场景。
+pub(super) fn cancel_scene_reload(
+    removed: On<Remove<HotReloadableScene>>,
+    scenes: Query<Has<SceneReloadAwaitingCollision>, (ReloadInFlight, Allow<Disabled>)>,
+    mut commands: Commands,
+) {
+    let Ok(awaiting) = scenes.get(removed.entity) else { return; };
+    let mut root = commands.entity(removed.entity);
+    if awaiting {
+        root.try_remove::<(SceneReloadAwaitingCollision, ColliderConstructorHierarchy)>();
+    } else {
+        root.try_remove::<SceneReloadPending>();
+    }
+}
+
 /// 把场景碰撞换代状态发布到公共暂停门；本场景域绝不直接写物理或虚拟时间。
 pub(super) fn sync_scene_reload_pause_blocker(
-    scenes: Query<(), Or<(With<SceneReloadPending>, With<SceneReloadAwaitingCollision>)>>, // 只扫描两个窄生命周期原型，不遍历场景子树。
+    scenes: Query<(), (With<HotReloadableScene>, ReloadInFlight)>,
     mut blockers: ResMut<WorldPauseBlockers>, // 游戏组合根在统一Apply阶段消费最终阻塞原因。
 ) {
     let blocked = !scenes.is_empty(); // Pending和Awaiting任一存在都表示世界暂时没有完整场景碰撞。
@@ -167,7 +191,8 @@ pub(super) fn sync_scene_reload_pause_blocker(
 pub(super) fn finish_scene_reload_collision(
     ready: On<ColliderConstructorHierarchyReady>, // 获取刚完成碰撞构造的场景根实体。
     mut commands: Commands,                       // 清理等待标记，暂停恢复仍由唯一时间写侧处理。
-    awaiting: Query<(), With<SceneReloadAwaitingCollision>>, // 迟到旧构造和普通初载事件都不得消费当前生命周期。
+    // Avian 在发送 Ready 前先移除本次构造器。新构造器尚在时，迟到事件无权解除暂停。
+    awaiting: Query<(), (With<HotReloadableScene>, With<SceneReloadAwaitingCollision>, Without<ColliderConstructorHierarchy>)>,
 ) {
     if awaiting.get(ready.entity).is_err() {
         // 非热重建场景的初次碰撞完成事件不属于本流程。
@@ -175,7 +200,7 @@ pub(super) fn finish_scene_reload_collision(
     } // 完成热重建事件来源校验。
     commands
         .entity(ready.entity)
-        .remove::<SceneReloadAwaitingCollision>(); // 当前场景碰撞已恢复，移除等待标记。
+        .try_remove::<SceneReloadAwaitingCollision>(); // 同一命令批次中根可能已撤回。
     info!("一个场景 GLB 场景已由 Bevy 更新，碰撞已完成安全热重建"); // 公共阻塞只在全部Pending/Awaiting消失后由同步系统解除。
 } // 结束场景碰撞完成 observer。
 
@@ -328,5 +353,69 @@ mod tests {
         assert!(!crossed_real_frame(9, 9)); // 同一帧严格等待。
         assert!(crossed_real_frame(9, 10)); // 普通下一帧允许推进。
         assert!(crossed_real_frame(u32::MAX, 0)); // 最大帧号回绕到零仍属于下一帧。
+    }
+
+    #[test]
+    fn dormant_scene_replays_collision_changes_and_rejects_an_early_ready() {
+        use crate::shared::scene_residency::tests::{adopt, enter_first, fixture, prepare};
+        use feathrise_scene_content::SceneId;
+        let mut app = fixture();
+        app.add_message::<AssetEvent<WorldAsset>>()
+            .add_plugins(crate::shared::hot_reload::SceneHotReloadPlugin);
+        let a = SceneId("MAP-reload-a".into());
+        let b = SceneId("MAP-reload-b".into());
+        let parent = enter_first(&mut app, &a);
+        let scene = Handle::<WorldAsset>::default();
+        let root = app.world_mut().spawn((
+            ChildOf(parent), WorldAssetRoot(scene.clone()),
+            HotReloadableScene::new(scene.clone(), ColliderConstructorHierarchy::new(None)),
+        )).id();
+        let blocked = |app: &App| app.world().resource::<WorldPauseBlockers>().scene_collision_reload;
+        prepare(&mut app, &b);
+        adopt(&mut app, &b, false);
+        app.world_mut().write_message(AssetEvent::Modified { id: scene.id() });
+        for _ in 0..5 { app.update(); }
+        assert!(!blocked(&app), "停放的根不能冻结当前图");
+        prepare(&mut app, &a);
+        adopt(&mut app, &a, true);
+        app.update();
+        assert!(blocked(&app));
+        assert!(app.world().get::<SceneReloadPending>(root).is_some());
+        app.update();
+        app.world_mut().trigger(ColliderConstructorHierarchyReady { entity: root });
+        assert!(app.world().get::<SceneReloadAwaitingCollision>(root).is_some());
+        // 与 Avian 一致，当前构造器移除之后才发本轮完成事件。
+        app.world_mut().entity_mut(root).remove::<ColliderConstructorHierarchy>();
+        app.world_mut().trigger(ColliderConstructorHierarchyReady { entity: root });
+        app.update();
+        assert!(!blocked(&app));
+    }
+
+    #[test]
+    fn cancelling_a_reload_releases_only_its_own_pause_and_constructor() {
+        let mut app = App::new();
+        app.insert_resource(FrameCount(8)).add_message::<AssetEvent<WorldAsset>>()
+            .add_plugins(crate::shared::hot_reload::SceneHotReloadPlugin);
+        let mut spawn = || app.world_mut().spawn(HotReloadableScene::new(
+            Handle::default(), ColliderConstructorHierarchy::new(None),
+        )).id();
+        let (pending, waiting, initial) = (spawn(), spawn(), spawn());
+        app.world_mut().entity_mut(pending).insert(SceneReloadPending { detected_frame: 8 });
+        app.world_mut().entity_mut(waiting).insert((
+            SceneReloadAwaitingCollision, ColliderConstructorHierarchy::new(None),
+        ));
+        app.world_mut().entity_mut(initial).insert(ColliderConstructorHierarchy::new(None));
+        app.world_mut().entity_mut(initial).remove::<HotReloadableScene>();
+        app.world_mut().entity_mut(pending).remove::<HotReloadableScene>();
+        app.update();
+        assert!(app.world().get::<SceneReloadPending>(pending).is_none());
+        assert!(app.world().get::<ColliderConstructorHierarchy>(initial).is_some());
+        assert!(app.world().resource::<WorldPauseBlockers>().scene_collision_reload);
+        app.world_mut().entity_mut(waiting).remove::<HotReloadableScene>();
+        app.world_mut().trigger(ColliderConstructorHierarchyReady { entity: waiting });
+        app.update();
+        assert!(app.world().get::<SceneReloadAwaitingCollision>(waiting).is_none());
+        assert!(app.world().get::<ColliderConstructorHierarchy>(waiting).is_none());
+        assert!(!app.world().resource::<WorldPauseBlockers>().scene_collision_reload);
     }
 }
