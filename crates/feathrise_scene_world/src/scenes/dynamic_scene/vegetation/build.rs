@@ -169,11 +169,14 @@ pub(super) fn build_dynamic_mesh_chunk(
                 job.region_min,
                 job.region_max,
             )?;
-            for transform in &mut transforms {
+            let mut kept = 0;
+            for index in 0..transforms.len() {
+                let transform = &mut transforms[index];
                 let world = Vec2::new(transform.translation[0], transform.translation[2]);
                 match snapshot.sample_authoritative_surface(world) {
                     ClipmapGroundHit::Hit(hit) => transform.translation[1] = hit.y,
-                    ClipmapGroundHit::WaitingForHeight | ClipmapGroundHit::Miss => {
+                    ClipmapGroundHit::Miss => continue, // 洞口确实没有室外地面，不得因此永久阻塞同块其他树木。
+                    ClipmapGroundHit::WaitingForHeight => {
                         return Ok(DynamicMeshChunkOutcome::WaitingForGround(
                             DynamicMeshChunkGroundWait {
                                 generation: job.generation,
@@ -189,7 +192,12 @@ pub(super) fn build_dynamic_mesh_chunk(
                         return Err("Clipmap Mesh植被取得了非法地表查询结果".to_owned());
                     }
                 }
+                if kept != index {
+                    transforms.swap(kept, index); // 在原分配内按作者顺序压紧，其他实例的身份和姿态不变。
+                }
+                kept += 1;
             }
+            transforms.truncate(kept);
             (transforms, Some(*content_revision))
         }
     };
@@ -351,6 +359,33 @@ mod tests {
             assert!(left.translation[1].is_finite());
             assert_ne!(left.translation[1], right.translation[1]);
         }
+    }
+
+    #[test]
+    fn clipmap_mesh_cutout_skips_only_unsupported_roots() {
+        let build = |snapshot: ClipmapGroundSnapshot| {
+            let mut job = chunk_job(DynamicMeshChunkGround::Clipmap {
+                content_revision: snapshot.content_revision(),
+                query_revision: snapshot.query_revision(),
+                snapshot,
+            });
+            job.region_min = [0.0, 0.0];
+            job.region_max = [8.0, 4.0];
+            let DynamicMeshChunkOutcome::Ready(chunk) = build_dynamic_mesh_chunk(job).unwrap() else {
+                panic!("真实洞口不能触发整块等待高度页");
+            };
+            chunk
+        };
+        let uncut = build(crate::scenes::dynamic_scene::clipmap::test_ground_snapshot());
+        let ground = ClipmapGroundSnapshot::stacked_for_test();
+        let hole = ground.volume_footprints()[0];
+        let cut = build(ground);
+        assert!(!cut.transforms.is_empty() && cut.transforms.len() < uncut.transforms.len());
+        let expected = uncut.transforms.iter().filter(|instance| {
+            !hole.contains(Vec2::new(instance.translation[0], instance.translation[2]))
+        });
+        assert!(cut.transforms.iter().map(|t| (t.instance_id, t.translation))
+            .eq(expected.map(|t| (t.instance_id, t.translation))));
     }
 
     #[test]

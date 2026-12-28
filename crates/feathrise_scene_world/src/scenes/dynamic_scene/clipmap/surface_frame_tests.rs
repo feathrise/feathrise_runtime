@@ -76,6 +76,7 @@ fn scaled_clipmap_display_candidate_adopts_height_and_surface_in_the_same_source
     use crate::scenes::dynamic_scene::sparse_runtime::DisplayBuildIdentity;
     let mut app = App::new();
     app.init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<Time<Real>>()
         .init_resource::<Assets<TerrainSurfaceMaterial>>()
         .init_resource::<Assets<ClipmapHeightMaterial>>()
         .init_resource::<Assets<SparseClipmapSurfaceMaterial>>()
@@ -85,10 +86,11 @@ fn scaled_clipmap_display_candidate_adopts_height_and_surface_in_the_same_source
         .init_resource::<SceneTerrainDisplayLodStatus>()
         .init_resource::<SparseClipmapRuntime>()
         .init_resource::<SparseHeightPageRuntime>()
-        .add_systems(Update, drive_sparse_display_gpu_transaction);
+        .add_message::<AssetEvent<TerrainSurfaceMaterial>>()
+        .add_systems(Update, (sync_sparse_clipmap_surface, drive_sparse_display_gpu_transaction).chain());
     let surface = app.world_mut().resource_mut::<Assets<TerrainSurfaceMaterial>>().add(source());
     let display = app.world_mut().spawn((DynamicSparseClipmapPrimitive, Mesh3d(Handle::default()),
-        MeshMaterial3d(surface))).id();
+        MeshMaterial3d(surface.clone()))).id();
     let manifest = SparseHeightManifest::empty(SceneId::parse("MAP-surface-frame").unwrap(),
         SparseHeightSpec::new([-50.0; 2], [50.0; 2], 0.125, -8.0, 16.0).unwrap()).unwrap();
     let plan = feathrise_scene_content::compile_display_lod_plan(&manifest.spec,
@@ -123,9 +125,60 @@ fn scaled_clipmap_display_candidate_adopts_height_and_surface_in_the_same_source
         assert_eq!(material.extension.params.source_to_world, matrix);
         assert_eq!(material.base.extension.source_frame(), matrix);
     }
+    // 暖回放通知已收齐，但总清单仍未重新通过校验。两帧预热不能绕过这个门。
+    app.world_mut().resource_mut::<SparseClipmapRuntime>().manifest_dirty = true;
+    app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::from_secs(31));
+    app.world_mut().resource_mut::<SparseHeightPageRuntime>().transaction.as_mut().unwrap().started_at
+        = Instant::now() - Duration::from_secs(31);
     app.update();
+    app.update();
+    assert!(app.world().get::<MeshMaterial3d<TerrainSurfaceMaterial>>(display).is_some());
+    assert!(app.world().get::<MeshMaterial3d<SparseClipmapSurfaceMaterial>>(display).is_none());
+    let paused = app.world().resource::<SparseHeightPageRuntime>().transaction.as_ref().unwrap();
+    assert_eq!((paused.observed_frames, paused.active_wait), (0, Duration::ZERO));
+    app.world_mut().resource_mut::<SparseClipmapRuntime>().manifest_dirty = false;
+    app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::from_millis(16));
+    app.update();
+    let waiting = app.world().resource::<SparseHeightPageRuntime>().transaction.as_ref().unwrap();
+    assert_eq!((waiting.observed_frames, waiting.active_wait), (1, Duration::from_millis(16)));
     app.update(); // 无RenderApp夹具仍通过生产两帧候选门，原子安装完整组合。
+    assert!(app.world().resource::<SceneTerrainDisplayLodStatus>().upload_wait_milliseconds >= 30_000.0);
     assert_eq!(app.world().get::<MeshMaterial3d<SparseClipmapSurfaceMaterial>>(display).unwrap().0, wrapper);
     let material = app.world().resource::<Assets<SparseClipmapSurfaceMaterial>>().get(&wrapper).unwrap();
     assert_eq!(material.base.extension.source_frame(), material.extension.params.source_to_world);
+
+    // 新高度预热期间原地切换地表着色。正式外层立即刷新，旧副本不得凭相同内层ID覆盖。
+    {
+        let mut pages = app.world_mut().resource_mut::<SparseHeightPageRuntime>();
+        let mut next = pages.resident_identity.clone().unwrap();
+        next.manifest_revision += 1;
+        pages.desired = Some(next.clone());
+        pages.candidate = Some(RegisteredPageCandidate {
+            identity: next, extension: pages.extension.clone().unwrap(), atlas: None,
+            cpu: None, registered_at: Instant::now(),
+        });
+    }
+    app.update();
+    assert!(app.world().resource::<SparseHeightPageRuntime>().transaction.is_some());
+    app.world_mut().resource_mut::<Assets<TerrainSurfaceMaterial>>().get_mut(&surface).unwrap()
+        .extension.set_flat_shading(true);
+    app.world_mut().write_message(AssetEvent::Modified { id: surface.id() });
+    app.update();
+    let pages = app.world().resource::<SparseHeightPageRuntime>();
+    assert!(pages.transaction.is_none() && pages.candidate.is_some());
+    assert!(app.world().resource::<Assets<SparseClipmapSurfaceMaterial>>().get(&wrapper).unwrap()
+        .base.extension.flat_shading_enabled());
+    app.update();
+    let next = app.world().resource::<SparseHeightPageRuntime>().transaction.as_ref().unwrap();
+    let DisplayCandidateMaterial::Surface { material, .. } = &next.material else { panic!("需要地表候选") };
+    assert!(app.world().resource::<Assets<SparseClipmapSurfaceMaterial>>().get(material).unwrap()
+        .base.extension.flat_shading_enabled());
+    // 同样31秒发生在实际等待回执的活动帧时，仍须按原合同拒绝候选并保留上一版。
+    app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::from_secs(31));
+    app.update();
+    let pages = app.world().resource::<SparseHeightPageRuntime>();
+    assert_eq!(pages.failed_identity, pages.desired);
+    assert_eq!(pages.resident_identity.as_ref().unwrap().manifest_revision, 1);
+    assert_eq!(app.world().get::<MeshMaterial3d<SparseClipmapSurfaceMaterial>>(display).unwrap().0, wrapper);
+    assert_eq!(app.world().resource::<SceneTerrainDisplayLodStatus>().phase, SceneTerrainDisplayLodPhase::Failed);
 }

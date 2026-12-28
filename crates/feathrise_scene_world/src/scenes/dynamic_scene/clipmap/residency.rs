@@ -9,7 +9,7 @@ use feathrise_scene_core::residency::InstanceQuery; // 实例实体查询只借�
 use feathrise_scene_core::residency::{InstanceRes, InstanceResMut}; // 每个子场景借用独立状态，父图保留原资源。
 use std::collections::BTreeMap; // 固定页身份排序让依赖和测试结果保持确定。
 use std::sync::Arc; // AssetServer 块在碰撞与 GPU 页任务之间零深拷贝共享。
-use std::time::{Duration, Instant}; // GPU候选登记、两帧预热和30秒超时使用单调墙钟。
+use std::time::{Duration, Instant}; // 登记等待按墙钟诊断；暖恢复前的休眠不计作GPU预热超时。
 #[cfg(test)]
 #[path = "height_domain_tests.rs"]
 mod height_domain_tests; // 浮点作者高度超出旧量程时，完整页、拾取与草地仍同版。
@@ -17,7 +17,7 @@ mod height_domain_tests; // 浮点作者高度超出旧量程时，完整页、�
 #[path = "surface_frame_tests.rs"]
 mod surface_frame_tests; // 地表包装与保存热替换必须继承当前高度页来源框架。
 
-use bevy::asset::{AssetEvent, AssetId, LoadState, RenderAssetUsages, UntypedAssetId}; // 候选来源、热更、身份与程序图片用途。
+use bevy::asset::{AssetId, LoadState, RenderAssetUsages, UntypedAssetId}; // 候选来源、热更、身份与程序图片用途。
 use bevy::camera::visibility::NoFrustumCulling; // 离屏微缩预热仍需进入实际管线专门化。
 use bevy::ecs::system::SystemParam; // 把同属高度分页域的资产访问合并为一个系统参数，避免帧系统参数膨胀。
 use bevy::image::ImageSampler; // 数值高度在页内使用线性过滤。
@@ -28,6 +28,7 @@ use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready}; // 页编�
 use feathrise_environment::terrain_surface::{
     TerrainSurfaceCarrier, TerrainSurfaceMaterial, TerrainSurfaceMaterialOverride,
 }; // 内层作者地表先完成既有 GPU 预热事务。
+use feathrise_environment::vegetation::blade::GpuBladeClipmapHeight;
 use feathrise_scene_content::{
     ActiveDynamicScene, CompiledDisplayLodPlan, SceneId,
     SceneTerrainDisplayLodPhase, SceneTerrainDisplayLodStatus, SparseCraterTiles,
@@ -48,7 +49,7 @@ use crate::scenes::dynamic_scene::resources::{
 }; // 页失败与当前场景加载门共享可读状态。
 use crate::scenes::dynamic_scene::sparse_runtime::{
     SparseClipmapDisplay, // 高度页以实际显示网格为唯一视图真值。
-    SparseClipmapRuntime,
+    SparseClipmapRuntime, TerrainManifestReplay, terrain_asset_changed,
 }; // F12和玩法相机已经由几何域统一交接，本域读取实际显示位置。
 use crate::{DynamicSparseClipmapPrimitive, WaterGpuUploadQueue, WaterGpuUploadReceipts}; // 高度页与水面共享大候选登记额度及RenderApp回执。 // F12轨道焦点与显示编译计划共同决定真实常驻窗口。 // 角色承托门使用唯一已采用形状。
 
@@ -62,6 +63,9 @@ use feathrise_scene_terrain::pages::{
     MAX_PAGE_UPLOAD_BYTES, build_page_set, build_page_set_with_live, desired_identity, level_window_pages,
     live_tiles_for_pages, manifest_page_hash, page_table_layout, sample_page_grid,
 };
+// R16 每页257²个样本。8 MiB上传门已按矩形窗口全部非空校验，所有Mip合计最多63页。
+const MAX_WINDOW_PAGES: usize = feathrise_scene_content::MAX_DISPLAY_LOD_PAGE_BYTES as usize
+    / (PAGE_POINTS as usize * PAGE_POINTS as usize * 2);
 const MAX_PAGE_IO_TASKS: usize = 3; // 显示高度流送保留一个槽给植被射线；IO和页编码不同时启动。
 
 /// AssetServer 正在为一个冻结请求持有的强块句柄。
@@ -82,7 +86,7 @@ struct RegisteredPageCandidate {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DisplayMaterialSource {
-    Terrain(AssetId<TerrainSurfaceMaterial>), // 已完成自身预热的作者地表来源。
+    Terrain(AssetId<TerrainSurfaceMaterial>, u64), // 作者地表句柄及该实例已消费的材质内容修订。
     Standard(AssetId<StandardMaterial>),      // 首载白模或地表失败回退来源。
     Fallback(AssetId<ClipmapHeightMaterial>), // 当前已经包装高度的基础PBR来源。
 }
@@ -115,6 +119,7 @@ struct SparseDisplayGpuTransaction {
     ticket: Option<crate::WaterGpuUploadTicket>, // 无RenderApp纯ECS测试使用None并走两主帧门。
     observed_frames: u8,
     started_at: Instant,
+    active_wait: Duration, // 仅完整候选有采用资格且仍在等回执的真实帧推进。
     build_milliseconds: Option<f32>, // 新网格采用时发布；页窗口换代复用旧诊断。
 }
 
@@ -160,6 +165,7 @@ pub(crate) struct SparseHeightPageRuntime {
     fallback_material: Option<Handle<ClipmapHeightMaterial>>, // 地表PBR尚未就绪时仍必须显示GPU高度位移。
     fallback_extension_revision: u64, // 基础高度材质已经采用的页修订，稳定帧不得反复触发资产换代。
     wrapped_source: Option<Handle<TerrainSurfaceMaterial>>, // 当前被包装的内层作者材质。
+    surface_revision: u64, // 改变着色设置可原地修改内层；预热中的外层副本必须重新绑定。
     wrapped_material: Option<Handle<SparseClipmapSurfaceMaterial>>, // 唯一外层材质资产。
     wrapped_extension_revision: u64,  // 防止稳定帧重复触发 Asset::Modified。
     transaction: Option<SparseDisplayGpuTransaction>, // 同时最多一个离屏预热候选。
@@ -295,7 +301,7 @@ impl SparseHeightPageRuntime {
         map: &SceneId,
         plan: &CompiledDisplayLodPlan,
         center: Vec2,
-    ) -> Option<feathrise_environment::vegetation::blade::GpuBladeClipmapHeight> {
+    ) -> Option<GpuBladeClipmapHeight> {
         // 同代页表和真实网格快照。
         if self.scene_id.as_ref() != Some(map) {
             return None;
@@ -322,7 +328,7 @@ impl SparseHeightPageRuntime {
         }
         let (atlas, page_table) = self.extension.as_ref()?.blade_textures(); // 共用地表资源。
         let height_bounds = self.adopted_height_bounds(map)?;
-        Some(feathrise_environment::vegetation::blade::GpuBladeClipmapHeight {
+        Some(GpuBladeClipmapHeight {
             stitches:self.stitches.clone(),
             // 完整绑定。
             atlas, // 唯一图集。
@@ -348,7 +354,7 @@ impl SparseHeightPageRuntime {
                 ((u64::from(center.x.to_bits()) << 32) | u64::from(center.y.to_bits())) ^ self.stitches.revision(),
             ], // 场景/高度/视图身份。
             ready: self.resident_content_is_current(), // 同内容旧图集继续服务已有区域，新增缺页仅局部跳过候选。
-            missing_pages: self.blade_missing_pages(), // 明确区分未编辑平地与尚未到达的非平页，避免全域关草。
+            missing_pages: self.blade_missing_pages(false)?, // 无法完整表达的窗口不发布伪平地。
         }) // 固定大小快照。
     } // 不反向修改地形。
 
@@ -359,7 +365,7 @@ impl SparseHeightPageRuntime {
         map: &SceneId,
         plan: &CompiledDisplayLodPlan,
         center: Vec2,
-    ) -> Option<feathrise_environment::vegetation::blade::GpuBladeClipmapHeight> {
+    ) -> Option<GpuBladeClipmapHeight> {
         let mut height = self.blade_height(map, plan, center)?;
         if height.ready { return Some(height); }
         let (Some(desired), Some(resident)) = (&self.desired, &self.resident_identity) else { return Some(height); };
@@ -374,7 +380,7 @@ impl SparseHeightPageRuntime {
             // 正式清单的非平缺页仍须裁剪；只有旧版确定没有实时页且缺少正式依赖时，才可证明它原是平地。
             // 旧版已有实时页时，对局部身份无法判定的新窗口缺页保守等待，不能把未知页误当平地。
             height.ready = true;
-            height.missing_pages = self.blade_missing_pages_for(true);
+            height.missing_pages = self.blade_missing_pages(true)?;
         }
         Some(height)
     }
@@ -403,42 +409,41 @@ impl SparseHeightPageRuntime {
                 .map_or(true, |index| {
                     resident.dependencies[index].sha256 == dependency.sha256
                 }) // 新页依赖缺席由局部掩码负责。
-        }) // 各层最多四页的依赖数量受既有预算约束。
+        }) // 依赖数量受既有窗口预算约束。
     } // 不要求整张请求页集合完全相同。
 
-    fn blade_missing_pages(&self) -> [UVec4; 16] {
-        self.blade_missing_pages_for(false)
-    }
-
-    fn blade_missing_pages_for(&self, retained_content: bool) -> [UVec4; 16] {
-        // 每级四个非平缺页编码，GPU按实际采样Mip固定索引。
+    fn blade_missing_pages(&self, retained_content: bool) -> Option<[UVec4; 16]> {
         let mut missing = [UVec4::ZERO; 16]; // 零编码保留给空槽，隐式平地不会误标缺页。
-        let (Some(desired), Some(resident)) =
-            (self.desired.as_ref(), self.resident_identity.as_ref())
-        else {
-            return missing;
-        }; // 未就绪由独立ready门拦截。
-        let mut counts = [0_usize; 16]; // 最大Map格式目前九级，固定十六级兼容几何上限。
-        for page in &desired.pages {
-            // 每层至多四页，与全图面积无关。
-            if resident.pages.binary_search(page).is_ok() {
-                continue;
-            } // 已采用完整页始终可采样。
-            if retained_content && !resident.has_live_pages {
-                let has_formal_source = (0..=1).any(|z| (0..=1).any(|x| {
-                    let neighbor = ResidentPageKey { level: page.level,
-                        key: SparseHeightTileKey { x: page.key.x + x, z: page.key.z + z } };
-                    desired.dependencies.binary_search_by_key(&neighbor, |dependency| dependency.page).is_ok()
-                })); // 页的右/上共享边同样能让旧清单中的平页需要实际高度数据。
-                if !has_formal_source { continue; } // 仅未来新编辑页：旧视觉版已证明此处隐式平地。
+        let (Some(desired), Some(resident)) = (&self.desired, &self.resident_identity) else {
+            return Some(missing); // 尚未成对时由原有ready门禁止查询。
+        };
+        if desired.pages == resident.pages {
+            return Some(missing);
+        }
+        // 请求页已按Mip和页键排序。只在换窗时复用固定栈空间，不读整图或分配临时页表。
+        let mut tiles = [UVec2::ZERO; MAX_WINDOW_PAGES];
+        for group in desired.pages.chunk_by(|a, b| a.level == b.level) {
+            let mut count = 0;
+            for page in group {
+                if resident.pages.binary_search(page).is_ok() {
+                    continue;
+                }
+                if retained_content && !resident.has_live_pages {
+                    let has_formal_source = (0..=1).any(|z| (0..=1).any(|x| {
+                        let neighbor = ResidentPageKey { level: page.level,
+                            key: SparseHeightTileKey { x: page.key.x + x, z: page.key.z + z } };
+                        desired.dependencies.binary_search_by_key(&neighbor, |dependency| dependency.page).is_ok()
+                    })); // 共享边也能使旧页需要真实高度。仅新草稿增加的页仍按旧平地显示。
+                    if !has_formal_source { continue; }
+                }
+                *tiles.get_mut(count)? = UVec2::new(page.key.x, page.key.z);
+                count += 1;
             }
-            let level = usize::from(page.level); // 页级别独立于草叶LOD。
-            let lane = counts[level]; // level_window_pages保证不会超过四个lane。
-            missing[level][lane] = (page.key.x | (page.key.z << 16)) + 1; // 页坐标编码+1，(0,0)也不会与空槽冲突。
-            counts[level] += 1; // 同层后续缺页写入下一槽。
-        } // 新增页全部显式标记，未编辑的零页表仍合法表示Y=0。
-        missing // 快照携带固定256字节，既有图集与页表零复制。
-    } // 只抑制顶点需要缺页的局部候选，不全域熄灭。
+            let mask = missing.get_mut(usize::from(group[0].level))?;
+            *mask = GpuBladeClipmapHeight::encode_missing_pages(&tiles[..count])?;
+        }
+        Some(missing)
+    }
 
     pub(in crate::scenes::dynamic_scene) fn resident_window_is_current(&self) -> bool {
         self.desired
@@ -717,6 +722,7 @@ pub(crate) fn drive_sparse_height_pages(
     live: crate::scenes::dynamic_scene::author_sources::TerrainAuthorRes<SparseHeightLiveOverride>,
     craters: InstanceRes<SparseHeightSessionCrater>, // 技能浅坑绝不覆盖F12草稿本体。
     mut manifest_events: feathrise_scene_core::residency::ResidentAssetEventReader<SparseHeightManifestAsset>,
+    replay: TerrainManifestReplay,
     assets: SparsePageAssets, // 候选图集登记与共享大上传额度属于同一个分页资产域。
     runtime: InstanceRes<DynamicSceneRuntimeState>,
     mut status: InstanceResMut<DynamicSceneRuntimeStatus>,
@@ -761,16 +767,14 @@ pub(crate) fn drive_sparse_height_pages(
     let Some(manifest_handle) = pages.manifest.clone() else {
         return;
     };
-    if manifest_events.read().any(|event| match event {
-        AssetEvent::Added { id }
-        | AssetEvent::Modified { id }
-        | AssetEvent::Removed { id }
-        | AssetEvent::LoadedWithDependencies { id } => *id == manifest_handle.id(),
-        AssetEvent::Unused { .. } => false,
-    }) {
+    if terrain_asset_changed(&mut manifest_events, Some(manifest_handle.id())) {
         pages.manifest_revision = pages.manifest_revision.wrapping_add(1).max(1);
         pages.manifest_dirty = true;
+        pages.desired = None; // 文件移走或新清单尚未通过校验时，旧GPU回执不得接管，旧正式资源仍归resident持有。
         pages.loading = None;
+    }
+    if replay.pending() {
+        return;
     }
     if matches!(
         asset_server.load_state(manifest_handle.id()),
@@ -1087,17 +1091,13 @@ pub(crate) fn sync_sparse_clipmap_surface(
         With<DynamicSparseClipmapPrimitive>,
     >,
 ) {
-    let source_modified = pages.wrapped_source.as_ref().is_some_and(|source| {
-        terrain_events.read().any(|event| match event {
-            AssetEvent::Added { id }
-            | AssetEvent::Modified { id }
-            | AssetEvent::Removed { id }
-            | AssetEvent::LoadedWithDependencies { id } => *id == source.id(),
-            AssetEvent::Unused { .. } => false,
-        })
+    let watched = pages.wrapped_source.as_ref().map(Handle::id).or_else(|| match pages.transaction.as_ref()?.source {
+        DisplayMaterialSource::Terrain(id, _) => Some(id),
+        _ => None,
     });
-    if pages.wrapped_source.is_none() {
-        terrain_events.read().for_each(drop); // 未包装时仍消费本 reader，避免后续旧事件误触发。
+    let source_modified = terrain_asset_changed(&mut terrain_events, watched);
+    if source_modified {
+        pages.surface_revision = pages.surface_revision.wrapping_add(1);
     }
     let Ok((entity, direct_standard, direct_surface, installed_fallback, installed_clipmap)) =
         displays.single()
@@ -1114,7 +1114,7 @@ pub(crate) fn sync_sparse_clipmap_surface(
             .flatten()
     }); // 只有实体仍安装正式外层时，才允许沿用被包装的内层句柄。
     if let Some(source) = source
-        && let Some(mut base) = terrain_materials.get(&source).cloned()
+        && let Some(base) = terrain_materials.get(&source)
     {
         let extension_changed = pages.wrapped_extension_revision != pages.extension_revision;
         let source_changed = pages.wrapped_source.as_ref().map(Handle::id) != Some(source.id());
@@ -1128,6 +1128,7 @@ pub(crate) fn sync_sparse_clipmap_surface(
             return;
         }
         // 新作者材质的默认矩阵是单位阵；包装时即与高度页绑定同一源框架，避免采用帧漏用缩放。
+        let mut base = base.clone();
         base.extension.set_source_frame(extension.params.source_to_world);
         let fallback_base = base.base.clone(); // 即使完整地表先于高度页就绪，也预留可独立显示高度的同外观退路。
         let fallback = match pages.fallback_material.clone() {
@@ -1266,11 +1267,11 @@ fn display_material_source(
     pages: &SparseHeightPageRuntime,
 ) -> Option<DisplayMaterialSource> {
     direct_surface
-        .map(|source| DisplayMaterialSource::Terrain(source.0.id()))
+        .map(|source| DisplayMaterialSource::Terrain(source.0.id(), pages.surface_revision))
         .or_else(|| {
             installed_clipmap
                 .and_then(|_| pages.wrapped_source.as_ref())
-                .map(|source| DisplayMaterialSource::Terrain(source.id()))
+                .map(|source| DisplayMaterialSource::Terrain(source.id(), pages.surface_revision))
         })
         .or_else(|| direct_standard.map(|source| DisplayMaterialSource::Standard(source.0.id())))
         .or_else(|| installed_fallback.map(|source| DisplayMaterialSource::Fallback(source.0.id())))
@@ -1281,6 +1282,11 @@ fn display_material_source(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_sparse_display_gpu_transaction(
     mut commands: Commands,
+    (replay, surface_replay, time): (
+        TerrainManifestReplay,
+        crate::shared::scene_residency::ResidentAssetReplay<TerrainSurfaceMaterial>,
+        Res<Time<Real>>,
+    ),
     mut runtime: InstanceResMut<DynamicSceneRuntimeState>,
     mut display_status: InstanceResMut<SceneTerrainDisplayLodStatus>,
     mut clipmap: InstanceResMut<SparseClipmapRuntime>,
@@ -1334,6 +1340,9 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
         }
     }
     pages.retired = retained;
+    if replay.pending() || surface_replay.pending() || clipmap.manifest_dirty {
+        return; // 仍可归还退役资源，不能用暖恢复前的请求与回执发布过期地表。
+    }
 
     let Ok((
         display,
@@ -1391,7 +1400,18 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
                 .as_deref()
                 .is_some_and(|receipts| receipts.has_failed(ticket))
         });
-        let timed_out = transaction.started_at.elapsed() >= Duration::from_secs(30);
+        let ready = transaction
+            .ticket
+            .map_or(transaction.observed_frames >= 2, |ticket| {
+                receipts
+                    .as_deref()
+                    .is_some_and(|receipts| receipts.is_ready(ticket))
+            });
+        // 暖恢复时已有完整回执的候选直接复核。只在本图实际等待时累积，显式失败始终优先。
+        if !ready {
+            transaction.active_wait = transaction.active_wait.saturating_add(time.delta());
+        }
+        let timed_out = transaction.active_wait >= Duration::from_secs(30);
         if pipeline_failed || timed_out {
             if let Some(ticket) = transaction.ticket {
                 if let Some(uploads) = uploads.as_deref_mut() {
@@ -1424,13 +1444,6 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
             };
             return;
         }
-        let ready = transaction
-            .ticket
-            .map_or(transaction.observed_frames >= 2, |ticket| {
-                receipts
-                    .as_deref()
-                    .is_some_and(|receipts| receipts.is_ready(ticket))
-            });
         if !ready {
             display_status.phase = SceneTerrainDisplayLodPhase::WarmingGpu;
             display_status.detail = "显示LOD候选正在验证Mesh、图集、材质和渲染管线".into();
@@ -1590,7 +1603,7 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
         };
     let extension = page_candidate.extension.clone();
     let material = match source {
-        DisplayMaterialSource::Terrain(id) => {
+        DisplayMaterialSource::Terrain(id, _) => {
             let Some(source_handle) = pages
                 .wrapped_source
                 .clone()
@@ -1669,6 +1682,7 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
         ticket,
         observed_frames: 0,
         started_at,
+        active_wait: Duration::ZERO,
         build_milliseconds,
     });
     display_status.phase = SceneTerrainDisplayLodPhase::WarmingGpu;
@@ -1970,7 +1984,6 @@ mod tests {
 
     #[test]
     fn sculpt_blade_render_keeps_four_complete_windows_until_height_adoption_without_authoring_fallback() {
-        use feathrise_environment::vegetation::blade::GpuBladeClipmapHeight;
         use crate::scenes::dynamic_scene::{sparse_runtime::SparseClipmapRuntime,
             vegetation::{DynamicVegetationState, sync_dynamic_blade_clipmap, DynamicBladeWindow}};
         let manifest = empty_manifest();
@@ -2153,9 +2166,9 @@ mod tests {
             key: SparseHeightTileKey { x: 2, z: 0 },
         }); // 请求此前没有的非平页。
         assert!(pages.resident_content_is_current()); // 新页请求不能把已有区域的草全部关闭。
-        assert_eq!(pages.blade_missing_pages()[0], UVec4::new(3, 0, 0, 0)); // 缺失(2,0)编码为3，其余驻留页不受影响。
+        assert_eq!(pages.blade_missing_pages(false).unwrap()[0], UVec4::new(3, 0, 0, 0)); // 缺失(2,0)编码为3，其余驻留页不受影响。
         assert!(
-            pages.blade_missing_pages()[1..]
+            pages.blade_missing_pages(false).unwrap()[1..]
                 .iter()
                 .all(|entry| *entry == UVec4::ZERO)
         ); // 不把基础页误映射到别的Mip。
@@ -2170,7 +2183,7 @@ mod tests {
             }); // 模拟新增页完整采用。
         assert!(
             pages
-                .blade_missing_pages()
+                .blade_missing_pages(false).unwrap()
                 .iter()
                 .all(|entry| *entry == UVec4::ZERO)
         ); // 页就绪后局部草自然恢复。
@@ -2406,7 +2419,7 @@ mod tests {
                 )
                 .unwrap();
                 assert!(!pages.is_empty());
-                assert!(pages.len() <= 4); // 单层固定预算与全图页数无关。
+                assert!(pages.len() <= 4); // 默认环带在场景边缘最多跨 2×2 页，可编辑计划另按整窗预算验证。
                 let counts = spec.mip_tile_counts(level).unwrap();
                 assert!(
                     pages
@@ -2506,13 +2519,23 @@ mod tests {
         .unwrap();
         assert_ne!(identity, alternate_identity); // 同场景、根、修订和焦点仍不能让旧页冒充新配置。
         let mut runtime = SparseHeightPageRuntime {
-            desired: Some(alternate_identity),
-            resident_identity: Some(identity),
+            desired: Some(identity),
+            resident_identity: Some(alternate_identity),
             ..default()
         };
         assert!(!runtime.resident_window_is_current());
+        // 先用原来较小的2×2窗口承接3×3需求。第5个缺页不能越界，也不能遮掉已采用的四页。
+        for retained in [false, true] {
+            let masks = runtime.blade_missing_pages(retained).unwrap();
+            assert_eq!(GpuBladeClipmapHeight::missing_tiles(masks[0]).count(), 5);
+            for key in &selected {
+                let tile = UVec2::new(key.x, key.z);
+                assert_eq!(GpuBladeClipmapHeight::page_missing(masks[0], tile), key.x == 2 || key.z == 2);
+            }
+        }
         runtime.resident_identity = runtime.desired.clone();
         assert!(runtime.resident_window_is_current());
+        assert_eq!(runtime.blade_missing_pages(false).unwrap(), [UVec4::ZERO; 16]);
     }
 
     #[test]

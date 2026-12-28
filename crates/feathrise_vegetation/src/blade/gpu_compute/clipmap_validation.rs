@@ -117,8 +117,7 @@ fn triangle(
             .floor()
             .as_uvec2()
             .min(counts - UVec2::ONE); // 页内/页边与正式GPU同规则。
-        let key = (tile.x | (tile.y << 16)) + 1; // 对齐当前缺页掩码编码。
-        if height.missing_pages[mip as usize].to_array().contains(&key) {
+        if GpuBladeClipmapHeight::page_missing(height.missing_pages[mip as usize], tile) {
             return None;
         } // 同内容局部缺页只拒绝受影响的候选。
     } // 其余面继续按已采用atlas采样。

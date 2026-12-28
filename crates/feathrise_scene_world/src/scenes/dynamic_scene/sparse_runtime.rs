@@ -7,7 +7,7 @@ use feathrise_scene_core::residency::InstanceQuery; // 实例实体查询只借�
 use feathrise_scene_core::residency::{InstanceRes, InstanceResMut}; // 每个子场景借用独立状态，父图保留原资源。
 use std::time::Instant; // 后台拓扑构建墙钟时间只写诊断，不参与候选身份。
 
-use bevy::asset::{AssetEvent, LoadState}; // 清单热更和失败均来自 Bevy 资产系统。
+use bevy::asset::{AssetEvent, AssetId, LoadState}; // 清单热更和失败均来自 Bevy 资产系统。
 use bevy::camera::visibility::NoFrustumCulling; // GPU 位移后的真实高度可能超出平面 Mesh 的 CPU AABB。
 use bevy::ecs::system::SystemParam; // 将GPU登记资源收拢，保持系统参数低于Bevy元组上限。
 use bevy::gltf::{GltfMaterialName, GltfMeshName}; // 复用场景地表唯一正式源的身份契约。
@@ -23,7 +23,34 @@ use feathrise_scene_content::{
 use super::clipmap::{ClipmapBounds, build_display_lod_mesh, snapped_display_focus}; // 可变环带几何和世界固定焦点吸附。
 use super::resources::{DynamicSceneRuntimePhase, DynamicSceneRuntimeState, DynamicSceneRuntimeStatus};
 use super::sparse_lod::{ClipmapViews, ViewLodKey, compile_view_plan};
+use crate::shared::scene_residency::ResidentAssetReplay;
 use crate::{DynamicSceneTerrainPrimitive, DynamicSparseClipmapPrimitive, WaterGpuUploadQueue};
+
+/// 暖恢复早于首批通知。各域先消费自己的游标，再等两份清单补齐，保留当前完整显示与碰撞。
+#[derive(SystemParam)]
+pub(crate) struct TerrainManifestReplay<'w> {
+    scene: ResidentAssetReplay<'w, SceneManifestAsset>,
+    height: ResidentAssetReplay<'w, SparseHeightManifestAsset>,
+}
+
+impl TerrainManifestReplay<'_> {
+    pub(super) fn pending(&self) -> bool {
+        self.scene.pending() || self.height.pending()
+    }
+}
+
+/// 每个实例和每条派生链都有独立读游标。同一批对同一资产只换代一次，不留下尾部重复取消候选。
+pub(super) fn terrain_asset_changed<A: Asset>(
+    events: &mut feathrise_scene_core::residency::ResidentAssetEventReader<A>,
+    target: Option<AssetId<A>>,
+) -> bool {
+    let mut changed = false;
+    for event in events.read_changes() {
+        changed |= matches!(event, AssetEvent::Added { id } | AssetEvent::Modified { id }
+            | AssetEvent::Removed { id } if Some(*id) == target);
+    }
+    changed
+}
 
 /// 仅供本域区分正式 Clipmap 显示和旧 GLB 显示。
 #[derive(Component)]
@@ -57,7 +84,7 @@ pub(super) struct RegisteredDisplayMesh {
     pub(super) identity: DisplayBuildIdentity, // 页集与候选材质必须逐值匹配该计划。
     pub(super) mesh: Handle<Mesh>,             // 候选期间与正式Mesh并存至多一份。
     pub(super) build_milliseconds: f32,        // 最终采用时一并发布诊断。
-    pub(super) registered_at: Instant,         // 30秒GPU预热超时从首次大资产登记开始。
+    pub(super) registered_at: Instant,         // 上传等待诊断从首次大资产登记开始。
 }
 
 /// 网格任务单飞；失败热更和迟到完成不能替换上一完整显示。
@@ -81,7 +108,7 @@ pub(super) struct SparseClipmapRuntime {
     authored_plan: Option<CompiledDisplayLodPlan>, // 作者约束只在清单换代时校验；相机派生不能写回它。
     view_lod: Option<ViewLodKey>, // 作者有效档位及覆盖包络稳定时复用现有拓扑。
     pub(super) requested_focus: Option<Vec2>, // 细环共用实际世界相机；全源末档使用稳定均匀布局。
-    manifest_dirty: bool,           // 仅首载或相关清单事件校验，不每帧扫描索引。
+    pub(super) manifest_dirty: bool, // 仅首载或相关清单事件校验，受检前不可提交旧候选。
 }
 
 #[derive(SystemParam)]
@@ -176,12 +203,22 @@ impl SparseClipmapRuntime {
         .then_some((self.display?, &applied.plan)) // 不能让候选计划提前驱动正式草根或笔刷。
     }
 
+    /// 热载失败时 Bevy 可能只发失败事件，旧资产仍在。撤销待采用计划，保留已显示版本，等新清单变更重试。
+    fn reject_manifest(&mut self) {
+        self.desired = None;
+        self.authored_plan = None;
+        self.manifest_dirty = false;
+    }
+
     /// 分页器只读取当前场景根的最新编译计划，不能用已采用旧计划冒充新候选。
     pub(super) fn desired_display_plan(
         &self,          // 当前显示LOD单飞状态。
         scene_id: &SceneId, // 分页器正在处理的场景身份。
         root: Entity,   // 分页器正在处理的场景根。
     ) -> Option<&CompiledDisplayLodPlan> {
+        if self.manifest_dirty {
+            return None;
+        }
         self.desired
             .as_ref()
             .filter(|identity| identity.scene_id == *scene_id && identity.root == root)
@@ -265,6 +302,7 @@ pub(super) fn drive_sparse_clipmap(
         feathrise_scene_core::residency::ResidentAssetEventReader<SceneManifestAsset>,
         feathrise_scene_core::residency::ResidentAssetEventReader<SparseHeightManifestAsset>,
     )>, // 两类热更游标合并为一个系统参数，仍各自独立消费。
+    replay: TerrainManifestReplay,
     mut gpu: SparseDisplayUploadAssets,
     runtime: InstanceRes<DynamicSceneRuntimeState>,
     mut status: InstanceResMut<DynamicSceneRuntimeStatus>,
@@ -313,28 +351,20 @@ pub(super) fn drive_sparse_clipmap(
     let Some(handle) = clipmap.manifest.clone() else {
         return; // 初始化分支已经创建强句柄，此处仅防御异常资源状态。
     };
-    let sparse_changed = asset_events.p1().read().any(|event| match event {
-        AssetEvent::Added { id }
-        | AssetEvent::Modified { id }
-        | AssetEvent::Removed { id }
-        | AssetEvent::LoadedWithDependencies { id } => *id == handle.id(),
-        AssetEvent::Unused { .. } => false,
-    });
+    let sparse_changed = terrain_asset_changed(&mut asset_events.p1(), Some(handle.id()));
     let scene_manifest_id = registry
         .as_deref()
         .and_then(|catalog| catalog.handles(scene_id))
         .map(|handles| handles.manifest.id()); // 场景资料保存只修改总清单，不会触发高度清单事件。
-    let scene_changed = asset_events.p0().read().any(|event| match event {
-        AssetEvent::Added { id }
-        | AssetEvent::Modified { id }
-        | AssetEvent::Removed { id }
-        | AssetEvent::LoadedWithDependencies { id } => Some(*id) == scene_manifest_id,
-        AssetEvent::Unused { .. } => false,
-    }); // 显式显示LOD保存必须唤醒同一单飞构建链。
+    let scene_changed = terrain_asset_changed(&mut asset_events.p0(), scene_manifest_id);
     clipmap.manifest_dirty |= sparse_changed || scene_changed;
+    if replay.pending() {
+        return;
+    }
     if matches!(asset_server.load_state(handle.id()), LoadState::Failed(_)) {
         status.phase = DynamicSceneRuntimePhase::Failed;
         status.detail = format!("场景{scene_id}稀疏高度清单加载失败：{path}");
+        clipmap.reject_manifest();
         return; // 失败不发布空白伪地形，也不撤销旧完整版本。
     }
     let mut authoring_changed = false;
@@ -358,7 +388,7 @@ pub(super) fn drive_sparse_clipmap(
                 status.detail.clone_from(&error);
                 display_status.phase = SceneTerrainDisplayLodPhase::Failed;
                 display_status.detail = error;
-                clipmap.manifest_dirty = false; // 等待下一次文件修订再试，稳定帧不重复报错。
+                clipmap.reject_manifest();
                 return;
             }
         };
@@ -372,7 +402,7 @@ pub(super) fn drive_sparse_clipmap(
                 format!("场景{scene_id}的Clipmap格距或边界热更需要重新载入场景，保留上一完整地形");
             display_status.phase = SceneTerrainDisplayLodPhase::Failed;
             display_status.detail.clone_from(&status.detail); // 显示域单独回显失败且保留旧版。
-            clipmap.manifest_dirty = false; // 同图规格不能让新材质与旧显示/物理拆版。
+            clipmap.reject_manifest();
             return;
         }
         clipmap.spec = Some(sparse.manifest.spec.clone()); // 固定大小元数据快照。
@@ -655,7 +685,157 @@ pub(super) fn clear_sparse_clipmap(
 
 #[cfg(test)]
 mod tests {
-    use super::*; // 只测场景尺寸到固定几何配置，不启动窗口。
+    use super::*;
+
+    #[test]
+    fn terrain_manifest_replay_reaches_display_collision_and_rotated_instances_once() {
+        use bevy::ecs::system::SystemState;
+        use feathrise_scene_core::residency::{
+            ResidentAssetEventReader, ResidentSceneActivated, ResidentSceneToken,
+            SceneResidencyActivity, SceneRuntimeScope, install_instance_asset_journal,
+        };
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<SparseHeightManifestAsset>();
+        crate::shared::scene_residency::install(&mut app);
+        install_instance_asset_journal::<SparseHeightManifestAsset>(&mut app);
+        let (a, b) = (ResidentSceneToken(1), ResidentSceneToken(2));
+        let activate = |app: &mut App, token| {
+            app.insert_resource(SceneResidencyActivity {
+                enabled: true, active: Some(token), restored: Some(token), ..default()
+            });
+            app.world_mut().trigger(ResidentSceneActivated(token));
+        };
+        let scene = SceneId::parse("MAP-manifest-replay").unwrap();
+        let make_height = |span| SparseHeightManifestAsset {
+            manifest: feathrise_scene_content::SparseHeightManifest::empty(scene.clone(),
+                SparseHeightSpec::new([0.; 2], [64.; 2], 1., -8., span).unwrap()).unwrap(),
+        };
+        let handle = app.world_mut().resource_mut::<Assets<SparseHeightManifestAsset>>().add(make_height(16.));
+        let id = handle.id();
+        let other = app.world().resource::<Assets<SparseHeightManifestAsset>>().reserve_handle();
+        let mut replay = SystemState::<TerrainManifestReplay>::new(app.world_mut());
+        let mut readers = std::array::from_fn::<_, 4, _>(|_| {
+            SystemState::<ResidentAssetEventReader<SparseHeightManifestAsset>>::new(app.world_mut())
+        });
+        activate(&mut app, a);
+        app.update();
+        app.update();
+        activate(&mut app, b);
+        app.update();
+        *app.world_mut().resource_mut::<Assets<SparseHeightManifestAsset>>().get_mut(&handle).unwrap() = make_height(24.);
+        app.world_mut().write_message(AssetEvent::Modified { id: other.id() });
+        for _ in 0..4 { app.update(); } // 原生消息已过期，A只能靠暖回放，轮转子图只能靠日志。
+        activate(&mut app, a);
+        assert!(replay.get(app.world()).unwrap().pending());
+        app.update();
+        assert!(!replay.get(app.world()).unwrap().pending());
+        for reader in &mut readers[..2] {
+            let mut events = reader.get(app.world()).unwrap();
+            assert!(terrain_asset_changed(&mut events, Some(id)), "原生消息过期后仍能补收A");
+            assert!(!terrain_asset_changed(&mut events, Some(id)), "显示和碰撞均应一次结清该批");
+        }
+        for id in [id, other.id(), id] {
+            app.world_mut().write_message(AssetEvent::Modified { id });
+        }
+        for reader in &mut readers[..2] {
+            let mut events = reader.get(app.world()).unwrap();
+            assert!(terrain_asset_changed(&mut events, Some(id)));
+            assert!(!terrain_asset_changed(&mut events, Some(id)), "同帧原生通知合并换代");
+        }
+        for (reader, target) in readers[2..].iter_mut().zip([id, other.id()]) {
+            let instance = app.world_mut().spawn_empty().id();
+            app.insert_resource(SceneRuntimeScope { instance: Some(instance), ..default() });
+            let mut events = reader.get(app.world()).unwrap();
+            assert!(terrain_asset_changed(&mut events, Some(target)), "另一实例的游标不得吞掉本图修订");
+            assert!(!terrain_asset_changed(&mut events, Some(target)));
+        }
+    }
+
+    #[test]
+    fn failed_height_reload_revokes_only_the_candidate_until_repaired() {
+        use bevy::asset::{AssetPlugin, io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}}};
+        use feathrise_scene_content::{SceneContentHandles, SceneContentPlugin, SceneContentRegistry,
+            SparseHeightManifest, sparse_height_manifest_asset_path};
+        use std::{path::Path, time::Duration};
+
+        let id = SceneId::parse("MAP-height-reload").unwrap();
+        let path = sparse_height_manifest_asset_path(&id);
+        let spec = SparseHeightSpec::new([0.; 2], [64.; 2], 1., -8., 16.).unwrap();
+        let data = serde_json::to_vec(&SparseHeightManifest::empty(id.clone(), spec.clone()).unwrap()).unwrap();
+        let files = Dir::default();
+        files.insert_asset(Path::new(&path), data.clone());
+        let reader = files.clone();
+        let mut app = App::new();
+        app.register_asset_source(AssetSourceId::Default, AssetSourceBuilder::new(move || {
+            Box::new(MemoryAssetReader { root: reader.clone() })
+        }));
+        app.add_plugins((MinimalPlugins, AssetPlugin { watch_for_changes_override: Some(false), ..default() }, SceneContentPlugin))
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<DynamicSceneRuntimeStatus>()
+            .init_resource::<SceneTerrainDisplayLodStatus>()
+            .init_resource::<super::super::clipmap::SparseHeightPageRuntime>();
+        let server = app.world().resource::<AssetServer>().clone();
+        let handle = server.load::<SparseHeightManifestAsset>(path.clone());
+        let wait = |app: &mut App, failed: bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.update();
+                let state = server.load_state(handle.id());
+                if (failed && state.is_failed()) || (!failed && state.is_loaded()) { break; }
+                assert!(Instant::now() < deadline, "高度清单未完成加载：{state:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait(&mut app, false);
+        let root = app.world_mut().spawn_empty().id();
+        let mut map: SceneManifestAsset = serde_json::from_value(serde_json::json!({
+            "schema_version": feathrise_scene_content::SCENE_SCHEMA_VERSION, "id": id,
+            "display_name": "热载回归", "runtime_scene": "data_driven",
+            "world_min": [0, 0], "world_max": [64, 64], "default_spawn": [0, 0, 0]
+        })).unwrap();
+        map.terrain.kind = SceneTerrainKind::SparseClipmap;
+        map.terrain.base_height = spec.base_height;
+        map.terrain.height_scale = spec.height_scale;
+        map.terrain.resolution = [65, 65];
+        let manifest = app.world_mut().resource_mut::<Assets<SceneManifestAsset>>().add(map);
+        app.world_mut().resource_mut::<SceneContentRegistry>().scenes.insert(id.clone(), SceneContentHandles {
+            manifest, placements: default(), portals: default(), characters_path: None,
+            surface: None, vegetation: None, water: None, boundaries: None,
+        });
+        app.world_mut().resource_mut::<ActiveDynamicScene>().select(id.clone());
+        let mut runtime = DynamicSceneRuntimeState::default();
+        runtime.root = Some(root);
+        runtime.sparse_height_path = Some(path.clone());
+        let previous = DisplayBuildIdentity { scene_id: id.clone(), root, plan: plan_for(&spec, None).unwrap() };
+        app.insert_resource(runtime)
+            .insert_resource(SparseClipmapRuntime {
+                scene_id: Some(id.clone()), root: Some(root), path: Some(path.clone()), manifest: Some(handle.clone()),
+                applied: Some(previous.clone()), manifest_dirty: true, ..default()
+            })
+            .add_systems(Update, drive_sparse_clipmap);
+        for _ in 0..3 { app.update(); } // 首载通知结清，发布门现持有可预热的同计划页候选。
+        assert!(app.world().resource::<SparseClipmapRuntime>().desired_display_plan(&id, root).is_some());
+
+        // 同句柄读到坏 JSON 后 Assets 仍保留旧值，不能等不存在的 Modified 才撤回预热资格。
+        files.insert_asset_text(Path::new(&path), "{");
+        server.reload(path.clone());
+        wait(&mut app, true);
+        app.update();
+        let clipmap = app.world().resource::<SparseClipmapRuntime>();
+        assert_eq!(clipmap.applied.as_ref(), Some(&previous));
+        assert!(clipmap.desired_display_plan(&id, root).is_none());
+        assert!(clipmap.desired.is_none(), "加载失败后，旧 GPU 回执不能覆盖正式显示");
+
+        files.insert_asset(Path::new(&path), data);
+        server.reload(path.clone());
+        wait(&mut app, false);
+        app.update();
+        assert_eq!(app.world().resource::<SparseClipmapRuntime>().desired.as_ref(), Some(&previous));
+    }
 
     #[test]
     fn max_scene_config_is_bounded_and_covers_edge_view() {

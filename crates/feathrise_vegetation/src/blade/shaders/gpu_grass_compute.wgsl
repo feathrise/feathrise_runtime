@@ -20,8 +20,7 @@ fn clipmap_vertex_height(vertex: vec3<f32>) -> vec2<f32> { // xy 为真实世界
     var offset = 0u; // 各级按 Z 页数紧凑纵向排列。
     for (var i = 0u; i < level; i += 1u) { offset += u32(ceil(blade_clipmap.grid.w / (256.0 * exp2(f32(i))))); } // 与地形页表偏移相同。
     let tile = min(vec2<u32>(floor(logical / 256.0)), counts - vec2<u32>(1u)); // 最远端点归最后一页。
-    let key = (tile.x | (tile.y << 16u)) + 1u; // 零保留为空槽，实际tile坐标不受图集layer重排影响。
-    if any(blade_clipmap.missing_pages[level] == vec4<u32>(key)) { return vec2<f32>(0.0); } // 仅拒绝依赖缺失页的三角，不让新页请求清空整片草。
+    if clipmap_page_missing(blade_clipmap.missing_pages[level], tile) { return vec2<f32>(0.0); } // 仅拒绝依赖缺失页的三角，不让新页请求清空整片草。
     let entry = textureLoad(blade_clipmap_table, vec2<i32>(i32(tile.x), i32(tile.y + offset)), 0); // 同一完整页表。
     if entry.x == 0u { return vec2<f32>(stitch_height(p,0.0,blade_clipmap.scene_bounds), 1.0); }
     let size = vec2<i32>(textureDimensions(blade_clipmap_atlas, 0)); // 当前正式页一般为 257²。

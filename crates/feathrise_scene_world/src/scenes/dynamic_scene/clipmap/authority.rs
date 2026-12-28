@@ -435,6 +435,7 @@ impl super::ground::ClipmapGroundSnapshot {
 /// 轮询唯一基础页 IO，采用实时作者页或合法隐式平地，并发布不可变局部快照。
 pub(crate) fn drive_authoritative_height_pages(
     asset_server: Res<AssetServer>,
+    replay: super::super::sparse_runtime::TerrainManifestReplay,
     manifests: Res<Assets<SparseHeightManifestAsset>>,
     tiles: Res<Assets<SparseHeightTileAsset>>,
     live: crate::scenes::dynamic_scene::author_sources::TerrainAuthorRes<SparseHeightLiveOverride>,
@@ -443,6 +444,9 @@ pub(crate) fn drive_authoritative_height_pages(
     surface: InstanceRes<DynamicClipmapGroundSurface>,
     mut runtime: InstanceResMut<AuthoritativeHeightRuntime>,
 ) {
+    if replay.pending() {
+        return; // 暖恢复期间清单可能已更新，禁止把新文件的基础页装进旧正式快照。
+    }
     let Some((scene_id, manifest_handle, content)) = pages.authority_source() else {
         surface.authority_requests.clear();
         return; // 显示内容尚未完整采用时不从未来草稿拼出权威页。

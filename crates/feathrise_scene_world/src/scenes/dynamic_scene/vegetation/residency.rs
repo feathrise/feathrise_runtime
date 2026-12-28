@@ -249,6 +249,40 @@ fn refresh_residency_status(state: &DynamicVegetationState, status: &mut Dynamic
     );
 }
 
+/// 失败结果没有块内容，只能用提交时冻结的完整身份判定。新旧地表可能属于同一植被修订。
+fn chunk_task_current(state: &DynamicVegetationState, result: &Result<DynamicMeshChunkOutcome, String>) -> bool {
+    let Some(ticket) = state.mesh_chunk_task_identity else { return false };
+    let (generation, revision, clearance, ground, key) = ticket;
+    let completed = match result {
+        Ok(DynamicMeshChunkOutcome::Ready(build)) => (
+            build.generation, build.revision, build.clearance_revision, build.ground_revision, build.key,
+        ),
+        Ok(DynamicMeshChunkOutcome::WaitingForGround(wait)) => (
+            wait.generation, wait.revision, wait.clearance_revision, Some(wait.ground_revision), wait.key,
+        ),
+        Err(_) => ticket,
+    };
+    ticket == completed && state.current(generation, revision)
+        && state.residency_clearance_revision == Some(clearance)
+        && state.residency_ground_revision == ground
+        && state.desired_mesh_chunks.contains(&key)
+}
+
+fn poll_chunk(
+    state: &mut DynamicVegetationState,
+    active: bool,
+) -> Option<Result<DynamicMeshChunkOutcome, String>> {
+    let result = check_ready(state.mesh_chunk_task.as_mut()?)?;
+    let accept = active && chunk_task_current(state, &result);
+    state.mesh_chunk_task = None;
+    state.mesh_chunk_task_identity = None;
+    if !accept {
+        AsyncComputeTaskPool::get().spawn(async move { drop(result) }).detach();
+        return None; // 关闭分类、移出视野和旧高度的错误都不能让当前块停止生成。
+    }
+    Some(result)
+}
+
 /// 相机跨块、画质变化或块任务完成时推进空间常驻；稳定帧不扫描密度图或全世界实体。
 #[allow(clippy::too_many_arguments)]
 pub(in crate::scenes::dynamic_scene) fn drive_dynamic_mesh_residency(
@@ -261,6 +295,7 @@ pub(in crate::scenes::dynamic_scene) fn drive_dynamic_mesh_residency(
     presets: Res<VegetationPresetRegistry>,
     clearances: InstanceRes<BuildingVegetationClearanceState>,
     clipmap_ground: InstanceRes<DynamicClipmapGroundSurface>, // 发布顺序保证只看本帧正式地表快照。
+    replay: super::super::sparse_runtime::TerrainManifestReplay,
     mut state: InstanceResMut<DynamicVegetationState>,
     mut status: InstanceResMut<DynamicVegetationStatus>,
 ) {
@@ -271,55 +306,21 @@ pub(in crate::scenes::dynamic_scene) fn drive_dynamic_mesh_residency(
     let clearance_revision = clearance_snapshot
         .as_ref()
         .map_or(0, |snapshot| snapshot.revision); // 零表示尚未有任何建筑净空来源。
-    let completed = state.mesh_chunk_task.as_mut().and_then(check_ready); // 主线程只执行一次非阻塞轮询。
-    let completed_identity = if completed.is_some() {
-        state.mesh_chunk_task = None; // 完成任务立即释放single-flight槽。
-        state.mesh_chunk_task_identity.take()
-    } else {
-        None
+    let Some(source) = state.mesh_source.clone().filter(|source| {
+        status.phase != DynamicVegetationPhase::Failed && !state.dirty
+            && state.current(source.generation, source.revision) && !source.mesh_layers.is_empty()
+    }) else {
+        let _ = poll_chunk(&mut state, false);
+        return; // 关闭、热更与纯Blade场景仍回收上一代任务，但不再为旧源提交新块。
     };
-    let completed = match completed {
-        Some(result) if completed_identity.is_some_and(|(generation, revision, ..)| {
-            !state.current(generation, revision)
-        }) => {
-            AsyncComputeTaskPool::get().spawn(async move { drop(result) }).detach();
-            None // 已退役块的错误不能把关闭分类改成运行时失败。
-        }
-        Some(Ok(outcome)) => Some(outcome),
-        Some(Err(error)) => {
-            state.queued_mesh_chunks.clear(); // 明确失败后停止同修订继续生成，等待资产事件或作者修复重试。
-            status.phase = DynamicVegetationPhase::Failed; // F12和F3都能看到失败而不是静默缺树。
-            status.detail = format!("动态Mesh植被空间块生成失败：{error}");
-            if state.failure_logged_revision != Some(state.revision) {
-                error!("{}", status.detail); // 每个修订最多记录一次完整错误。
-                state.failure_logged_revision = Some(state.revision); // 稳定帧不重复刷日志。
-            }
-            return;
-        }
-        None => None,
-    };
-
-    if status.phase == DynamicVegetationPhase::Failed {
-        return; // 同一修订一旦明确失败就保持静止；只有资产事件创建新修订后才允许重新提交空间块。
-    }
-
-    let Some(source) = state.mesh_source.clone() else {
-        return; // 定义、纹理或正式原型尚未形成当前修订源。
-    };
-    if !state.current(source.generation, source.revision) || state.dirty {
-        return; // 热更准备期间保留上一完整常驻集合，但不再为旧源提交新块。
-    }
-    if source.mesh_layers.is_empty() {
-        return; // 纯Blade场景不需要取得CPU地表快照或维护空Mesh队列。
-    }
     let clipmap_snapshot = match &source.ground {
         DynamicVegetationGroundSource::Heightfield { .. } => None,
         DynamicVegetationGroundSource::Clipmap => {
             let Some(snapshot) = clipmap_ground.snapshot.as_ref().filter(|snapshot| {
-                state.scene_id.as_ref() == Some(&snapshot.scene_id) && snapshot.ready
+                !replay.pending() && state.scene_id.as_ref() == Some(&snapshot.scene_id) && snapshot.ready
             }) else {
                 status.detail = "动态Mesh植被正在等待同图已采用Clipmap高度页".to_owned();
-                return; // 非空分页地形绝不按Y=0生成实例。
+                return; // 暂无正式快照时保留任务，恢复后按新地表核对，不丢掉已出队块。
             };
             Some(snapshot.clone()) // 单块worker浅克隆局部页Arc，主线程不复制高度字节。
         }
@@ -338,37 +339,6 @@ pub(in crate::scenes::dynamic_scene) fn drive_dynamic_mesh_residency(
             .retain(|_, waiting| *waiting == query_revision); // 页或环带变化后允许原等待块重试。
     } else {
         state.mesh_chunk_height_waits.clear(); // GLB没有局部缺页等待身份。
-    }
-    if let Some(outcome) = completed {
-        match outcome {
-            DynamicMeshChunkOutcome::Ready(build)
-                if state.current(build.generation, build.revision)
-                    && build.clearance_revision == clearance_revision
-                    && build.ground_revision == ground_revision
-                    && state.desired_mesh_chunks.contains(&build.key) =>
-            {
-                if let Some(active_root) = state.active_root {
-                    state.mesh_chunk_height_waits.remove(&build.key);
-                    state.mesh_chunk_staging =
-                        Some(create_mesh_chunk_staging(&mut commands, active_root, build)); // 当前仍需要的块进入隐藏分帧安装。
-                }
-            }
-            DynamicMeshChunkOutcome::WaitingForGround(wait)
-                if state.current(wait.generation, wait.revision)
-                    && wait.clearance_revision == clearance_revision
-                    && Some(wait.ground_revision) == ground_revision
-                    && state.desired_mesh_chunks.contains(&wait.key) =>
-            {
-                state
-                    .mesh_chunk_height_waits
-                    .insert(wait.key, wait.query_revision); // 同一局部页身份不忙重试。
-                if !state.queued_mesh_chunks.contains(&wait.key) {
-                    state.queued_mesh_chunks.push_back(wait.key); // 其他已就绪块仍可先生成。
-                }
-                status.detail = "动态Mesh植被正在等待当前空间块的Clipmap高度页".to_owned();
-            }
-            _ => {} // 切换场景、热更、雕刻或相机移出范围后的迟到结果按身份直接丢弃。
-        }
     }
     let mut resident_changed = false; // 只在块增删时额外触发一次近场物理核对。
     let fallback = Vec2::ZERO; // 相机尚未出现的首帧从默认原点准备最近块。
@@ -410,6 +380,33 @@ pub(in crate::scenes::dynamic_scene) fn drive_dynamic_mesh_residency(
         refresh_residency_status(&state, &mut status); // 回收或新增队列后同步真实常驻证据。
     }
 
+    // 先用本帧相机、净空和地表更新期望块。成功、等待及失败共用同一个完整身份门。
+    match poll_chunk(&mut state, true) {
+        Some(Ok(DynamicMeshChunkOutcome::Ready(build))) => {
+            if let Some(active_root) = state.active_root {
+                state.mesh_chunk_height_waits.remove(&build.key);
+                state.mesh_chunk_staging = Some(create_mesh_chunk_staging(&mut commands, active_root, build));
+            }
+        }
+        Some(Ok(DynamicMeshChunkOutcome::WaitingForGround(wait))) => {
+            state.mesh_chunk_height_waits.insert(wait.key, wait.query_revision);
+            if !state.queued_mesh_chunks.contains(&wait.key) {
+                state.queued_mesh_chunks.push_back(wait.key);
+            }
+            status.detail = "动态Mesh植被正在等待当前空间块的Clipmap高度页".to_owned();
+        }
+        Some(Err(error)) => {
+            state.queued_mesh_chunks.clear();
+            status.phase = DynamicVegetationPhase::Failed;
+            status.detail = format!("动态Mesh植被空间块生成失败：{error}");
+            if state.failure_logged_revision != Some(state.revision) {
+                error!("{}", status.detail);
+                state.failure_logged_revision = Some(state.revision);
+            }
+            return;
+        }
+        None => {}
+    }
     if let Some(staging) = state.mesh_chunk_staging.take() {
         let Some(layer) = source
             .mesh_layers
@@ -654,6 +651,30 @@ mod tests {
             world_min: [0.0, 0.0], // 场景从世界原点开始。
             world_max,             // 调用方控制场景块数。
         }
+    }
+
+    #[test]
+    fn mesh_chunk_completion_requires_current_ground_clearance_and_focus() {
+        let key = DynamicMeshChunkKey { layer_index: 3, x: 2, z: 1 };
+        let ground = crate::scenes::dynamic_scene::clipmap::test_ground_snapshot().content_revision();
+        let mut state = DynamicVegetationState {
+            generation: 1, revision: 2, residency_clearance_revision: Some(7),
+            residency_ground_revision: Some(ground), desired_mesh_chunks: BTreeSet::from([key]),
+            mesh_chunk_task_identity: Some((1, 2, 7, Some(ground), key)), ..default()
+        };
+        let failed = Err("本块高度数据无效".to_owned());
+        assert!(chunk_task_current(&state, &failed));
+        state.residency_ground_revision = None;
+        assert!(!chunk_task_current(&state, &failed));
+        state.residency_ground_revision = Some(ground);
+        state.residency_clearance_revision = Some(8);
+        assert!(!chunk_task_current(&state, &failed));
+        state.residency_clearance_revision = Some(7);
+        state.desired_mesh_chunks.clear();
+        assert!(!chunk_task_current(&state, &failed));
+        state.desired_mesh_chunks.insert(key);
+        state.begin();
+        assert!(!chunk_task_current(&state, &failed), "同图离场重入仍要拒绝旧任务");
     }
 
     #[test] // 大场景的期望块数必须随真实LOD范围增长，不存在8192之类全图容量门。

@@ -15,6 +15,20 @@ struct ClipmapHeightParams {
 }
 @group(#{MATERIAL_BIND_GROUP}) @binding(120) var<uniform> clipmap_params:ClipmapHeightParams;
 #endif
+// 草窗、静水与笔刷共用。小窗口仍是四个页键，大窗口须先验行宽，不能让右侧越界页命中下一行。
+fn clipmap_page_missing(mask:vec4<u32>, tile:vec2<u32>)->bool {
+    if any(tile > vec2<u32>(255u)) { return true; }
+    if (mask.x & 0x80000000u) == 0u {
+        return any(mask == vec4<u32>((tile.x | (tile.y << 16u)) + 1u));
+    }
+    let origin = vec2<u32>(mask.y & 0xffffu, mask.y >> 16u);
+    let width = mask.x ^ 0x80000000u;
+    if width == 0u || width > 64u { return true; }
+    if any(tile < origin) || tile.x - origin.x >= width { return false; }
+    let bit = (tile.y - origin.y) * width + (tile.x - origin.x);
+    if bit >= 64u { return false; }
+    return (mask[2u + bit / 32u] & (1u << (bit % 32u))) != 0u;
+}
 fn stitch_info(edge:u32)->vec4<f32> {
 #ifdef CLIPMAP_STITCH_COMPUTE
     return blade_clipmap.stitches.edges[edge];

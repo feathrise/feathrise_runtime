@@ -399,13 +399,13 @@ impl ClipmapGroundSnapshot {
         }
     }
 
-    // 射线遍历只在后台执行，固定64槽连续性检查可用于前台落笔门。
+    // 射线遍历只在后台执行，前台落笔门只访问受上传预算限制的缺页。
     pub(crate) fn max_mip(&self) -> u32 {
         self.height.max_mip
     } // 缺页掩码按真实场景级数，不能受旧全平图集钳制。
 
     pub fn segment_is_known(&self, from: Vec3, to: Vec3) -> bool {
-        // 固定64槽保守检查，允许落笔前在主线程拒绝跨缺页补画。
+        // 落笔前拒绝跨缺页补画，已有页之间仍可连续涂绘。
         if !self.ready || !from.is_finite() || !to.is_finite() {
             return false;
         } // 未采用内容或非法端点没有连续性资格。
@@ -413,13 +413,8 @@ impl ClipmapGroundSnapshot {
         for level in 0..=h.max_mip.min(15) {
             // 最多16级，不遍历全图页表。
             let step = h.cell_size * (1_u32 << level) as f32; // 缺页所属Mip的世界格距。
-            for code in self.missing_pages[level as usize].to_array() {
-                // 单级最多四个非平缺页。
-                if code == 0 {
-                    continue;
-                } // 空槽不是未知页。
-                let key = code - 1; // 恢复世界固定页键。
-                let tile = Vec2::new((key & 0xffff) as f32, (key >> 16) as f32); // 两轴分别解码。
+            for key in GpuBladeClipmapHeight::missing_tiles(self.missing_pages[level as usize]) {
+                let tile = key.as_vec2();
                 let min = h.world_min + tile * (256.0 * step) - step; // 扩一格覆盖三角面顶点支持及页边插值。
                 let max = h.world_min + (tile + Vec2::ONE) * (256.0 * step) + step; // 保守范围允许少量提前断笔。
                 let origin = Vec3::new(from.x, 0.0, from.z); // 作者笔画半径和插值采用世界XZ语义。
@@ -634,8 +629,7 @@ impl ClipmapGroundSnapshot {
             .floor()
             .as_uvec2()
             .min(counts - UVec2::ONE); // 最远边归最后页。
-        let code = (tile.x | (tile.y << 16)) + 1; // 与Blade缺页协议一致。
-        if h.missing_pages[level as usize].to_array().contains(&code) {
+        if GpuBladeClipmapHeight::page_missing(h.missing_pages[level as usize], tile) {
             return None;
         } // 未加载非平页不能当平地。
         let Some(pages) = &self.pages else {

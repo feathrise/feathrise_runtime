@@ -228,8 +228,14 @@ fn clipmap_gpu_matches_actual_topology_reference() {
         height.hole_count = 1; // 真正GPU读取必须拒绝洞内草根，边界仍保留。
         let unmasked = height.clone(); // 已采用相同内容的完整基线，验证缺页只影响局部候选。
         if let Some(mip) = missing_mip {
-            height.missing_pages[mip].x = 1;
-        } // tile(0,0)+1，仅该实际采样级的该页待换入。
+            if stitched && mip == 0 {
+                // 真实GPU须在位图模式下只屏蔽(0,0)，保留相邻(1,0)及其接缝。
+                let tiles = [0, 2, 3, 5, 7].map(|x| UVec2::new(x, 0));
+                height.missing_pages[mip] = GpuBladeClipmapHeight::encode_missing_pages(&tiles).unwrap();
+            } else {
+                height.missing_pages[mip].x = 1;
+            }
+        }
         let mut points = Vec::<[f32; 2]>::new(); // 测试可同步生成少量 CPU 查询点。
         for z in -64..65 {
             for x in -64..65 {

@@ -143,10 +143,23 @@ fn clipmap_overlay_gpu_pipeline_compiles() {
 
 /// 回归从空白图集进入非平父页时，缺页必须按权威spec层级判断而不是旧图集maxMip=0。
 fn verify_blank_atlas_parent_page_mask(device: &wgpu::Device, queue: &wgpu::Queue) {
-    let source = format!(
-        "{}\n@group(0) @binding(129) var<storage, read_write> results: array<f32>;\n@compute @workgroup_size(1) fn verify_missing() {{ results[0] = known_height(vec2<f32>(1.0), vec2<f32>(2.0,0.0)); results[1] = known_height(vec2<f32>(2048.0), vec2<f32>(2.0,0.0)); }}",
-        production_source()
-    ); // UV_1.x才是正式几何Mip；第2级近点命中缺页，远点仍命中同级其他页。
+    use super::super::{ClipmapBounds, ClipmapFlatHeightPage, ClipmapHeightExtension};
+    use bevy::render::render_resource::encase::UniformBuffer;
+    use feathrise_environment::vegetation::blade::GpuBladeClipmapHeight;
+
+    // 一次派发读取三层 16×16 页，保留权威 Mip 的最远边界和内部已驻留点。
+    let mut source = production_source();
+    source.push_str(r#"
+@group(0) @binding(129) var<storage, read_write> results: array<f32>;
+@compute @workgroup_size(8, 8)
+fn verify_missing(@builtin(global_invocation_id) id: vec3<u32>) {
+    let level = f32(id.z);
+    var world = (vec2<f32>(id.xy) + vec2<f32>(0.5)) * (256.0 * exp2(level));
+    if all(id == vec3<u32>(7u, 7u, 2u)) { world = vec2<f32>(8192.0); }
+    if all(id == vec3<u32>(2u, 2u, 2u)) { world = vec2<f32>(2048.0); }
+    results[id.z * 256u + id.y * 16u + id.x] = known_height(world, vec2<f32>(level, 0.0));
+}
+"#);
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("overlay_missing_page_regression"),
         source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
@@ -159,20 +172,33 @@ fn verify_blank_atlas_parent_page_mask(device: &wgpu::Device, queue: &wgpu::Queu
         compilation_options: Default::default(),
         cache: None,
     }); // 仅诊断真实缺页查询函数。
-    let height: [f32; 16] = [
-        0.0, 0.0, 4096.0, 4096.0, 1.0, 1.0, 4096.0, 4096.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-    ]; // 旧空白图集options.x仍为零。
-    let height_bytes: Vec<u8> = height.into_iter()
-        .chain(Mat4::IDENTITY.to_cols_array())
-        .chain(Mat4::IDENTITY.to_cols_array())
-        .flat_map(|value| value.to_le_bytes())
-        .collect();
-    let mut prefix=bevy::render::render_resource::encase::UniformBuffer::new(Vec::new());
-    prefix.write(&feathrise_environment::vegetation::blade::GpuBladeClipmapStitches::default()).unwrap();
-    let mut packed=prefix.into_inner();packed.extend_from_slice(&height_bytes);let height_bytes=packed;
-    let mut overlay_bytes = vec![0u8; 304]; // 正式ShaderType大小。
-    overlay_bytes[36..40].copy_from_slice(&2.0f32.to_le_bytes()); // 权威spec.maxMip=2，独立于旧图集。
-    overlay_bytes[80..84].copy_from_slice(&1u32.to_le_bytes()); // 第2级tile(0,0)缺页，其他区域仍为正式平地。
+    // 旧空白图集按正式高度材质布局上传，避免手拼字段掩盖 CPU 与着色器的错位。
+    let flat = ClipmapHeightExtension::new_flat(
+        ClipmapBounds::new(Vec2::ZERO, Vec2::splat(8192.0)).unwrap(),
+        UVec2::splat(8192),
+        &ClipmapFlatHeightPage { heights: Handle::default(), page_table: Handle::default() },
+    ).unwrap();
+    assert_eq!(flat.params.options.x, 0.0);
+    let mut height = UniformBuffer::new(Vec::new());
+    height.write(&flat.params).unwrap();
+    let height_bytes = height.into_inner();
+    // Mip0 用满四个旧页键。两张位图交错设置第 31、32 位，第 63 位均缺失。
+    // Mip1 的原点为 (1,3)，右边界外的页不能误命中下一行。
+    let tile = |(x, y)| UVec2::new(x, y);
+    let pages: [&[UVec2]; 3] = [
+        &[(0, 0), (2, 1), (3, 4), (6, 7)].map(tile),
+        &[(8, 3), (1, 4), (8, 6), (6, 9), (8, 10)].map(tile),
+        &[(2, 0), (5, 1), (0, 4), (0, 6), (7, 7)].map(tile),
+    ];
+    let mut params = OverlayUniform::default();
+    params.options.y = 2.0; // 权威规格独立于旧空白图集的 maxMip=0。
+    for (mask, tiles) in params.missing_pages.iter_mut().zip(pages) {
+        *mask = GpuBladeClipmapHeight::encode_missing_pages(tiles).unwrap();
+    }
+    let mut encoded = UniformBuffer::new(Vec::new());
+    encoded.write(&params).unwrap(); // 用正式材质布局上传，避免手填偏移掩盖布局变更。
+    let overlay_bytes = encoded.into_inner();
+    assert_eq!(overlay_bytes.len(), 304);
     let height_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("flat_atlas_height"),
         contents: &height_bytes,
@@ -183,18 +209,19 @@ fn verify_blank_atlas_parent_page_mask(device: &wgpu::Device, queue: &wgpu::Queu
         contents: &overlay_bytes,
         usage: wgpu::BufferUsages::UNIFORM,
     }); // 304字节覆盖参数。
+    let result_bytes = (pages.len() * 16 * 16 * 4) as u64;
     let output = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("missing_results"),
-        size: 8,
+        size: result_bytes,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
-    }); // 两个float结果。
+    });
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("missing_readback"),
-        size: 8,
+        size: result_bytes,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    }); // 固定8字节回读。
+    });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("missing_bindings"),
         layout: &pipeline.get_bind_group_layout(0),
@@ -218,9 +245,9 @@ fn verify_blank_atlas_parent_page_mask(device: &wgpu::Device, queue: &wgpu::Queu
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
+        pass.dispatch_workgroups(2, 2, pages.len() as u32);
     } // 执行生产遮罩查询。
-    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 8); // 仅复制两个结果。
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, result_bytes);
     let submission = queue.submit([encoder.finish()]); // 实际GPU提交。
     let (sender, receiver) = std::sync::mpsc::channel(); // 测试专用有限等待。
     readback
@@ -238,9 +265,14 @@ fn verify_blank_atlas_parent_page_mask(device: &wgpu::Device, queue: &wgpu::Queu
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("覆盖读回回调超时")
         .expect("覆盖读回成功"); // 映射失败必须报错。
-    let bytes = readback.slice(..).get_mapped_range().expect("读回缓冲映射范围必须有效"); // 读取8字节实际计算结果。
-    assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 0.0); // 父页缺失必须隐藏，不能错误读取平地。
-    assert_eq!(f32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1.0); // 未缺页区域仍保留显示。
+    let bytes = readback.slice(..).get_mapped_range().expect("读回缓冲映射范围必须有效");
+    // 直接核对原页坐标，不借用 CPU 位序解码，避免两端同错。
+    for (index, word) in bytes.chunks_exact(4).enumerate() {
+        let mip = index / 256;
+        let tile = UVec2::new((index % 16) as u32, (index / 16 % 16) as u32);
+        let expected = if pages[mip].contains(&tile) { 0.0 } else { 1.0 };
+        assert_eq!(f32::from_le_bytes(word.try_into().unwrap()), expected, "Mip={mip} 页={tile:?}");
+    }
     drop(bytes);
     readback.unmap(); // 释放测试映射。
 }

@@ -132,6 +132,21 @@ fn stitch_publication_uses_shared_lod_and_freezes_local_shape_during_pose_previe
     };
     let first = read(&app, a);
     let second = read(&app, b);
+    // Mesh植被读取的基础作者边界与实际碰撞约束一致；换相机LOD只能改变显示步长。
+    let author = |app: &App, e: Entity| {
+        let table = app.world().resource::<InstanceResourceTable<DynamicClipmapGroundSurface>>();
+        let snapshot = table.values[&e].snapshot.as_ref().unwrap();
+        let (edge, x) = if e == a { (1, 96.) } else { (0, 0.) };
+        let object = app.world().get::<TerrainObjectInstance>(e).unwrap();
+        let profile = collision_constraints(&object.definition.terrain.resolved_stitches);
+        let super::super::ClipmapGroundHit::Hit(point) = snapshot.sample_authoritative_surface(Vec2::new(x, 16.)) else {
+            panic!("已发布的接缝应可直接查询基础高度");
+        };
+        assert!((point.y - profile.sample(edge, 16.)).abs() < 0.001);
+        (snapshot.content_revision(), point.y)
+    };
+    let before = [author(&app, a), author(&app, b)];
+    assert!((before[0].1 - before[1].1).abs() < 0.001);
     for e in [a, b] {
         let table=app.world().resource::<InstanceResourceTable<DynamicClipmapGroundSurface>>();
         let snapshot=table.values[&e].snapshot.as_ref().unwrap();
@@ -172,6 +187,7 @@ fn stitch_publication_uses_shared_lod_and_freezes_local_shape_during_pose_previe
     app.update();
     assert_eq!(read(&app, a).edges[1].w, 4.);
     assert_eq!(read(&app, b).edges[0].w, 4.);
+    assert_eq!([author(&app, a), author(&app, b)], before);
     // 端点不变的Y缩放仍必须检查中间曲线，暂停而不能拉开裂口。
     app.world_mut()
         .entity_mut(b)

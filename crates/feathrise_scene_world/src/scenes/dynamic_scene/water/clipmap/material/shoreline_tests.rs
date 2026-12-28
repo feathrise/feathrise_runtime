@@ -261,7 +261,11 @@ fn water_bytes(missing: bool) -> Vec<u8> {
     let mut water = ClipmapWaterUniform {
         surface: Vec4::new(0.0, 0.4, 0.0, 0.0), missing_pages: [UVec4::ZERO; 16],
     }; // 0.4m 是波幅安全带，只允许衰减，不能再变成岸线的空白带。
-    if missing { water.missing_pages[0].x = 1; }
+    if missing {
+        // 取样点位于(0,0)，第5个缺页使同一正式水面和雨水片元走扩展位图。
+        let tiles = [0, 2, 3, 5, 7].map(|x| bevy::math::UVec2::new(x, 0));
+        water.missing_pages[0] = feathrise_environment::vegetation::blade::GpuBladeClipmapHeight::encode_missing_pages(&tiles).unwrap();
+    }
     let mut encoded = UniformBuffer::new(Vec::new());
     encoded.write(&water).unwrap();
     encoded.into_inner()

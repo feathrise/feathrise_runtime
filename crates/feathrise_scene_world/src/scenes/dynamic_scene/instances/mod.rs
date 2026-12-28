@@ -46,6 +46,7 @@ pub use authoring_target::TerrainAuthoringApply;
 pub use authoring_target::TerrainVolumeAuthorPreviewRoot;
 
 use bevy::prelude::*;
+use feathrise_environment::terrain_surface::TerrainSurfaceMaterial;
 use feathrise_scene_content::*;
 use feathrise_scene_core::residency::{SceneInstanceContextAppExt, SceneResidencyAppExt, install_instance_asset_journal};
 
@@ -102,6 +103,9 @@ pub(super) fn install(app: &mut App) {
     install_instance_asset_journal::<ScenePortalsAsset>(app);
     install_instance_asset_journal::<SceneBoundariesAsset>(app);
     install_instance_asset_journal::<SceneSurfaceAsset>(app);
+    // 轮转子图要保留同句柄着色修订。轻量宿主即使未装材质插件，也要为日志提供空消息队列。
+    app.add_message::<AssetEvent<TerrainSurfaceMaterial>>();
+    install_instance_asset_journal::<TerrainSurfaceMaterial>(app);
     install_instance_asset_journal::<SceneSurfaceSourceAsset>(app); // 实例轮转可能超过两帧，浅坑CPU作者源热更也须保留真实换代通知。
     install_instance_asset_journal::<SceneVegetationAsset>(app);
     install_instance_asset_journal::<SceneWaterAsset>(app);

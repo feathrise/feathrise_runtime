@@ -1,6 +1,7 @@
 //! 多层碰撞请求身份与单飞阶段驱动；IO和原子发布各由独立模块负责。
 use feathrise_scene_core::residency::{InstanceRes, InstanceResMut}; // 每个子场景借用独立状态，父图保留原资源。
 use super::super::resources::{DynamicSceneRuntimeState, DynamicSceneRuntimeStatus};
+use super::super::sparse_runtime::{TerrainManifestReplay, terrain_asset_changed};
 use super::{
     build,
     lifecycle::{fail, reject_input, reset},
@@ -8,7 +9,7 @@ use super::{
     resources::*,
 }; // 分离阶段职责。
 use bevy::{
-    asset::{AssetEvent, LoadState},
+    asset::LoadState,
     ecs::system::SystemParam,
     prelude::*,
     tasks::{AsyncComputeTaskPool, futures::check_ready},
@@ -33,7 +34,8 @@ pub(crate) struct LayeredAssets<'w, 's> {
     pub(super) tiles: Res<'w, Assets<SparseHeightTileAsset>>, // 正式块强引用。
     pub(super) live: crate::scenes::dynamic_scene::author_sources::TerrainAuthorRes<'w, 's, SparseHeightLiveOverride>, // 作者临时覆盖。
     pub(super) craters: InstanceRes<'w, SparseHeightSessionCrater>, // 会话破坏。
-    pub(super) events: MessageReader<'w, 's, AssetEvent<SparseHeightManifestAsset>>, // 正式高度修订。
+    events: feathrise_scene_core::residency::ResidentAssetEventReader<'w, 's, SparseHeightManifestAsset>,
+    replay: TerrainManifestReplay<'w>,
 } // 不深拷贝清单。
 
 pub(crate) fn drive_layered_collision(
@@ -50,6 +52,10 @@ pub(crate) fn drive_layered_collision(
 ) {
     // Clipmap唯一碰撞写侧。
     super::retirement::poll(&mut state); // 包括输入未就绪的帧也推进后台释放，不阻塞玩家需求更新。
+    // 总清单可能先被移走又在几帧后恢复。已加载的高度清单仍必须记录这期间的修订。
+    if terrain_asset_changed(&mut assets.events, state.manifest.as_ref().map(Handle::id)) {
+        state.manifest_revision = state.manifest_revision.wrapping_add(1);
+    }
     let Some((scene_id, root, path)) = runtime
         .active_scene_id
         .as_ref()
@@ -99,7 +105,9 @@ pub(crate) fn drive_layered_collision(
         }; // 显示真实阶段。
     } // 同图保存仅换配置，不清空已采用块。
     let handle = state.manifest.as_ref().expect("新图已建立清单句柄").clone(); // 小句柄克隆。
-    if assets.events.read().any(|event| matches!(event, AssetEvent::Added { id } | AssetEvent::Modified { id } | AssetEvent::Removed { id } | AssetEvent::LoadedWithDependencies { id } if *id == handle.id())) { state.manifest_revision = state.manifest_revision.wrapping_add(1); } // 独立正式修订。
+    if assets.replay.pending() {
+        return; // 暖恢复先保留已采用碰撞，待本图清单补齐后再判定旧规划、烘焙和安装是否仍有效。
+    }
     let center = players
         .iter()
         .next()
@@ -339,3 +347,49 @@ pub(crate) fn drive_layered_collision(
         &mut status,
     ); // 完整布局进入有界源页准备。
 } // 驱动只负责请求身份和异步阶段切换。
+
+#[test]
+fn collision_keeps_published_support_and_records_height_changes_while_catalog_is_absent() {
+    use feathrise_scene_core::residency::ResidentAssetEvent;
+
+    let mut app = App::new();
+    feathrise_scene_terrain::install(&mut app);
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+        .init_asset::<SceneManifestAsset>()
+        .init_asset::<SparseHeightManifestAsset>()
+        .init_asset::<SparseHeightTileAsset>()
+        .add_message::<ResidentAssetEvent<SparseHeightManifestAsset>>()
+        .init_resource::<ActiveDynamicScene>()
+        .init_resource::<SparseHeightLiveOverride>()
+        .init_resource::<SparseHeightSessionCrater>()
+        .init_resource::<DynamicSceneRuntimeState>()
+        .init_resource::<DynamicSceneRuntimeStatus>()
+        .init_resource::<SceneCollisionLodStatus>()
+        .add_systems(Update, drive_layered_collision);
+    let root = app.world_mut().spawn_empty().id();
+    let scene_id = feathrise_scene_content::SceneId::parse("MAP-replay-height").unwrap();
+    let handle = Handle::<SparseHeightManifestAsset>::default();
+    let id = handle.id();
+    app.world_mut().resource_mut::<ActiveDynamicScene>().scene_id = Some(scene_id.clone());
+    {
+        let mut runtime = app.world_mut().resource_mut::<DynamicSceneRuntimeState>();
+        runtime.active_scene_id = Some(scene_id.clone());
+        runtime.root = Some(root);
+        runtime.sparse_height_path = Some("scenes/test/height.json".into());
+        runtime.collision_ready = true;
+    }
+    app.insert_resource(LayeredCollisionRuntime {
+        scene_id: Some(scene_id), root: Some(root), path: Some("scenes/test/height.json".into()),
+        manifest: Some(handle), manifest_revision: 7, ..default()
+    }).insert_resource(TerrainCollisionRegion {
+        enabled: true, supported_bounds: vec![(Vec2::ZERO, Vec2::ONE)], ..default()
+    });
+    app.world_mut().write_message(ResidentAssetEvent(AssetEvent::Modified { id }));
+    app.world_mut().write_message(AssetEvent::Modified { id });
+    for _ in 0..4 { app.update(); }
+    assert_eq!(app.world().resource::<LayeredCollisionRuntime>().manifest_revision, 8);
+    assert!(app.world().resource::<DynamicSceneRuntimeState>().collision_ready);
+    let region = app.world().resource::<TerrainCollisionRegion>();
+    assert!(region.enabled);
+    assert_eq!(region.supported_bounds, [(Vec2::ZERO, Vec2::ONE)]);
+}

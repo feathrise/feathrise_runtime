@@ -11,7 +11,7 @@ struct OverlayParams {
     brush: vec4<f32>, // xy 世界中心、z 外圈半径、w 强度比例。
     color: vec4<f32>, // 线性刷圈颜色。
     options: vec4<f32>, // x 是否显示密度，y 权威最高高度Mip。
-    missing_pages: array<vec4<u32>, 16>, // 每级至多四个未就绪页编码。
+    missing_pages: array<vec4<u32>, 16>, // 与草窗和静水共用每级缺页掩码。
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(126) var<uniform> overlay: OverlayParams; // 与120..125高度绑定分开。
 @group(constants::MATERIAL_BIND_GROUP) @binding(127) var density: texture_2d<f32>; // 已有颜色密度覆盖。
@@ -26,8 +26,7 @@ fn known_height(world: vec2<f32>, lod: vec2<f32>) -> f32 {
     let logical = clamp((world - bounds.xy) / grid.xy, vec2<f32>(0.0), grid.zw) / scale; // 世界格点。
     let counts = vec2<u32>(ceil(grid.zw / (256.0 * scale))); // 非方形场景页范围。
     let tile = min(vec2<u32>(floor(logical / 256.0)), counts - vec2<u32>(1u)); // 最远边归末页。
-    let code = (tile.x | (tile.y << 16u)) + 1u; // 与草地和 CPU 查询相同缺页协议。
-    return select(1.0, 0.0, any(overlay.missing_pages[level] == vec4<u32>(code))); // 隐式平页不在缺页集合。
+    return select(1.0, 0.0, clipmap_height::clipmap_page_missing(overlay.missing_pages[level], tile));
 }
 
 @vertex

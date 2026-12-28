@@ -552,7 +552,17 @@ fn clipmap_ground_segment_rejects_missing_page_bridge() {
     assert!(snapshot.segment_is_known(Vec3::new(20.0, 5.0, 20.0), Vec3::new(100.0, 8.0, 100.0))); // 远离缺页的笔画继续连接。
     assert!(!snapshot.segment_is_known(Vec3::new(255.5, 0.0, 20.0), Vec3::new(255.5, 0.0, 30.0))); // 扩一格覆盖临近三角面的顶点支持。
     assert!(snapshot.segment_is_known(Vec3::new(20.0, 0.0, 20.0), Vec3::new(20.0, 0.0, 20.0))); // 静止有效端点不会除零。
+    // 大窗口切换时，非平缺页之间仍有可用的作者块。点选与笔划都按同一个掩码判断。
+    let tiles = [1, 3, 4, 5, 7].map(|x| UVec2::new(x, 0));
+    snapshot.missing_pages[0] = GpuBladeClipmapHeight::encode_missing_pages(&tiles).unwrap();
+    snapshot.height.missing_pages = snapshot.missing_pages;
+    snapshot.pages = None;
+    assert_eq!(snapshot.sample(Vec2::new(2048.0, 100.0), 0), None);
+    assert_eq!(snapshot.sample(to.xz(), 0), Some(0.0));
+    assert!(!snapshot.segment_is_known(from, to));
+    assert!(snapshot.segment_is_known(to, Vec3::new(750.0, 10.0, 100.0)));
     snapshot.missing_pages = [UVec4::ZERO; 16];
+    snapshot.height.missing_pages = snapshot.missing_pages;
     Arc::get_mut(snapshot.authority.as_mut().unwrap())
         .unwrap()
         .pages

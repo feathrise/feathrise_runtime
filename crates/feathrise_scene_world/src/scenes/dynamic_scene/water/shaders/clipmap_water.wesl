@@ -4,7 +4,7 @@ import feathrise_scene::scenes::dynamic_scene::clipmap::shaders::height as clipm
 
 struct ClipmapWaterParams {
     surface: vec4<f32>, // x静止水位，y恢复完整波幅的安全水深，z权威最高高度Mip，w三维水面标记。
-    missing_pages: array<vec4<u32>, 16>, // 各Mip最多四个当前非平缺页。
+    missing_pages: array<vec4<u32>, 16>, // 与草窗和笔刷共用每级缺页掩码。
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(124)
@@ -27,11 +27,10 @@ fn known_height(world: vec2<f32>, lod: vec2<f32>) -> f32 {
     let logical = clamp((world - bounds.xy) / grid.xy, vec2<f32>(0.0), grid.zw) / scale;
     let counts = vec2<u32>(ceil(grid.zw / (256.0 * scale)));
     let tile = min(vec2<u32>(floor(logical / 256.0)), counts - vec2<u32>(1u));
-    let code = (tile.x | (tile.y << 16u)) + 1u;
     return select(
         1.0,
         0.0,
-        any(clipmap_water_params.missing_pages[level] == vec4<u32>(code)),
+        clipmap_height::clipmap_page_missing(clipmap_water_params.missing_pages[level], tile),
     ); // 合法隐式平页不在缺页表中，继续按Y=0参与水深判断。
 }
 

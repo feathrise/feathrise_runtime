@@ -13,7 +13,7 @@ pub(super) struct ClipmapUniform {
     pub options: Vec4,              // x 最高页级，y 启用，z 环带数，w 首环几何Mip。
     pub view: Vec4,                 // xy 当前已采用最细中心，zw 保留。
     pub heights: Vec4,              // xy 保守高度包围，zw 保留。
-    pub missing_pages: [UVec4; 16], // 每Mip固定四个待换入页；一次vec4查表即可拒绝局部缺页候选。
+    pub missing_pages: [UVec4; 16], // 每Mip一个页键列表或位图，沿用同一vec4绑定。
     pub bands: [UVec4; 16],         // xy内半径、zw外半径；相邻槽Mip严格递增一。
 } // 完成固定5344字节采样参数，内存不随场景面积增长。
 
