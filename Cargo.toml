@@ -130,6 +130,7 @@ zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 
 feathrise_grounding = { version = "0.2.0", path = "crates/feathrise_grounding" } # 统一按 Avian 真实地形高度吸附所有地面实体
 feathrise_scene_world = { version = "0.2.0", path = "crates/feathrise_scene_world" }
+feathrise_scene_queries = { version = "0.2.0", path = "crates/feathrise_scene_queries" }
 feathrise_scene_model = { version = "0.2.0", path = "crates/feathrise_scene_model" }
 feathrise_scene_placement = { version = "0.2.0", path = "crates/feathrise_scene_placement" }
 feathrise_scene = { version = "0.2.0", path = "crates/feathrise_scene" } # 工程提供场景与预设，公共层负责场景生命周期。

@@ -6,7 +6,7 @@ use super::{
     source_mesh_properties::{SourceMeshHeight, SourceMeshProperties, requires_source_grounding},
 };
 use crate::{
-    TerrainObjectQueries, TerrainObjectRaySnapshot, TerrainSurfaceVersion,
+    TerrainQuerySources, TerrainQueryGeometry, TerrainSurfaceVersion,
     scenes::dynamic_scene::{PlacementGroundSources, PlacementGroundSurface},
     shared::world_asset_lifecycle::{WorldAssetLifecycleIndex, WorldAssetRootEpochInvalidated},
 };
@@ -23,7 +23,8 @@ use feathrise_scene_content::SceneId;
 use feathrise_scene_core::residency::EntitySceneScope;
 use std::{collections::BTreeMap, sync::Arc};
 
-mod solve;
+#[cfg(test)]
+mod queued_tests;
 
 const NODES_PER_FRAME: usize = 128;
 const SURFACES_PER_FRAME: usize = 16;
@@ -50,18 +51,20 @@ pub(crate) struct SourceGroundingWork {
     scopes: BTreeMap<Entity, usize>,
     queue: PlacementSettlementQueue,
     active: Option<Job>,
-    worker: Option<Task<WorkResult>>,
+    worker: Option<Task<Job>>,
     propagate: Option<Ticket>,
 }
 
-type Surface = Option<(TerrainObjectRaySnapshot, TerrainSurfaceVersion)>;
+/// 只向后台求解器移交有效几何；主流程继续独占任务游标和原序版本。
+#[derive(Resource)]
+pub struct SourceGroundSolver(pub fn(Mat4, &[Node], Vec<TerrainQueryGeometry>) -> Option<Vec<(Entity, Vec3)>>);
 
 #[derive(Clone, Copy)]
-struct Node {
-    entity: Entity,
-    parent: Option<usize>,
-    local: Transform,
-    height: Option<SourceMeshHeight>,
+pub struct Node {
+    pub entity: Entity,
+    pub parent: Option<usize>,
+    pub local: Transform,
+    pub height: Option<SourceMeshHeight>,
 }
 
 struct Cursor {
@@ -75,25 +78,87 @@ struct Job {
     pose: Mat4,
     sources: PlacementGroundSources,
     next_surface: usize,
-    surfaces: Vec<Surface>,
-    has_ground: bool,
+    surfaces: Vec<TerrainQueryGeometry>,
+    // 包括禁用和空对象，确保回执按原索引复核，不能拿后一项补空位。
+    versions: Vec<Option<TerrainSurfaceVersion>>,
     nodes: Vec<Node>,
     tree: Vec<Cursor>,
-    solution: Option<Vec<(Entity, Vec3)>>,
+    solution: Option<Arc<Vec<(Entity, Vec3)>>>,
     verifying: bool,
     next_write: usize,
-}
-
-struct WorkResult {
-    job: Job,
-    solution: Option<Vec<(Entity, Vec3)>>,
 }
 
 type GroundingRoot = (
     &'static WorldInstance,
     &'static WorldAssetRoot,
     &'static GlobalTransform,
+    &'static ScenePlacementInstance,
 );
+
+/// 候选必须先完成定位才能开门。复用根在新候选撤销后也可能仍由旧批次持有。
+/// 只有两侧都退役才失去资格，不能等到分帧销毁根实体才撤销定位。
+fn batch_owns_root(placement: &ScenePlacementInstance) -> bool {
+    placement.is_active() || placement.is_pending()
+}
+
+impl Ticket {
+    fn owns(
+        &self,
+        instance: &WorldInstance,
+        asset: &WorldAssetRoot,
+        placement: &ScenePlacementInstance,
+    ) -> bool {
+        **instance == self.instance
+            && asset.0.id() == self.asset
+            && placement.scene_id() == &self.owner
+            && batch_owns_root(placement)
+    }
+
+    /// 同一实体排队后可以换实例或切到另一份同代资产。命令应用时重新核对原请求。
+    fn can_apply(&self, world: &World) -> bool {
+        let Ok(root) = world.get_entity(self.root) else {
+            return false;
+        };
+        let Ok((instance, asset, _, placement)) = root.get_components::<GroundingRoot>() else {
+            return false;
+        };
+        // 资产续签由生命周期观察器逐根发出，不能因队尾还有别的事件而吞掉已确认的根。
+        self.owns(instance, asset, placement)
+            && world
+                .resource::<WorldAssetLifecycleIndex>()
+                .current_ready_epoch(self.root, self.asset)
+                == Some(self.epoch)
+    }
+}
+
+fn queue_ready(commands: &mut Commands, ticket: Ticket) {
+    commands.queue(move |world: &mut World| {
+        if ticket.can_apply(world) {
+            world
+                .entity_mut(ticket.root)
+                .insert(SourceGroundingReady(ticket.epoch));
+        }
+    });
+}
+
+fn queue_writes(
+    commands: &mut Commands,
+    ticket: Ticket,
+    solution: Arc<Vec<(Entity, Vec3)>>,
+    rows: std::ops::Range<usize>,
+) {
+    // 整批只复核一次。后台向量原样共享，不逐节点克隆场景 ID 或分配坐标表。
+    commands.queue(move |world: &mut World| {
+        if !ticket.can_apply(world) {
+            return;
+        }
+        for &(entity, translation) in &solution[rows] {
+            if let Some(mut transform) = world.get_mut::<Transform>(entity) {
+                transform.translation = translation;
+            }
+        }
+    });
+}
 
 pub(super) fn install(app: &mut App) {
     app.init_resource::<SourceGroundingWork>()
@@ -118,21 +183,17 @@ pub(crate) fn waits_for_source_ground(world: &World, scope: Entity) -> bool {
 
 fn queue_on_world_ready(
     event: On<WorldInstanceReady>,
-    roots: Query<(
-        GroundingRoot,
-        &ScenePlacementInstance,
-        Option<&SourceGroundingReady>,
-    )>,
+    roots: Query<(GroundingRoot, Option<&SourceGroundingReady>)>,
     owners: EntitySceneScope,
     assets: Option<Res<Assets<WorldAsset>>>,
     mut index: ResMut<WorldAssetLifecycleIndex>,
     mut work: ResMut<SourceGroundingWork>,
     mut commands: Commands,
 ) {
-    let Ok(((instance, asset, _), placement, previous)) = roots.get(event.entity) else {
+    let Ok(((instance, asset, _, placement), previous)) = roots.get(event.entity) else {
         return;
     };
-    if **instance != event.instance_id {
+    if **instance != event.instance_id || !batch_owns_root(placement) {
         return;
     }
     let Some(world) = assets.as_ref().and_then(|assets| assets.get(&asset.0)) else {
@@ -167,14 +228,7 @@ fn queue_on_world_ready(
 
 fn refresh_world_epoch(
     event: On<WorldAssetRootEpochInvalidated>,
-    roots: Query<
-        (
-            GroundingRoot,
-            &ScenePlacementInstance,
-            Option<&SourceGroundingReady>,
-        ),
-        With<SourceGroundingRequired>,
-    >,
+    roots: Query<(GroundingRoot, Option<&SourceGroundingReady>), With<SourceGroundingRequired>>,
     owners: EntitySceneScope,
     mut work: ResMut<SourceGroundingWork>,
     mut commands: Commands,
@@ -182,36 +236,31 @@ fn refresh_world_epoch(
     if !event.ready_after_event {
         return;
     }
-    let Ok(((instance, asset, _), placement, ready)) = roots.get(event.entity) else {
+    let Ok(((instance, asset, _, placement), ready)) = roots.get(event.entity) else {
         return;
     };
     if asset.0.id() != event.asset_id
-        || work
-            .requests
-            .get(&event.entity)
-            .is_some_and(|ticket| ticket.epoch >= event.epoch)
+        || !batch_owns_root(placement)
+        || work.requests.get(&event.entity).is_some_and(|ticket| {
+            ticket.epoch >= event.epoch && ticket.owns(instance, asset, placement)
+        })
+        || ready.is_some_and(|ready| ready.0 >= event.epoch)
     {
         return;
     }
     // 被 Bevy 合并的资产通知可能递进 epoch 而不重新实例化，已传播的节点结果可以续签。
-    if let Some(ready) = ready {
-        if ready.0 < event.epoch {
-            commands
-                .entity(event.entity)
-                .try_insert(SourceGroundingReady(event.epoch));
-        }
+    let ticket = Ticket {
+        root: event.entity,
+        instance: **instance,
+        asset: event.asset_id,
+        epoch: event.epoch,
+        scope: owners.instance(event.entity),
+        owner: placement.scene_id().clone(),
+    };
+    if ready.is_some() {
+        queue_ready(&mut commands, ticket);
     } else {
-        enqueue(
-            &mut work,
-            Ticket {
-                root: event.entity,
-                instance: **instance,
-                asset: event.asset_id,
-                epoch: event.epoch,
-                scope: owners.instance(event.entity),
-                owner: placement.scene_id().clone(),
-            },
-        );
+        enqueue(&mut work, ticket);
     }
 }
 
@@ -259,15 +308,16 @@ fn ticket_current(
     lifecycle: &WorldAssetLifecycleIndex,
 ) -> bool {
     lifecycle.request_epoch_is_current(ticket.root, ticket.asset, ticket.epoch)
-        && roots.get(ticket.root).is_ok_and(|(instance, asset, _)| {
-            **instance == ticket.instance && asset.0.id() == ticket.asset
-        })
+        && roots
+            .get(ticket.root)
+            .is_ok_and(|(instance, asset, _, placement)| ticket.owns(instance, asset, placement))
 }
 
 fn drive(
+    solver: Res<SourceGroundSolver>,
     mut work: ResMut<SourceGroundingWork>,
     roots: Query<GroundingRoot>,
-    terrain: TerrainObjectQueries,
+    terrain: TerrainQuerySources,
     tree: Query<&Children>,
     nodes: Query<(&Transform, Option<&SourceMeshProperties>)>,
     lifecycle: Res<WorldAssetLifecycleIndex>,
@@ -278,15 +328,13 @@ fn drive(
     }
     let work = &mut *work;
     if let Some(task) = work.worker.as_mut() {
-        let Some(result) = check_ready(task) else {
+        let Some(mut job) = check_ready(task) else {
             return;
         };
         work.worker = None;
-        work.active = Some(result.job);
-        let job = work.active.as_mut().unwrap();
-        job.solution = result.solution;
         job.verifying = true;
         job.next_surface = 0;
+        work.active = Some(job);
     }
     if work.propagate.is_some() {
         return;
@@ -319,7 +367,7 @@ fn drive(
                 sources,
                 next_surface: 0,
                 surfaces: Vec::new(),
-                has_ground: false,
+                versions: Vec::new(),
                 nodes: Vec::new(),
                 tree: vec![Cursor {
                     entity: root,
@@ -371,27 +419,22 @@ fn drive(
             return;
         }
         let solution = job.solution.as_ref().unwrap();
-        let end = (job.next_write + NODES_PER_FRAME).min(solution.len());
-        for &(entity, translation) in &solution[job.next_write..end] {
-            commands.entity(entity).queue_silenced(
-                move |mut entity: bevy::ecs::world::EntityWorldMut| {
-                    if let Some(mut transform) = entity.get_mut::<Transform>() {
-                        transform.translation = translation;
-                    }
-                },
-            );
+        let start = job.next_write;
+        let end = (start + NODES_PER_FRAME).min(solution.len());
+        if start < end {
+            queue_writes(&mut commands, ticket, solution.clone(), start..end);
         }
         job.next_write = end;
         commands.trigger(ScenePlacementProgressPulse {
-            entity: ticket.root,
+            entity: job.ticket.root,
         });
         if job.next_write == solution.len() {
-            work.propagate = Some(ticket.clone());
+            work.propagate = Some(job.ticket.clone());
             work.active = None;
         }
         return;
     }
-    if !job.has_ground {
+    if job.surfaces.is_empty() {
         work.propagate = Some(ticket.clone());
         work.active = None;
         return;
@@ -433,10 +476,12 @@ fn drive(
         entity: ticket.root,
     });
     if job.tree.is_empty() {
-        let job = work.active.take().unwrap();
+        let mut job = work.active.take().unwrap();
+        let solve = solver.0;
         work.worker = Some(AsyncComputeTaskPool::get().spawn(async move {
-            let solution = solve::positions(job.pose, &job.nodes, &job.surfaces);
-            WorkResult { job, solution }
+            job.solution =
+                solve(job.pose, &job.nodes, std::mem::take(&mut job.surfaces)).map(Arc::new);
+            job
         }));
     }
 }
@@ -452,7 +497,7 @@ fn same_sources(current: &PlacementGroundSources, captured: &PlacementGroundSour
     }
 }
 
-fn capture_surfaces(job: &mut Job, terrain: &TerrainObjectQueries) -> bool {
+fn capture_surfaces(job: &mut Job, terrain: &TerrainQuerySources) -> bool {
     let total = match &job.sources {
         PlacementGroundSources::Objects(objects) => objects.len(),
         _ => 1,
@@ -478,10 +523,10 @@ fn capture_surfaces(job: &mut Job, terrain: &TerrainObjectQueries) -> bool {
             None
         };
         if job.verifying {
-            let old = &job.surfaces[job.next_surface];
+            let old = &job.versions[job.next_surface];
             let changed = match (old.as_ref(), snapshot.as_ref()) {
-                (Some((_, old)), Some((_, new))) if job.solution.is_none() => old != new,
-                (Some((_, old)), Some((_, new))) => !old.same_content(new),
+                (Some(old), Some((_, new))) if job.solution.is_none() => old != new,
+                (Some(old), Some((_, new))) => !old.same_content(new),
                 (None, None) => false,
                 _ => true,
             };
@@ -490,12 +535,15 @@ fn capture_surfaces(job: &mut Job, terrain: &TerrainObjectQueries) -> bool {
                 job.solution = None;
                 job.next_surface = 0;
                 job.surfaces.clear();
-                job.has_ground = false;
+                job.versions.clear();
                 return false;
             }
         } else {
-            job.has_ground |= snapshot.is_some();
-            job.surfaces.push(snapshot);
+            let version = snapshot.map(|(geometry, version)| {
+                job.surfaces.push(geometry);
+                version
+            });
+            job.versions.push(version);
         }
         job.next_surface += 1;
     }
@@ -520,8 +568,6 @@ fn publish(
     cancel(&mut work, ticket.root);
     if ticket_current(&ticket, &roots, &lifecycle) {
         // 物理捕获与候选采用只能消费包含实际子节点世界坐标的同一代次。
-        commands
-            .entity(ticket.root)
-            .try_insert(SourceGroundingReady(ticket.epoch));
+        queue_ready(&mut commands, ticket);
     }
 }

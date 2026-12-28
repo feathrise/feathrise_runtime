@@ -9,7 +9,7 @@ pub(crate) struct TerrainDomainInputs<'w, 's> {
     preview: Option<InstanceRes<'w, SceneInstanceAuthorPreview>>,
     frame: InstanceFrame<'w>,
     objects: Query<'w, 's, &'static crate::TerrainObjectInstance>,
-    queries: crate::TerrainObjectQueries<'w, 's>,
+    queries: crate::TerrainQuerySources<'w, 's>,
 }
 impl TerrainDomainInputs<'_, '_> {
     pub(super) fn is_instance_domain(&self) -> bool { self.frame.instance().is_some() }

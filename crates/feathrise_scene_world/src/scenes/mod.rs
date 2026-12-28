@@ -57,7 +57,7 @@ pub use self::dynamic_scene::{
     DynamicMeshProfileStatus,
     DynamicSurfaceAuthorPreview,
     DynamicTerrainHeightCache,
-    TerrainGroundEpoch, TerrainObjectQueries, TerrainObjectRaySnapshot, TerrainSurfaceVersion,
+    TerrainGroundEpoch, TerrainQuerySources, TerrainQueryGeometry, TerrainSurfaceVersion,
     DynamicTerrainHeightData,
     DynamicTerrainHeightPhase,
     DynamicTerrainHeightStatus,

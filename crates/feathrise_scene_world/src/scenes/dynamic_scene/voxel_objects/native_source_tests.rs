@@ -1,10 +1,11 @@
 //! 真实薄板源离线复现：原窗口、密度与提取三角面接住实窗相机射线，不以解析盒体代替提取结果。
 use super::super::resources::{VoxelObjectRuntime, VoxelWorkBudget};
 use super::*;
-use crate::TerrainObjectRaySnapshot;
+use crate::TerrainQueryGeometry;
+pub type Probe = fn(&str, &SceneVoxelTerrainSource, TerrainQueryGeometry) -> Vec<Vec3>;
 use feathrise_scene_core::residency::SceneSourceFrame;
 
-fn verify(source: SceneVoxelTerrainSource) -> (Arc<SourceIndex>, crate::ClipmapGroundSnapshot) {
+fn verify(probe: Probe, source: SceneVoxelTerrainSource) -> (Arc<SourceIndex>, crate::ClipmapGroundSnapshot) {
     assert_eq!(source.cell_size_meters, 0.25);
     assert_eq!(source.min, [-2., -0.05, -2.]);
     assert_eq!(source.max, [2., 0., 2.]);
@@ -69,7 +70,7 @@ fn verify(source: SceneVoxelTerrainSource) -> (Arc<SourceIndex>, crate::ClipmapG
                 * (index.domain.max - index.domain.min))
             .to_array();
     }
-    let raw_hits = verify_mesh("原提取未焊接", &index, &mesh, negatives);
+    let raw_hits = verify_mesh(probe, "原提取未焊接", &index, &mesh, negatives);
 
     // 实窗使用build_level聚合后的共享拓扑，FIX_INTERNAL_EDGES受焊接索引影响；
     // 必须调用同一生产build_set→build_level，不能复制焊接或绕过显示窗口规划。
@@ -96,7 +97,7 @@ fn verify(source: SceneVoxelTerrainSource) -> (Arc<SourceIndex>, crate::ClipmapG
         production.positions.len() <= mesh.positions.len(),
         "位型焊接不能增加顶点"
     );
-    let production_hits = verify_mesh("生产build_level焊接后", &index, &production, negatives);
+    let production_hits = verify_mesh(probe, "生产build_level焊接后", &index, &production, negatives);
     assert_eq!(
         raw_hits, production_hits,
         "原提取与生产聚合必须接住同一实际表面"
@@ -113,15 +114,11 @@ fn verify(source: SceneVoxelTerrainSource) -> (Arc<SourceIndex>, crate::ClipmapG
     let ground = runtime
         .ground_snapshot(Entity::PLACEHOLDER)
         .expect("已采用体素必须发布正式地表快照");
-    let query = TerrainObjectRaySnapshot::Clipmap(
+    let query = TerrainQueryGeometry::Clipmap(
         ground.clone(),
         SceneSourceFrame::from_transform(Transform::from_xyz(48., 0., -48.)),
     );
-    eprintln!(
-        "薄板正式ground_snapshot/Clipmap包装：bounds={:?}",
-        query.mesh_bounds()
-    );
-    let ground_hits = verify_query("正式ground_snapshot/Clipmap包装", &index, &query);
+    let ground_hits = probe("正式ground_snapshot/Clipmap包装", &index.source, query);
     assert_eq!(
         production_hits, ground_hits,
         "实际发布包装与底层显示三角面必须接住同一表面"
@@ -130,6 +127,7 @@ fn verify(source: SceneVoxelTerrainSource) -> (Arc<SourceIndex>, crate::ClipmapG
 }
 
 fn verify_mesh(
+    probe: Probe,
     label: &str,
     index: &SourceIndex,
     mesh: &TerrainMeshInput,
@@ -139,77 +137,19 @@ fn verify_mesh(
         .unwrap()
         .expect("薄板必须保留实际提取三角面");
     let frame = SceneSourceFrame::from_transform(Transform::from_xyz(48., 0., -48.));
-    let query = TerrainObjectRaySnapshot::Mesh(shape, frame);
+    let query = TerrainQueryGeometry::Mesh(shape, frame);
     eprintln!(
-        "薄板{label}：domain={:?}..{:?},负密度={negatives},顶点={},三角={},bounds={:?}",
+        "薄板{label}：domain={:?}..{:?},负密度={negatives},顶点={},三角={}",
         index.domain.min,
         index.domain.max,
         mesh.positions.len(),
         mesh.indices.len() / 3,
-        query.mesh_bounds()
     );
-    verify_query(label, index, &query)
+    probe(label, &index.source, query)
 }
 
-fn verify_query(label: &str, index: &SourceIndex, query: &TerrainObjectRaySnapshot) -> Vec<Vec3> {
-    let mut hits = Vec::new();
-    for (origin, direction, expected_y) in [
-        // v7、v8失败时记录的是同一原相机射线；不能改到另一个容易命中的格点。
-        (
-            Vec3::new(47.500003814697266, 66.89998626708984, -47.99999237060547),
-            Vec3::new(0., -1., -5.960465188081798e-8),
-            0.,
-        ),
-        (
-            Vec3::new(47.500003814697266, -66.89998626708984, -47.99999237060547),
-            Vec3::new(0., 1., -5.960465188081798e-8),
-            -0.05,
-        ),
-        (Vec3::new(47.5, 10., -48.), Vec3::NEG_Y, 0.),
-        (Vec3::new(47.5, -10., -48.), Vec3::Y, -0.05),
-    ] {
-        let hit = query.ray(origin, direction);
-        let normal = query.ray_surface(origin, direction, 1_000_000.);
-        eprintln!(
-            "薄板{label}射线：origin={origin:?},direction={direction:?},ray={hit:?},surface={normal:?}"
-        );
-        let hit = hit.expect("正式提取薄板必须接住原世界射线");
-        assert!(query.ray_hit_is_three_dimensional(origin, direction, hit),
-            "正式体素包装的上下真实表面都必须继续进入三维字段");
-        assert!(
-            (hit.y - expected_y).abs() < 0.005,
-            "实际厚度偏差不能超过10%：{hit:?}"
-        );
-        let (surface, normal) = normal.expect("原射线还须能解析同一面的真实法线");
-        assert_eq!(hit, surface, "只取位置与完整法线命中必须来自同一真实表面");
-        assert!(
-            normal.y * if expected_y == 0. { 1. } else { -1. } > 0.9,
-            "上下两面的实际法线必须相反"
-        );
-        hits.push(hit);
-    }
-    let thickness = hits[0].y - hits[1].y;
-    eprintln!(
-        "薄板{label}原实窗上下命中：top={:?},bottom={:?},实际厚度={thickness}m，作者厚度={}m，作者格距={}m",
-        hits[0],
-        hits[1],
-        index.source.max[1] - index.source.min[1],
-        index.source.cell_size_meters
-    );
-    assert!(
-        (hits[0].xz() - hits[1].xz()).length() < 0.001,
-        "上下原射线必须瞄准同一处"
-    );
-    assert!(
-        (thickness - 0.05).abs() < 0.005,
-        "不得以零厚双面或加厚替代真实0.05m薄板"
-    );
-    hits
-}
-
-#[test]
-fn native_thin_plate_mesh_accepts_actual_editor_camera_rays() {
-    verify(SceneVoxelTerrainSource {
+pub fn native_thin_plate_mesh_accepts_actual_editor_camera_rays(probe: Probe) {
+    verify(probe, SceneVoxelTerrainSource {
         schema_version: feathrise_scene_content::SCENE_SCHEMA_VERSION,
         scene_id: feathrise_scene_content::SceneId::parse("M1-SAMPLE").unwrap(),
         terrain_id: feathrise_scene_content::TerrainId::parse("native-thin-plate").unwrap(),
@@ -221,10 +161,9 @@ fn native_thin_plate_mesh_accepts_actual_editor_camera_rays() {
     });
 }
 
-#[test]
-fn native_thin_plate_clearance_preserves_opposite_surface_samples_in_the_same_cell() {
+pub fn native_thin_plate_clearance_preserves_opposite_surface_samples_in_the_same_cell(probe: Probe) {
     use feathrise_terrain::volume::sparse::paged::{VolumeFieldSample, VolumeFieldSnapshot};
-    let (_, ground) = verify(SceneVoxelTerrainSource {
+    let (_, ground) = verify(probe, SceneVoxelTerrainSource {
         schema_version: feathrise_scene_content::SCENE_SCHEMA_VERSION,
         scene_id: feathrise_scene_content::SceneId::parse("M1-SAMPLE").unwrap(),
         terrain_id: feathrise_scene_content::TerrainId::parse("native-thin-clearance").unwrap(),
@@ -266,9 +205,7 @@ fn native_thin_plate_clearance_preserves_opposite_surface_samples_in_the_same_ce
     assert_eq!(fields.iter_samples().count(), 2, "派生净空不能改写作者的任一面样本");
 }
 
-#[test]
-#[ignore = "显式设置FEATHRISE_NATIVE_VOXEL_REPRO_SOURCE读取本轮自有实窗源"]
-fn owned_native_voxel_source_replays_real_extracted_triangles_and_camera_rays() {
+pub fn owned_native_voxel_source_replays_real_extracted_triangles_and_camera_rays(probe: Probe) {
     let path = std::env::var_os("FEATHRISE_NATIVE_VOXEL_REPRO_SOURCE").expect("需要本轮源绝对路径");
     let path = std::path::PathBuf::from(path);
     assert!(path.is_absolute());
@@ -280,12 +217,10 @@ fn owned_native_voxel_source_replays_real_extracted_triangles_and_camera_rays() 
         path.display(),
         feathrise_scene_content::authoring_io::bytes_hash(&bytes)
     );
-    verify(source);
+    verify(probe, source);
 }
 
-#[test]
-#[ignore = "显式设置FEATHRISE_NATIVE_VOXEL_REPRO_SOURCE和FEATHRISE_NATIVE_VOXEL_REPRO_ROOT读取本轮自有实窗源"]
-fn owned_native_voxel_fields_reach_complete_vegetation_source() {
+pub fn owned_native_voxel_fields_reach_complete_vegetation_source(probe: Probe) {
     let path = std::path::PathBuf::from(std::env::var_os("FEATHRISE_NATIVE_VOXEL_REPRO_SOURCE").expect("需要本轮源"));
     let asset_root = std::path::PathBuf::from(std::env::var_os("FEATHRISE_NATIVE_VOXEL_REPRO_ROOT").expect("需要本轮资产根"));
     assert!(path.is_absolute() && asset_root.is_absolute());
@@ -293,7 +228,7 @@ fn owned_native_voxel_fields_reach_complete_vegetation_source() {
     let source: SceneVoxelTerrainSource = serde_json::from_slice(&bytes).unwrap();
     assert!(source.surface_fields_path.is_some(), "端到端复现必须读取真实25个作者字段");
     eprintln!("实际三维植被来源：{}，sha256={}", path.display(), feathrise_scene_content::authoring_io::bytes_hash(&bytes));
-    let (index, ground) = verify(source);
+    let (index, ground) = verify(probe, source);
     let budget = VoxelWorkBudget::default();
     let lease = Arc::new(budget.acquire().unwrap());
     let (fields, limited) = bevy::tasks::block_on(load_fields(&asset_root, &index,

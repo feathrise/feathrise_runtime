@@ -8,7 +8,8 @@ const MAX_FRAME_QUERY_CELLS: usize = 65_536;
 
 impl ClipmapGroundSnapshot {
     /// 世界向下射线必须整体逆变换；只换算长度再沿源Y投射会在倾斜地形上横向错位。
-    pub(crate) fn support_below_in_frame(&self, origin: Vec3, maximum: f32, frame: SceneSourceFrame) -> ClipmapGroundHit {
+    #[doc(hidden)]
+    pub fn support_below_in_frame(&self, origin: Vec3, maximum: f32, frame: SceneSourceFrame) -> ClipmapGroundHit {
         match self.support_surface_below_in_frame(origin, maximum, frame) {
             Ok((point, _)) => ClipmapGroundHit::Hit(point),
             Err(status) => status,
@@ -42,7 +43,8 @@ impl ClipmapGroundSnapshot {
     }
 
     /// 保留原命中层，沿世界XZ线段收集相邻的真实作者三角，而非固定旧Y再反变换目标。
-    pub(crate) fn support_along_surface_in_frame(&self, point: Vec3, target_xz: Vec2, frame: SceneSourceFrame) -> ClipmapGroundHit {
+    #[doc(hidden)]
+    pub fn support_along_surface_in_frame(&self, point: Vec3, target_xz: Vec2, frame: SceneSourceFrame) -> ClipmapGroundHit {
         if !point.is_finite() || !target_xz.is_finite() { return ClipmapGroundHit::Failed; }
         if !self.ready { return ClipmapGroundHit::WaitingForHeight; }
         let local = frame.to_local(point);
@@ -178,121 +180,30 @@ impl ClipmapGroundSnapshot {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::scenes::dynamic_scene::{terrain_queries::TerrainObjectRaySnapshot, terrain_topology::TerrainMeshQuery};
-    use avian3d::prelude::Collider;
-
-    #[test]
-    fn tilted_clipmap_support_uses_world_vertical_and_world_normal() {
-        let ground = super::super::tests::snapshot();
-        let ClipmapGroundHit::Hit(local) = ground.sample_authoritative_surface(Vec2::new(20.3, 15.7)) else { panic!("作者页应就绪"); };
-        for rotation in [Quat::from_rotation_x(0.32), Quat::from_rotation_z(-0.29), Quat::from_euler(EulerRot::YXZ, 0.7, 0.25, -0.17)] {
-            let frame = SceneSourceFrame::from_transform(Transform::from_xyz(12., -6., 8.)
-                .with_rotation(rotation).with_scale(Vec3::new(1.2, 2., 0.8)));
-            let expected = frame.to_world(local);
-            let query = TerrainObjectRaySnapshot::Clipmap(ground.clone(), frame);
-            let ClipmapGroundHit::Hit(actual) = query.support_below_status(expected + Vec3::Y * 6., 7.) else { panic!("倾斜基础作者面应有世界承托"); };
-            assert!(actual.distance(expected) < 0.001, "实际{actual:?}，预期{expected:?}");
-            assert_eq!(query.support_below_status(expected + Vec3::Y * 6., 5.), ClipmapGroundHit::Miss);
-        }
-        let frame = SceneSourceFrame::from_transform(Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::PI)));
-        let expected = frame.to_world(local);
-        let query = TerrainObjectRaySnapshot::Clipmap(ground.clone(), frame);
-        assert_eq!(query.support_below_status(expected + Vec3::Y * 6., 7.), ClipmapGroundHit::Miss);
-        let mut unavailable = ground;
-        unavailable.ready = false;
-        let query = TerrainObjectRaySnapshot::Clipmap(unavailable, frame);
-        assert_eq!(query.support_below_status(expected + Vec3::Y * 6., 7.), ClipmapGroundHit::WaitingForHeight);
-    }
-
-    #[test]
-    fn tilted_base_surface_snap_follows_actual_world_triangles() {
-        let ground = super::super::tests::snapshot();
-        let ClipmapGroundHit::Hit(start) = ground.sample_authoritative_surface(Vec2::new(20.3, 15.7)) else { panic!("作者页应就绪"); };
-        let ClipmapGroundHit::Hit(target) = ground.sample_authoritative_surface(Vec2::new(23.7, 18.2)) else { panic!("作者页应就绪"); };
-        let frame = SceneSourceFrame::from_transform(Transform::from_xyz(12., -6., 8.)
-            .with_rotation(Quat::from_euler(EulerRot::YXZ, 0.7, 0.25, -0.17)).with_scale(Vec3::new(1.2, 2., 0.8)));
-        let start = frame.to_world(start); let target = frame.to_world(target);
-        let query = TerrainObjectRaySnapshot::Clipmap(ground.clone(), frame);
-        let ClipmapGroundHit::Hit(actual) = query.sample_support_along_surface(start, target.xz()) else { panic!("世界XZ段应保留原倾斜作者面"); };
-        assert!(actual.distance(target) < 0.001, "实际{actual:?}，预期{target:?}");
-        drop(query); // 释放成功查询持有的页快照，之后才能独占修改夹具以模拟缺页。
-        let mut waiting = ground;
-        Arc::get_mut(waiting.authority.as_mut().unwrap()).unwrap().pages.clear();
-        let query = TerrainObjectRaySnapshot::Clipmap(waiting, frame);
-        assert_eq!(query.sample_support_along_surface(start, target.xz()), ClipmapGroundHit::WaitingForHeight);
-    }
-
-    #[test]
-    fn tilted_three_dimensional_snap_preserves_nearby_layers() {
-        let mut vertices = Vec::new(); let mut indices = Vec::new();
-        for y in [0., 0.25] {
-            let base = vertices.len() as u32;
-            vertices.extend([Vec3::new(0., y, 0.), Vec3::new(0., y, 2.), Vec3::new(2., y + 1., 2.), Vec3::new(2., y + 1., 0.)]);
-            indices.extend([[base, base + 1, base + 3], [base + 3, base + 1, base + 2]]);
-        }
-        let collider = Collider::trimesh(vertices, indices);
-        let mut ground = super::super::tests::snapshot();
-        ground.terrain_meshes = Arc::from([TerrainMeshQuery::new(collider.clone(), Mat4::IDENTITY).unwrap()]);
-        let frame = SceneSourceFrame::from_transform(Transform::from_xyz(12., -6., 8.)
-            .with_rotation(Quat::from_euler(EulerRot::YXZ, 0.6, 0.23, -0.19)).with_scale(Vec3::new(2., 3., 0.8)));
-        for query in [TerrainObjectRaySnapshot::Mesh(collider, frame), TerrainObjectRaySnapshot::Clipmap(ground, frame)] {
-            for offset in [0., 0.25] {
-                let start = frame.to_world(Vec3::new(0.3, 0.15 + offset, 1.));
-                let target = frame.to_world(Vec3::new(1.7, 0.85 + offset, 1.));
-                let ClipmapGroundHit::Hit(actual) = query.sample_support_along_surface(start, target.xz()) else { panic!("倾斜洞层不应改选相邻面"); };
-                assert!(actual.distance(target) < 0.001);
-                let ClipmapGroundHit::Hit(actual) = query.support_below_status(target + Vec3::Y * 0.05, 0.1) else { panic!("世界下方应命中原洞层"); };
-                assert!(actual.distance(target) < 0.001);
-            }
-        }
-    }
-
-    #[test]
-    fn ninety_degree_clipmap_keeps_ray_pick_and_refuses_vertical_wall_support() {
-        let ground = super::super::tests::snapshot();
-        let ClipmapGroundHit::Hit(local) = ground.sample_surface(Vec2::new(20.3, 15.7)) else { panic!("正式显示页应就绪"); };
-        for rotation in [Quat::from_rotation_x(std::f32::consts::FRAC_PI_2), Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)] {
-            let frame = SceneSourceFrame::from_transform(Transform::from_xyz(30., 40., -20.)
-                .with_rotation(rotation).with_scale(Vec3::new(2., 3., 0.5)));
-            let expected = frame.to_world(local);
-            let up = frame.source_to_world.transform_vector3(Vec3::Y).normalize();
-            let query = TerrainObjectRaySnapshot::Clipmap(ground.clone(), frame);
-            let actual = query.ray(expected + up * 10., -up).expect("90度Clipmap仍可用真实射线选中");
-            assert!(actual.distance(expected) < 0.001);
-        }
-        // 用真正平地隔离几何倾角：90度平面是墙，不能把源朝上规则冒充世界承托。
-        let mut wall = ground;
+// 下游只取得回归所需的局部改动；生产者的私有页表和碰撞列表不向查询库开放。
+#[cfg(feature = "runtime_test_support")]
+impl ClipmapGroundSnapshot {
+    pub fn query_fixture() -> Self { super::query_fixture::snapshot() }
+    pub fn set_query_mesh(&mut self, mesh: crate::TerrainMeshQuery) { self.terrain_meshes = Arc::from([mesh]); }
+    pub fn clear_authoritative_pages(&mut self) { Arc::get_mut(self.authority.as_mut().unwrap()).unwrap().pages.clear(); }
+    pub fn flat_wall_fixture(self) -> Self {
+        let mut wall = self;
         let authority = Arc::get_mut(wall.authority.as_mut().unwrap()).unwrap();
-        authority.pages.values_mut().for_each(|page| *page = super::super::super::authority::AuthorityPage::Flat);
+        authority.pages.values_mut().for_each(|page| *page = super::super::authority::AuthorityPage::Flat);
         wall.height.height_min = 0.; wall.height.height_max = 0.;
-        let frame = SceneSourceFrame::from_transform(Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)));
-        let expected = frame.to_world(Vec3::new(20., 0., 15.));
-        let query = TerrainObjectRaySnapshot::Clipmap(wall, frame);
-        assert_eq!(query.support_below_status(expected + Vec3::Y, 2.), ClipmapGroundHit::Miss);
+        wall
     }
-
-    #[test]
-    fn tilted_meter_height_bounds_include_values_outside_creation_range() {
+    pub fn elevated_fixture() -> Self {
         use feathrise_scene_content::{SparseHeightTile, SparseHeightTileKey};
-        let mut ground = super::super::tests::snapshot();
+        let mut ground = Self::query_fixture();
         let authority = Arc::get_mut(ground.authority.as_mut().unwrap()).unwrap();
         let key = SparseHeightTileKey { x: 0, z: 0 };
         let mut tile = SparseHeightTile::blank(&authority.spec, key).unwrap();
         for z in 0..=64 { for x in 0..=96 {
             tile.set([x, z], authority.spec.encode_height(800.).unwrap()).unwrap();
         }}
-        authority.pages.insert(key, super::super::super::authority::AuthorityPage::Tile(Arc::new(tile)));
+        authority.pages.insert(key, super::super::authority::AuthorityPage::Tile(Arc::new(tile)));
         ground.height.height_max = 800.; // 已采用内容的实际范围，不是创建时的0～32米。
-        let frame = SceneSourceFrame::from_transform(Transform::from_xyz(30., 40., -20.)
-            .with_rotation(Quat::from_euler(EulerRot::YXZ, 0.3, 0.4, -0.2)).with_scale(Vec3::new(2., 3., 0.5)));
-        let expected = frame.to_world(Vec3::new(20.3, 800., 15.7));
-        let query = TerrainObjectRaySnapshot::Clipmap(ground, frame);
-        let (min, max) = query.mesh_bounds().unwrap();
-        assert!(expected.cmpge(min).all() && expected.cmple(max).all());
-        let ClipmapGroundHit::Hit(actual) = query.support_below_status(expected + Vec3::Y * 4., 5.) else { panic!("超出创建量程的米制高度仍应有承托"); };
-        assert!(actual.distance(expected) < 0.001, "实际{actual:?}，预期{expected:?}");
+        ground
     }
 }

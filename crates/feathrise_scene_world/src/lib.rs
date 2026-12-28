@@ -8,7 +8,11 @@ mod scene_shader;
 pub use collision_layers::CollisionSensorOwner;
 mod application;
 pub mod author_view;
-pub mod paint_surface; // 只读地形种植、地表和体素编辑几何。
+// 查询库复用已发布的底层求交；世界不直接或经装配入口依赖查询实现。
+#[doc(hidden)]
+pub use scenes::dynamic_scene::TerrainMeshQuery;
+#[doc(hidden)]
+pub use shared::placement_data::{SourceGroundNode, SourceGroundSolver, SourceMeshHeight};
 pub use application::{SceneViewLayers, ScenePhysicsPolicy, SceneApplicationHooks, SceneApplicationStartupStatus, SceneApplicationSet, SceneCollisionParticipant, SceneRuntimeObserver, VegetationInteractionSource, WaterInteractionSource};
 pub use scenes::dynamic_scene::sources::SceneRuntimeCatalog;
 
@@ -85,7 +89,7 @@ pub use scenes::{
     DynamicMeshProfileStatus,
     DynamicSurfaceAuthorPreview,
     DynamicTerrainHeightCache,
-    TerrainGroundEpoch, TerrainObjectQueries, TerrainObjectRaySnapshot, TerrainSurfaceVersion,
+    TerrainGroundEpoch, TerrainQuerySources, TerrainQueryGeometry, TerrainSurfaceVersion,
     DynamicTerrainHeightData,
     DynamicTerrainHeightPhase,
     DynamicTerrainHeightStatus,

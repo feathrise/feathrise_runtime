@@ -1,7 +1,7 @@
 //! 给隐藏摆放候选冻结同一场景实例的地表，供后台解析源 GLB 子节点落点。
 
 use super::{
-    SurfaceRef, TerrainObjectQueries, TerrainObjectRaySnapshot, TerrainSurfaceVersion,
+    SurfaceRef, TerrainQuerySources, TerrainQueryGeometry, TerrainSurfaceVersion,
 };
 use bevy::prelude::*;
 use feathrise_scene_content::{SceneId, SceneInstancePath, SceneTerrainObject, TerrainId};
@@ -17,10 +17,10 @@ pub(crate) enum PlacementGroundSources {
 pub(crate) enum PlacementGroundSurface {
     Pending,
     Empty,
-    Ready(TerrainObjectRaySnapshot, TerrainSurfaceVersion),
+    Ready(TerrainQueryGeometry, TerrainSurfaceVersion),
 }
 
-impl TerrainObjectQueries<'_, '_> {
+impl TerrainQuerySources<'_, '_> {
     pub(crate) fn placement_ground_sources(
         &self,
         owner: &SceneId,

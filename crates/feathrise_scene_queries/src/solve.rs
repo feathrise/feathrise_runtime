@@ -1,18 +1,19 @@
 //! 在后台用真实地表采样每个源节点，按 GLB 的父子顺序换回相对位置。
 
-use super::{Node, SourceMeshHeight, Surface, TerrainObjectRaySnapshot};
+use super::{TerrainObjectRaySnapshot, TerrainQueryGeometry};
+use feathrise_scene_world::{SourceGroundNode as Node, SourceMeshHeight};
 use crate::ClipmapGroundHit;
 use bevy::prelude::*;
 
 pub(super) fn positions(
     root: Mat4,
     nodes: &[Node],
-    sources: &[Surface],
+    sources: Vec<TerrainQueryGeometry>,
 ) -> Option<Vec<(Entity, Vec3)>> {
     let surfaces: Vec<_> = sources
-        .iter()
-        .flatten()
-        .filter_map(|(surface, _)| {
+        .into_iter()
+        .map(TerrainObjectRaySnapshot::from)
+        .filter_map(|surface| {
             surface
                 .mesh_bounds()
                 .map(|(min, max)| Ground { surface, min, max })
@@ -24,7 +25,7 @@ pub(super) fn positions(
 fn resolve_positions(
     root: Mat4,
     nodes: &[Node],
-    surfaces: &[Ground<'_>],
+    surfaces: &[Ground],
 ) -> Option<Vec<(Entity, Vec3)>> {
     let mut worlds = Vec::with_capacity(nodes.len());
     let mut translations = Vec::new();
@@ -61,13 +62,13 @@ fn resolve_positions(
     (!pending).then_some(translations)
 }
 
-struct Ground<'a> {
-    surface: &'a TerrainObjectRaySnapshot,
+struct Ground {
+    surface: TerrainObjectRaySnapshot,
     min: Vec3,
     max: Vec3,
 }
 
-fn ground_at(original: Vec3, surfaces: &[Ground<'_>]) -> ClipmapGroundHit {
+fn ground_at(original: Vec3, surfaces: &[Ground]) -> ClipmapGroundHit {
     let mut closest_below: Option<Vec3> = None;
     let mut closest_above: Option<Vec3> = None;
     let mut pending = false;
@@ -139,7 +140,7 @@ mod tests {
         let surface = source();
         let (min, max) = surface.mesh_bounds().unwrap();
         let ground = [Ground {
-            surface: &surface,
+            surface,
             min,
             max,
         }];
@@ -174,7 +175,7 @@ mod tests {
         let surface = source();
         let (min, max) = surface.mesh_bounds().unwrap();
         let ground = [Ground {
-            surface: &surface,
+            surface,
             min,
             max,
         }];
@@ -218,7 +219,7 @@ mod tests {
         let surface = TerrainObjectRaySnapshot::Mesh(collider, SceneSourceFrame::default());
         let (min, max) = surface.mesh_bounds().unwrap();
         let ground = [Ground {
-            surface: &surface,
+            surface,
             min,
             max,
         }];

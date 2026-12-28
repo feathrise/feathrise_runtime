@@ -12,158 +12,12 @@ mod placement;
 pub(crate) use placement::{PlacementGroundSources, PlacementGroundSurface};
 
 #[derive(Clone)]
-pub enum TerrainObjectRaySnapshot {
+pub enum TerrainQueryGeometry {
     Clipmap(ClipmapGroundSnapshot, SceneSourceFrame),
     Mesh(Collider, SceneSourceFrame),
 }
-impl TerrainObjectRaySnapshot {
-    /// 作者载体分类只针对同次最近命中；公共表面可命中并不等于需要三维字段。
-    pub fn ray_hit_is_three_dimensional(&self, origin: Vec3, direction: Vec3, point: Vec3) -> bool {
-        match self {
-            // 直接读取公共最近面选择的来源；后方即使只差半毫米也不能获得三维资格。
-            // 查询仍在原单飞后台槽，局部最大交距与公共法线查询使用相同缩放。
-            Self::Clipmap(ground, frame) => {
-                let Some(direction) = direction.try_normalize() else { return false; };
-                let local_origin = frame.to_local(origin);
-                let local_direction = frame.world_to_source.transform_vector3(direction);
-                let scale = local_direction.length();
-                ground.ray_surface_with_kind(local_origin, local_direction / scale, 1_000_000.0 * scale)
-                    .is_some_and(|(surface, _, volume)| volume && frame.to_world(surface).distance(point) < 0.05)
-            }
-            Self::Mesh(..) => self.ray_surface(origin, direction, 1_000_000.0)
-                .is_some_and(|(surface, _)| surface.distance(point) < 0.05),
-        }
-    }
-    /// 字段投射也使用真实三维面与逆转置法线；调用方在worker中执行密集射线。
-    pub fn ray_surface(&self, origin: Vec3, direction: Vec3, maximum: f32) -> Option<(Vec3,Vec3)> {
-        let direction = direction.try_normalize()?;
-        match self {
-            Self::Mesh(collider, frame) => {
-                let query = super::terrain_topology::TerrainMeshQuery::new(collider.clone(), frame.source_to_world).ok()?;
-                query.ray_normal(origin, direction, maximum).map(|(distance,normal)| (origin+direction*distance,normal))
-            }
-            Self::Clipmap(ground, frame) => {
-                let local_direction = frame.world_to_source.transform_vector3(direction);
-                let scale = local_direction.length();
-                let (point,normal) = ground.ray_surface(frame.to_local(origin), local_direction/scale, maximum*scale)?;
-                Some((frame.to_world(point), frame.world_to_source.transpose().transform_vector3(normal).try_normalize()?))
-            }
-        }
-    }
-    /// 垂直承托只接受朝上的真实面；对象缩放时法线按逆转置矩阵换回世界。
-    pub fn support_below(&self, origin: Vec3, distance: f32) -> Option<Vec3> {
-        match self.support_below_status(origin, distance) { super::clipmap::ClipmapGroundHit::Hit(point) => Some(point), _ => None }
-    }
-    pub fn support_below_status(&self, origin: Vec3, distance: f32) -> super::clipmap::ClipmapGroundHit {
-        use super::clipmap::ClipmapGroundHit;
-        match self {
-            Self::Clipmap(ground, frame) => {
-                if !source_up_is_world_up(*frame) {
-                    return ground.support_below_in_frame(origin, distance, *frame);
-                }
-                let local = frame.to_local(origin);
-                let scale = frame.world_to_source.transform_vector3(Vec3::NEG_Y).length();
-                match ground.sample_support_below(local, distance * scale) {
-                    ClipmapGroundHit::Hit(point) => ClipmapGroundHit::Hit(frame.to_world(point)),
-                    status => status,
-                }
-            }
-            Self::Mesh(collider, frame) => {
-                let Ok(query) = super::terrain_topology::TerrainMeshQuery::new(collider.clone(), frame.source_to_world) else { return ClipmapGroundHit::Failed; };
-                match query.ray_normal(origin,Vec3::NEG_Y,distance) {
-                    Some((distance,normal)) if normal.y > 0.05 => ClipmapGroundHit::Hit(origin + Vec3::NEG_Y*distance),
-                    _ => ClipmapGroundHit::Miss,
-                }
-            }
-        }
-    }
-    /// 【功能设计】网格吸附沿实际对象的原承托层移动；输入与返回均为世界坐标。
-    /// 只在调用方唯一后台查询槽执行，共享原BVH并仅收集XZ线段穿越的真实三角面。
-    pub fn sample_support_along_surface(&self, point: Vec3, target_xz: Vec2) -> super::clipmap::ClipmapGroundHit {
-        use super::clipmap::ClipmapGroundHit;
-        if !point.is_finite() || !target_xz.is_finite() {
-            return ClipmapGroundHit::Failed;
-        }
-        match self {
-            Self::Mesh(collider, frame) => {
-                let Ok(query) = super::terrain_topology::TerrainMeshQuery::new(collider.clone(), frame.source_to_world) else {
-                    return ClipmapGroundHit::Failed;
-                };
-                let mut triangles = Vec::new();
-                query.append_surface_triangles(point.xz(), target_xz, &mut triangles);
-                feathrise_terrain::follow_terrain_surface(point, target_xz, triangles)
-                    .map_or(ClipmapGroundHit::Miss, ClipmapGroundHit::Hit)
-            }
-            Self::Clipmap(ground, frame) => {
-                if !source_up_is_world_up(*frame) {
-                    return ground.support_along_surface_in_frame(point, target_xz, *frame);
-                }
-                // 水平对象沿用源XZ快路径；倾斜对象必须在完整世界三角面上找目标高度。
-                let local = frame.to_local(point);
-                let local_target = frame.to_local(Vec3::new(target_xz.x, point.y, target_xz.y));
-                match ground.sample_support_along_surface(local, local_target.xz()) {
-                    ClipmapGroundHit::Hit(hit) => ClipmapGroundHit::Hit(frame.to_world(hit)),
-                    status => status,
-                }
-            }
-        }
-    }
-    /// 真实三角范围只供后台索引构建；不按源码初始高度截断洞底或边界体素盖印。
-    pub fn mesh_bounds(&self) -> Option<(Vec3, Vec3)> {
-        match self {
-            Self::Mesh(shape,frame) => super::terrain_topology::TerrainMeshQuery::new(shape.clone(),frame.source_to_world).ok().map(|query|query.bounds()),
-            Self::Clipmap(ground,frame) => ground.surface_bounds().map(|(min,max)| {
-                let center=frame.to_world((min+max)*0.5); let half=(max-min)*0.5;
-                let matrix=frame.source_to_world; let world_half=matrix.transform_vector3(Vec3::X).abs()*half.x
-                    +matrix.transform_vector3(Vec3::Y).abs()*half.y+matrix.transform_vector3(Vec3::Z).abs()*half.z;
-                (center-world_half,center+world_half)
-            }),
-        }
-    }
-    pub fn ray(&self, origin: Vec3, direction: Vec3) -> Option<Vec3> {
-        match self.ray_status(origin, direction) {
-            super::clipmap::ClipmapGroundHit::Hit(point) => Some(point),
-            _ => None,
-        }
-    }
-
-    /// 悬停可以忽略缺页，正式落笔必须知道上层是否已完成。同一次世界射线保留完整四态。
-    pub fn ray_status(&self, origin: Vec3, direction: Vec3) -> super::clipmap::ClipmapGroundHit {
-        use super::clipmap::ClipmapGroundHit;
-        if !origin.is_finite() { return ClipmapGroundHit::Failed; }
-        let Some(direction) = direction.try_normalize() else { return ClipmapGroundHit::Failed; };
-        match self {
-            Self::Clipmap(ground, frame) => {
-                let Some(local) = frame.world_to_source.transform_vector3(direction).try_normalize() else {
-                    return ClipmapGroundHit::Failed;
-                };
-                match ground.ray_intersection(frame.to_local(origin), local) {
-                    ClipmapGroundHit::Hit(point) => ClipmapGroundHit::Hit(frame.to_world(point)),
-                    status => status,
-                }
-            }
-            // 无效变换不能作为空命中放行后层。距离与法线仍共用同一真实三角面查询。
-            Self::Mesh(collider, frame) => {
-                let Ok(query) = super::terrain_topology::TerrainMeshQuery::new(collider.clone(), frame.source_to_world)
-                    else { return ClipmapGroundHit::Failed; };
-                query.ray(origin, direction, 1_000_000.0).map_or(ClipmapGroundHit::Miss,
-                    |distance| ClipmapGroundHit::Hit(origin + direction * distance))
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-#[path = "terrain_surface_kind_tests.rs"]
-mod surface_kind_tests;
-
-fn source_up_is_world_up(frame: SceneSourceFrame) -> bool {
-    frame.source_to_world.transform_vector3(Vec3::Y).try_normalize()
-        .is_some_and(|up| up.distance_squared(Vec3::Y) < 1.0e-12)
-}
-
 #[derive(SystemParam)]
-pub struct TerrainObjectQueries<'w, 's> {
+pub struct TerrainQuerySources<'w, 's> {
     residency: Option<Res<'w, SceneResidencyActivity>>,
     runtime: Option<Res<'w, super::instances::SubsceneRuntime>>,
     lookup: Option<Res<'w, super::instances::TerrainInstanceLookup>>,
@@ -244,28 +98,28 @@ impl SurfaceRef<'_> {
     }
 
     fn freeze(self, entity: Entity, instance: Option<&SubsceneInstance>, frame: SceneSourceFrame)
-        -> (TerrainObjectRaySnapshot, TerrainSurfaceVersion) {
+        -> (TerrainQueryGeometry, TerrainSurfaceVersion) {
         let content = self.content(entity, instance, frame);
         let (snapshot, query) = match self {
             Self::Clipmap(ground) => (
-                TerrainObjectRaySnapshot::Clipmap(ground.clone(), frame),
+                TerrainQueryGeometry::Clipmap(ground.clone(), frame),
                 Some((ground.revision, ground.missing_pages, ground.authoritative_page_revision())),
             ),
-            Self::Mesh(collider, ..) => (TerrainObjectRaySnapshot::Mesh(collider.clone(), frame), None),
+            Self::Mesh(collider, ..) => (TerrainQueryGeometry::Mesh(collider.clone(), frame), None),
         };
         (snapshot, TerrainSurfaceVersion { content, query })
     }
 }
 
 /// 查询由 driver 在每个已推进的地形席位结束时调用，复用与正式捕获相同的表面选择。
-pub(super) fn context_surface(In(entity): In<Entity>, queries: TerrainObjectQueries) -> Option<TerrainSurfaceContent> {
+pub(super) fn context_surface(In(entity): In<Entity>, queries: TerrainQuerySources) -> Option<TerrainSurfaceContent> {
     let (instance, object, frame) = queries.definitions.get(entity).ok()?;
     if !object.definition.enabled || instance.path.terrain_id.as_ref() != Some(&object.definition.id)
         || instance.path.root_scene_id != instance.source_scene_id { return None; }
     Some(queries.surface(entity, &instance.source_scene_id)?.content(entity, Some(instance), *frame))
 }
 
-impl TerrainObjectQueries<'_, '_> {
+impl TerrainQuerySources<'_, '_> {
     /// 无实例域的独立 World 可以没有批次；已有运行域必须同时通过正式地址和活动门。
     pub fn ground_epoch(&self, owner: &SceneId) -> Option<TerrainGroundEpoch> {
         if self.residency.as_ref().is_some_and(|activity| activity.switching) { return None; }
@@ -428,10 +282,7 @@ impl TerrainObjectQueries<'_, '_> {
         if let Some(after) = after { sources.range((Excluded(after), Unbounded)).next().map(|(entity, _)| *entity) }
         else { sources.keys().next().copied() }
     }
-    pub fn snapshot(&self, entity: Entity, owner: &SceneId) -> Option<(TerrainId, TerrainObjectRaySnapshot)> {
-        self.snapshot_versioned(entity, owner).map(|(object, snapshot, _)| (object.id.clone(), snapshot))
-    }
-    pub fn snapshot_versioned(&self, entity: Entity, owner: &SceneId) -> Option<(std::sync::Arc<feathrise_scene_content::SceneTerrainObject>, TerrainObjectRaySnapshot, TerrainSurfaceVersion)> {
+    pub fn capture_versioned(&self, entity: Entity, owner: &SceneId) -> Option<(std::sync::Arc<feathrise_scene_content::SceneTerrainObject>, TerrainQueryGeometry, TerrainSurfaceVersion)> {
         let (instance, object, frame) = self.parent_terrain(entity, owner)?;
         let (snapshot, version) = self.surface(entity, owner)?.freeze(entity, Some(instance), frame);
         Some((object.definition.clone(), snapshot, version))
@@ -446,15 +297,12 @@ impl TerrainObjectQueries<'_, '_> {
         self.active_terrain(entity, owner, &instance.path).ok()
     }
     /// 通过完整地址读取种植表面，兄弟子场景不能以相同 TerrainId 借用彼此的变换。
-    pub fn paint_surface_snapshot(&self, path: &feathrise_scene_content::SceneInstancePath) -> Option<crate::paint_surface::PaintSurfaceSnapshot> {
+    pub fn capture_paint_surface(&self, path: &feathrise_scene_content::SceneInstancePath)
+        -> Option<(TerrainQueryGeometry, TerrainSurfaceVersion)> {
         let entity = self.runtime.as_ref()?.active_entity(path)?;
         let (instance, _, _) = self.definitions.get(entity).ok()?;
         let (_, _, frame) = self.active_terrain(entity, &instance.source_scene_id, path).ok()?;
-        let (geometry, version) = self.surface(entity, &instance.source_scene_id)?.freeze(entity, Some(instance), frame);
-        Some(crate::paint_surface::PaintSurfaceSnapshot {
-            instance_path: path.clone(), geometry_revision: version.geometry_revision(),
-            geometry,
-        })
+        Some(self.surface(entity, &instance.source_scene_id)?.freeze(entity, Some(instance), frame))
     }
     fn surface(&self, entity: Entity, owner: &SceneId) -> Option<SurfaceRef<'_>> {
         if let Some(snapshot) = self.ground.as_ref()
@@ -479,4 +327,60 @@ impl TerrainObjectQueries<'_, '_> {
         let revision = u64::from(collider.last_changed().get());
         Some(SurfaceRef::Mesh(collider.into_inner(), entity, revision))
     }
+}
+
+#[cfg(any(test, feature = "runtime_test_support"))]
+pub(super) fn test_definition(id: TerrainId, pose: feathrise_scene_content::TerrainObjectTransform)
+    -> std::sync::Arc<feathrise_scene_content::SceneTerrainObject> {
+    use feathrise_scene_content::{SceneTerrainObject, SceneTerrainDescriptor, SceneTerrainKind};
+    use std::sync::Arc;
+    Arc::new(SceneTerrainObject {clipmap_stitches: Default::default(),mesh_lod: None,id, display_name:"实例绑定回归".into(), enabled:true, transform:pose,
+        world_min:[-4.;2],world_max:[4.;2],terrain:SceneTerrainDescriptor {resolved_stitches: Default::default(),kind:SceneTerrainKind::Gltf,
+            glb_path:"gltf/test.glb".into(),resolution:[2;2],..SceneTerrainDescriptor::empty()},
+        voxel:None,surface_path:None,vegetation_path:None,water_path:None,puddles:None})
+}
+
+#[cfg(feature = "runtime_test_support")]
+pub fn paint_query_fixture() -> (World, SceneId) {
+    use std::{collections::BTreeMap, sync::Arc};
+    use super::instances::SubsceneRuntime;
+    use feathrise_scene_content::{SceneInstancePath, SceneTerrainKind};
+    use super::{clipmap::test_ground_snapshot,
+        resources::DynamicSceneRuntimeState};
+    let mut world = World::new();
+    let owner = SceneId::parse("MAP-paint-without-physics").unwrap();
+    let batch = world.spawn(SubsceneActive).id();
+    let mut addresses = BTreeMap::new();
+    let mut grounds = InstanceResourceTable::<DynamicClipmapGroundSurface>::default();
+    let mut voxels = InstanceResourceTable::<VoxelObjectRuntime>::default();
+    let mut scenes = InstanceResourceTable::<DynamicSceneRuntimeState>::default();
+    for kind in [SceneTerrainKind::SparseClipmap, SceneTerrainKind::Voxel] {
+        let id = TerrainId::parse(if kind == SceneTerrainKind::SparseClipmap { "height" } else { "volume" }).unwrap();
+        let mut object = (*test_definition(id.clone(), Default::default())).clone();
+        object.terrain.kind = kind;
+        let path = SceneInstancePath::root(owner.clone()).terrain(id.clone());
+        let entity = world.spawn((SubsceneInstance { path: path.clone(), source_scene_id: owner.clone(), generation: 1, batch },
+            TerrainObjectInstance { definition: Arc::new(object) }, SceneSourceFrame::default())).id();
+        addresses.insert(path.clone(), entity);
+        scenes.values.insert(entity, DynamicSceneRuntimeState { active_scene_id: Some(owner.clone()), collision_ready: false, ..default() });
+        if kind == SceneTerrainKind::SparseClipmap {
+            let mut snapshot = test_ground_snapshot(); snapshot.scene_id = owner.clone();
+            let mut ground = DynamicClipmapGroundSurface::default(); ground.snapshot = Some(snapshot);
+            grounds.values.insert(entity, ground);
+        } else {
+            let mut runtime = VoxelObjectRuntime::default();
+            runtime.active = Some(world.spawn_empty().id());
+            // 与体素显示面共用三角绕序。盒体射线可命中顶面，但特征法线不代表地形承托方向。
+            runtime.display_query = Some(Collider::try_trimesh_with_config(
+                vec![Vec3::new(-2., 1., -2.), Vec3::new(0., 1., 2.), Vec3::new(2., 1., -2.)],
+                vec![[0, 1, 2]],
+                avian3d::prelude::TrimeshFlags::FIX_INTERNAL_EDGES,
+            ).unwrap());
+            voxels.values.insert(entity, runtime);
+        }
+    }
+    world.insert_resource(SubsceneRuntime::test_active(batch, addresses));
+    world.insert_resource(grounds); world.insert_resource(voxels); world.insert_resource(scenes);
+    assert_eq!(world.query::<&Collider>().iter(&world).count(), 0, "只读几何不安装物理组件");
+    (world, owner)
 }

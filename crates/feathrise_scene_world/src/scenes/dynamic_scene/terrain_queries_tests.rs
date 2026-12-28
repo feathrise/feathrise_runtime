@@ -1,86 +1,11 @@
-//! 射线保留真实世界距离；绑定查询在Runtime暂时移出时仍按本批次隔离，并拒绝陈旧地址。
-use super::terrain_queries::TerrainObjectRaySnapshot;
+//! 现场表面资格和版本复核，组合射线另在查询库验证。
 use bevy::prelude::*;
-use avian3d::prelude::Collider;
 use feathrise_scene_core::residency::SceneSourceFrame;
-#[test]
-fn scaled_mesh_ray_keeps_world_distance_and_source_yaw() {
-    let pose = Transform::from_translation(Vec3::new(10.,7.,-4.))
-        .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)).with_scale(Vec3::new(2.,3.,4.));
-    let query = TerrainObjectRaySnapshot::Mesh(Collider::cuboid(2.,2.,2.), SceneSourceFrame::from_transform(pose));
-    let point = query.ray(Vec3::new(10.,30.,-4.), Vec3::NEG_Y).unwrap();
-    assert!((point - Vec3::new(10.,10.,-4.)).length() < 0.001);
-    let side = query.ray(Vec3::new(30.,7.,-4.), Vec3::NEG_X).unwrap();
-    assert!((side.x - 14.).abs() < 0.001);
-}
-
-#[test]
-fn mesh_ray_distinguishes_invalid_pose_and_ray_from_a_true_miss() {
-    use super::clipmap::ClipmapGroundHit;
-    let shape = Collider::cuboid(2., 2., 2.);
-    let valid = TerrainObjectRaySnapshot::Mesh(shape.clone(), SceneSourceFrame::default());
-    let origin = Vec3::Y * 3.;
-    assert_eq!(valid.ray_status(origin, Vec3::NEG_Y * 4.), ClipmapGroundHit::Hit(Vec3::Y));
-    assert_eq!(valid.ray_status(origin, Vec3::Y), ClipmapGroundHit::Miss);
-    assert_eq!(valid.ray_status(origin, Vec3::ZERO), ClipmapGroundHit::Failed);
-    let invalid = TerrainObjectRaySnapshot::Mesh(shape, SceneSourceFrame { source_to_world: Mat4::NAN, ..default() });
-    assert_eq!(invalid.ray_status(origin, Vec3::NEG_Y), ClipmapGroundHit::Failed);
-}
-
-#[test]
-fn object_surface_snap_preserves_layers_under_translation_rotation_and_nonuniform_scale() {
-    use super::{clipmap::{ClipmapGroundHit, test_ground_snapshot}, terrain_topology::TerrainMeshQuery};
-    let frame = SceneSourceFrame::from_transform(Transform::from_translation(Vec3::new(22.0, -4.0, 12.0))
-        .with_rotation(Quat::from_rotation_y(0.6)).with_scale(Vec3::new(2.0, 3.0, 0.5)));
-    let mut vertices = Vec::new();
-    let mut triangles = Vec::new();
-    for offset in [0.0, 0.25] {
-        let base = vertices.len() as u32;
-        vertices.extend([Vec3::new(0.0, offset, 0.0), Vec3::new(0.0, offset, 2.0),
-            Vec3::new(2.0, 2.0 + offset, 2.0), Vec3::new(2.0, 2.0 + offset, 0.0)]);
-        triangles.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
-    }
-    let collider = Collider::trimesh(vertices, triangles);
-    let mut ground = test_ground_snapshot();
-    ground.terrain_meshes = Arc::from([TerrainMeshQuery::new(collider.clone(), Mat4::IDENTITY).unwrap()]);
-    let queries = [TerrainObjectRaySnapshot::Mesh(collider, frame), TerrainObjectRaySnapshot::Clipmap(ground, frame)];
-    for query in queries {
-        for offset in [0.0, 0.25] {
-            for (from, to) in [(0.2, 1.5), (1.5, 0.2)] {
-                let start = frame.to_world(Vec3::new(from, from + offset, 1.0));
-                let expected = frame.to_world(Vec3::new(to, to + offset, 1.0));
-                let ClipmapGroundHit::Hit(actual) = query.sample_support_along_surface(start, expected.xz()) else {
-                    panic!("实际对象的连续坡面应保持原承托层");
-                };
-                assert!(actual.distance(expected) < 0.0001, "实际 {actual:?}，预期 {expected:?}");
-            }
-        } // 平移、绕Y旋转及非均匀缩放后，世界上下坡超过0.5米仍不能改选相邻层。
-        let start = frame.to_world(Vec3::new(1.8, 1.8, 1.0));
-        let outside = frame.to_world(Vec3::new(3.0, 3.0, 1.0));
-        assert_eq!(query.sample_support_along_surface(start, outside.xz()), ClipmapGroundHit::Miss);
-    }
-    // 纯基础Clipmap也必须按源坐标取得同代作者面；显示或基础页缺失均保持等待。
-    let mut ground = test_ground_snapshot();
-    let ClipmapGroundHit::Hit(start) = ground.sample_authoritative_surface(Vec2::new(20.0, 20.0)) else { panic!("作者页夹具应就绪"); };
-    let ClipmapGroundHit::Hit(target) = ground.sample_authoritative_surface(Vec2::new(30.0, 25.0)) else { panic!("作者页夹具应就绪"); };
-    let start = frame.to_world(start);
-    let target = frame.to_world(target);
-    let query = TerrainObjectRaySnapshot::Clipmap(ground.clone(), frame);
-    let ClipmapGroundHit::Hit(actual) = query.sample_support_along_surface(start, target.xz()) else { panic!("纯基础高度应保留源坐标桥"); };
-    assert!(actual.distance(target) < 0.0001);
-    ground.missing_pages[0] = UVec4::new(1, 0, 0, 0);
-    let query = TerrainObjectRaySnapshot::Clipmap(ground.clone(), frame);
-    assert_eq!(query.sample_support_along_surface(start, target.xz()), ClipmapGroundHit::WaitingForHeight);
-    ground.ready = false;
-    let query = TerrainObjectRaySnapshot::Clipmap(ground, frame);
-    assert_eq!(query.sample_support_along_surface(start, target.xz()), ClipmapGroundHit::WaitingForHeight);
-}
-
-use super::{terrain_queries::TerrainObjectQueries, instances::{SubsceneActive, SubsceneInstance,
+use super::terrain_queries::test_definition as definition;
+use super::{terrain_queries::TerrainQuerySources, instances::{SubsceneActive, SubsceneInstance,
     SubsceneRuntime, TerrainInstanceLookup, TerrainObjectInstance, register_lookup, remove_lookup, remove_empty_lookup, seal_lookup}};
 use bevy::ecs::system::RunSystemOnce;
-use feathrise_scene_content::{SceneId, SceneInstancePath, SceneTerrainBinding, SceneTerrainDescriptor, SceneTerrainKind,
-    SceneTerrainObject, TerrainId, TerrainObjectTransform};
+use feathrise_scene_content::{SceneId, SceneInstancePath, SceneTerrainBinding, SceneTerrainKind, TerrainId, TerrainObjectTransform};
 use std::{collections::BTreeMap, sync::Arc};
 
 #[test]
@@ -105,14 +30,14 @@ fn legacy_clipmap_root_source_remains_available_before_a_primary_instance_exists
         sparse_height_path: Some("scenes/MAP-claim-primary/height_tiles.scene_height_manifest.json".into()), ..default() });
     // 认领只改变作者身份，未新增正式批次；对象地址查询应缺席，原root仍有真实几何。
     let map = owner.clone();
-    assert!(world.run_system_once(move |queries: TerrainObjectQueries| queries.render_mesh(&map, &TerrainId::legacy())).unwrap().is_none());
+    assert!(world.run_system_once(move |queries: TerrainQuerySources| queries.render_mesh(&map, &TerrainId::legacy())).unwrap().is_none());
     let map = owner.clone();
-    let (actual, matrix, kind) = world.run_system_once(move |queries: TerrainObjectQueries| queries.root_render_mesh(&map)).unwrap().unwrap();
+    let (actual, matrix, kind) = world.run_system_once(move |queries: TerrainQuerySources| queries.root_render_mesh(&map)).unwrap().unwrap();
     assert_eq!(actual, mesh);
     assert_eq!(matrix, local.to_matrix());
     assert_eq!(kind, SceneTerrainKind::SparseClipmap);
     world.resource_mut::<DynamicSceneRuntimeState>().active_scene_id = Some(SceneId::parse("MAP-other").unwrap());
-    assert!(world.run_system_once(move |queries: TerrainObjectQueries| queries.root_render_mesh(&owner)).unwrap().is_none());
+    assert!(world.run_system_once(move |queries: TerrainQuerySources| queries.root_render_mesh(&owner)).unwrap().is_none());
 }
 
 #[test]
@@ -163,7 +88,7 @@ fn surface_render_lookup_selects_one_of_two_clipmap_objects_and_applies_pose_onc
     world.insert_resource(clipmaps);
     for (id, _, _, mesh, matrix) in &expected {
         let map = owner.clone(); let id = id.clone();
-        let (actual_mesh, actual, kind) = world.run_system_once(move |queries: TerrainObjectQueries|
+        let (actual_mesh, actual, kind) = world.run_system_once(move |queries: TerrainQuerySources|
             queries.render_mesh(&map, &id)).unwrap().unwrap();
         assert_eq!(&actual_mesh, mesh, "多对象必须按稳定路径返回对应几何句柄");
         assert_eq!(kind, SceneTerrainKind::SparseClipmap);
@@ -173,63 +98,10 @@ fn surface_render_lookup_selects_one_of_two_clipmap_objects_and_applies_pose_onc
     let entity = expected[0].1;
     world.resource_mut::<InstanceResourceTable<DynamicSceneRuntimeState>>().values.get_mut(&entity).unwrap().root = Some(batch);
     let map = owner.clone(); let id = expected[0].0.clone();
-    assert!(world.run_system_once(move |queries: TerrainObjectQueries| queries.render_mesh(&map, &id)).unwrap().is_none());
+    assert!(world.run_system_once(move |queries: TerrainQuerySources| queries.render_mesh(&map, &id)).unwrap().is_none());
     world.entity_mut(batch).remove::<SubsceneActive>();
     let id = expected[1].0.clone();
-    assert!(world.run_system_once(move |queries: TerrainObjectQueries| queries.render_mesh(&owner, &id)).unwrap().is_none());
-}
-
-fn definition(id: TerrainId, pose: TerrainObjectTransform) -> Arc<SceneTerrainObject> {
-    Arc::new(SceneTerrainObject {clipmap_stitches: Default::default(),mesh_lod: None,id, display_name:"实例绑定回归".into(), enabled:true, transform:pose,
-        world_min:[-4.;2],world_max:[4.;2],terrain:SceneTerrainDescriptor {resolved_stitches: Default::default(),kind:SceneTerrainKind::Gltf,
-            glb_path:"gltf/test.glb".into(),resolution:[2;2],..SceneTerrainDescriptor::empty()},
-        voxel:None,surface_path:None,vegetation_path:None,water_path:None,puddles:None})
-}
-
-#[test]
-fn clipmap_and_voxel_paint_queries_remain_available_without_physics_colliders() {
-    use feathrise_scene_core::residency::InstanceResourceTable;
-    use super::{clipmap::{DynamicClipmapGroundSurface, test_ground_snapshot},
-        resources::DynamicSceneRuntimeState, voxel_objects::VoxelObjectRuntime};
-    let mut world = World::new();
-    let owner = SceneId::parse("MAP-paint-without-physics").unwrap();
-    let batch = world.spawn(SubsceneActive).id();
-    let mut addresses = BTreeMap::new();
-    let mut grounds = InstanceResourceTable::<DynamicClipmapGroundSurface>::default();
-    let mut voxels = InstanceResourceTable::<VoxelObjectRuntime>::default();
-    let mut scenes = InstanceResourceTable::<DynamicSceneRuntimeState>::default();
-    for kind in [SceneTerrainKind::SparseClipmap, SceneTerrainKind::Voxel] {
-        let id = TerrainId::parse(if kind == SceneTerrainKind::SparseClipmap { "height" } else { "volume" }).unwrap();
-        let mut object = (*definition(id.clone(), Default::default())).clone();
-        object.terrain.kind = kind;
-        let path = SceneInstancePath::root(owner.clone()).terrain(id.clone());
-        let entity = world.spawn((SubsceneInstance { path: path.clone(), source_scene_id: owner.clone(), generation: 1, batch },
-            TerrainObjectInstance { definition: Arc::new(object) }, SceneSourceFrame::default())).id();
-        addresses.insert(path.clone(), entity);
-        scenes.values.insert(entity, DynamicSceneRuntimeState { active_scene_id: Some(owner.clone()), collision_ready: false, ..default() });
-        if kind == SceneTerrainKind::SparseClipmap {
-            let mut snapshot = test_ground_snapshot(); snapshot.scene_id = owner.clone();
-            let mut ground = DynamicClipmapGroundSurface::default(); ground.snapshot = Some(snapshot);
-            grounds.values.insert(entity, ground);
-        } else {
-            let mut runtime = VoxelObjectRuntime::default();
-            runtime.active = Some(world.spawn_empty().id());
-            runtime.display_query = Some(Collider::cuboid(4., 2., 4.));
-            voxels.values.insert(entity, runtime);
-        }
-    }
-    world.insert_resource(SubsceneRuntime::test_active(batch, addresses));
-    world.insert_resource(grounds); world.insert_resource(voxels); world.insert_resource(scenes);
-    assert_eq!(world.query::<&Collider>().iter(&world).count(), 0, "只读几何不安装物理组件");
-    for (name, origin) in [("height", Vec3::new(20., 100., 20.)), ("volume", Vec3::new(0., 100., 0.))] {
-        let scene = owner.clone(); let id = TerrainId::parse(name).unwrap();
-        let path = SceneInstancePath::root(scene.clone()).terrain(id.clone());
-        let snapshot = world.run_system_once(move |queries: TerrainObjectQueries| {
-            assert!(!queries.collision_is_ready(&scene, &id));
-            queries.paint_surface_snapshot(&path)
-        }).unwrap().expect("关闭物理不撤销种植表面资格");
-        assert!(snapshot.ray_surface(origin, Vec3::NEG_Y, 200.).is_some());
-    }
+    assert!(world.run_system_once(move |queries: TerrainQuerySources| queries.render_mesh(&owner, &id)).unwrap().is_none());
 }
 
 fn terrain(world: &mut World, owner: &SceneId, batch: Entity, path: &SceneInstancePath,
@@ -244,7 +116,7 @@ fn terrain(world: &mut World, owner: &SceneId, batch: Entity, path: &SceneInstan
 fn resolve(world: &mut World, owner: &SceneId, scope: Option<Entity>, binding: &SceneTerrainBinding)
     -> Result<TerrainObjectTransform,String> {
     let owner = owner.clone();let binding = binding.clone();
-    world.run_system_once(move |query:TerrainObjectQueries|query.binding_pose(&owner,scope,&binding)).unwrap()
+    world.run_system_once(move |query:TerrainQuerySources|query.binding_pose(&owner,scope,&binding)).unwrap()
 }
 
 struct BindingFixture {
@@ -306,7 +178,7 @@ fn active_terrain_parent_lookup_rejects_retired_missing_or_mismatched_instances(
         let id = fixture.binding.terrain_id.clone();
         let query_owner = owner.clone();
         let query_id = id.clone();
-        let entity = fixture.world.run_system_once(move |queries: TerrainObjectQueries|
+        let entity = fixture.world.run_system_once(move |queries: TerrainQuerySources|
             queries.instance(&query_owner, &query_id)).unwrap().unwrap();
         let mut surfaces = feathrise_scene_core::residency::InstanceResourceTable::<super::clipmap::DynamicClipmapGroundSurface>::default();
         let mut snapshot = super::clipmap::test_ground_snapshot();
@@ -314,8 +186,8 @@ fn active_terrain_parent_lookup_rejects_retired_missing_or_mismatched_instances(
         surfaces.values.entry(entity).or_default().snapshot = Some(snapshot);
         fixture.world.insert_resource(surfaces);
         let scene = owner.clone();
-        let version = fixture.world.run_system_once(move |queries: TerrainObjectQueries|
-            queries.snapshot_versioned(entity, &scene).unwrap().2).unwrap();
+        let version = fixture.world.run_system_once(move |queries: TerrainQuerySources|
+            queries.capture_versioned(entity, &scene).unwrap().2).unwrap();
         match changed {
             0 => { fixture.world.entity_mut(entity).despawn(); }
             1 => { fixture.world.entity_mut(entity).remove::<TerrainObjectInstance>(); }
@@ -343,7 +215,7 @@ fn active_terrain_parent_lookup_rejects_retired_missing_or_mismatched_instances(
         let error = resolve(&mut fixture.world, &owner, None, &fixture.binding).unwrap_err();
         // 摆放规划只会重试“仍在加载”。已采用行损坏或禁用时必须走失效回执。
         assert_eq!(error.contains("仍在加载"), changed == 2, "场景 {changed} 错误分类不符：{error}");
-        fixture.world.run_system_once(move |queries: TerrainObjectQueries| {
+        fixture.world.run_system_once(move |queries: TerrainQuerySources| {
             assert!(queries.instance(&owner, &id).is_none(), "失效场景 {changed} 不能返回旧父实体");
             assert!(!queries.is_surface_current(&owner, &version));
         }).unwrap();

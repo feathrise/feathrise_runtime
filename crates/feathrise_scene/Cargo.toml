@@ -9,11 +9,12 @@ repository = "https://github.com/feathrise/feathrise_runtime"
 
 [features]
 default = []
-author_view = ["feathrise_scene_world/author_view"]
-test_panel = ["feathrise_scene_world/test_panel"]
+author_view = ["feathrise_scene_world/author_view", "feathrise_scene_queries/author_view"]
+test_panel = ["feathrise_scene_world/test_panel", "feathrise_scene_queries/test_panel"]
 runtime_test_support = ["feathrise_scene_world/runtime_test_support"]
 
 [dependencies]
+feathrise_scene_queries = { workspace = true }
 feathrise_scene_placement = { workspace = true } # 上层一次装配批次规划和碰撞准备。
 bevy = { workspace = true }
 feathrise_scene_world = { workspace = true }

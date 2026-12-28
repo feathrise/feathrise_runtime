@@ -9,6 +9,7 @@ mod tests;
 
 // 旧场景入口与独立角色宿主共用类型身份，插件去重、资产句柄和系统集均跨入口生效。
 pub use feathrise_character::{animation_retarget, character_animation, wearables};
+pub use feathrise_scene_queries::{TerrainObjectQueries, TerrainObjectRaySnapshot, paint_surface};
 pub use feathrise_mesh::{editable_cuboid_mesh, editable_mesh_mesh};
 // 只转出原有接口，世界内部装配和显式生成器入口不随兼容层扩散。
 #[cfg(feature = "runtime_test_support")]
@@ -56,8 +57,8 @@ pub use feathrise_scene_world::{
     StaticMeshLodOriginal, StaticTerrainRaytracingSources, StreamedVolumeResident, SubsceneActive,
     SubsceneInstance, SubsceneRuntimeStatus, TerrainAuthoringApply, TerrainGroundEpoch,
     TerrainMeshUpload, TerrainObjectAuthoringTarget, TerrainObjectClipmapGround,
-    TerrainObjectEditorVisibility, TerrainObjectInstance, TerrainObjectQueries,
-    TerrainObjectRaySnapshot, TerrainObjectResource, TerrainObjectStitchStatus,
+    TerrainObjectEditorVisibility, TerrainObjectInstance,
+    TerrainObjectResource, TerrainObjectStitchStatus,
     TerrainObjectTransformPreview, TerrainPatchColliderFailure, TerrainPatchCollisionRequest,
     TerrainSurfaceVersion, TerrainTopologySystems, TerrainVegetationDrafts,
     TerrainVolumeAuthorPreviewRoot, TerrainVolumePreviewRequest, TerrainVolumePreviewTarget,
@@ -71,7 +72,7 @@ pub use feathrise_scene_world::{
     build_waterfall_water_surface, building_placement_collision, builtin_placement_visual_ready,
     chunk_water_surfaces, clipmap_brush_overlay_evidence, close_resident_scene, components,
     create_water_surface_material, direct_primitive_requires_skinning, gpu_grass_content,
-    mark_resident_document_open, paint_surface, prepare_resident_scene,
+    mark_resident_document_open, prepare_resident_scene,
     register_resident_scene_root, retire_water_cpu, sample_placement_clip,
     sample_scene_placement_clip, set_builtin_collision_layer, set_builtin_placement_batch_enabled,
     set_builtin_placement_batch_enabled_world, set_builtin_placement_collision_enabled,
@@ -125,6 +126,7 @@ impl Plugin for GameScenePlugin {
             feathrise_scene_placement::planning::BatchPlanner,
         >());
         feathrise_scene_placement::collision::install(app);
+        feathrise_scene_queries::install_ground_solver(app);
         registration::install_context(app);
         character_animation::AnimationControllerPlugin::install(app);
         registration::install_domains(app);

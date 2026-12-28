@@ -429,6 +429,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "runtime_test_support")]
 #[path = "native_source_tests.rs"]
-mod native_source_tests;
+pub mod native_source_tests;

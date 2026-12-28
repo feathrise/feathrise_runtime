@@ -37,7 +37,7 @@ pub use instances::TerrainAuthoringApply;
 pub use instances::TerrainVolumeAuthorPreviewRoot;
 mod voxel_objects; // 独立密度源共用正式等值面与接缝简化，显示和碰撞分别选择LOD。
 mod terrain_queries; // 编辑器和玩法通过同一对象身份冻结真实表面查询。
-pub use terrain_queries::{TerrainGroundEpoch, TerrainObjectQueries, TerrainObjectRaySnapshot, TerrainSurfaceVersion};
+pub use terrain_queries::{TerrainGroundEpoch, TerrainQuerySources, TerrainQueryGeometry, TerrainSurfaceVersion};
 pub(crate) use terrain_queries::{PlacementGroundSources, PlacementGroundSurface};
 mod session_crater; // 技能浅坑仅作用于当前场景会话，不写F12作者高度。
 mod sparse_runtime; // 新场景稀疏清单和固定预算 Clipmap 网格的异步采用。
@@ -46,6 +46,8 @@ mod surface; // 数据驱动RGBA地表的白模预热、失败回退与恢复。
 mod systems; // 进入场景、清单热更、白模生成与碰撞就绪。
 pub(crate) use systems::DynamicSceneTerrainRoot; // 水下介质射线识别装在正式根上的完整GLB碰撞。
 mod terrain_derived; // 从唯一GLB地形分帧捕获拓扑并后台派生内存高度、GPU单元纹理和Trimesh。
+#[doc(hidden)]
+pub use terrain_topology::TerrainMeshQuery;
 mod terrain_topology; // 静态三维地形与高度面洞口联合采用。
 mod volume_stream;
 mod glb_objects; // 原始多primitive GLB保留Scene0，只派生复合碰撞。

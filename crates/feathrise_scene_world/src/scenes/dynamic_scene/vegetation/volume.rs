@@ -18,7 +18,7 @@ use super::super::{DynamicClipmapGroundSurface, VolumeSurfaceFields};
 use source::Layer;
 
 /// 跨域回归仍调用正式源构建；只返回固定大小的层摘要，不向外暴露worker内部载体。
-#[cfg(test)]
+#[cfg(feature = "runtime_test_support")]
 pub(in crate::scenes::dynamic_scene) fn native_fields_source_for_test(
     fields: Arc<feathrise_terrain::volume::sparse::paged::VolumeFieldSnapshot>,
     ground: crate::ClipmapGroundSnapshot,

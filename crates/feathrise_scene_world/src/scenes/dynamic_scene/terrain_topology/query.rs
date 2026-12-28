@@ -1,7 +1,7 @@
 //! 真实三维网格的只读后台射线及表面查询，保留完整世界参数。
 use super::*;
 #[derive(Clone)]
-pub(crate) struct TerrainMeshQuery {
+pub struct TerrainMeshQuery {
     pub(super) shape: avian3d::prelude::Collider,
     matrix: Mat4,
     inverse: Mat4,
@@ -12,7 +12,7 @@ impl TerrainMeshQuery {
     pub(crate) fn in_frame(&self, matrix: Mat4) -> Result<Self, String> {
         Self::new(self.shape.clone(), matrix * self.matrix)
     }
-    pub(crate) fn new(shape: avian3d::prelude::Collider, matrix: Mat4) -> Result<Self, String> {
+    pub fn new(shape: avian3d::prelude::Collider, matrix: Mat4) -> Result<Self, String> {
         let inverse = matrix.inverse();
         if !matrix.is_finite() || !inverse.is_finite() {
             return Err("三维地形世界变换无效".into());
@@ -23,13 +23,13 @@ impl TerrainMeshQuery {
             inverse,
         })
     }
-    pub(crate) fn ray(&self, origin: Vec3, direction: Vec3, max: f32) -> Option<f32> {
+    pub fn ray(&self, origin: Vec3, direction: Vec3, max: f32) -> Option<f32> {
         // 原生体素也经from_density_mesh进入Clipmap包装；统一在此复用真实面命中。
         // 薄板实测中Parry仅距离查询会漏掉同一射线的合法面，不能只修外层Mesh分支。
         // ray_normal仍保留未归一化局部方向，因此t继续是原世界射线参数。
         self.ray_normal(origin, direction, max).map(|(distance, _)| distance)
     }
-    pub(crate) fn bounds(&self) -> (Vec3, Vec3) {
+    pub fn bounds(&self) -> (Vec3, Vec3) {
         let bounds = self.shape.shape().compute_local_aabb();
         let mut min = Vec3::splat(f32::INFINITY); let mut max = Vec3::splat(f32::NEG_INFINITY);
         for bits in 0..8 { let point = self.matrix.transform_point3(Vec3::new(
@@ -40,7 +40,7 @@ impl TerrainMeshQuery {
         (min,max)
     }
     /// 三维工具需要完整朝向；逆转置保持非均匀缩放下的世界法线正确。
-    pub(crate) fn ray_normal(
+    pub fn ray_normal(
         &self,
         origin: Vec3,
         direction: Vec3,
@@ -69,7 +69,7 @@ impl TerrainMeshQuery {
         Some((hit.time_of_impact, normal))
     }
     /// 只收集XZ短线段穿过的真实承托三角；必须在调用方的唯一后台查询槽中使用。
-    pub(crate) fn append_surface_triangles(
+    pub fn append_surface_triangles(
         &self,
         start: Vec2,
         end: Vec2,

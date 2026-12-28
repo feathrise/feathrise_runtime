@@ -15,7 +15,7 @@ use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
-pub(crate) enum SourceMeshHeight {
+pub enum SourceMeshHeight {
     FollowTerrain { offset: f32 },
     FixedHeight,
     SnapToGround,
@@ -182,6 +182,9 @@ pub(super) fn scene_with_collision_override() -> WorldAsset {
     });
     WorldAsset::new(world)
 }
+
+#[cfg(test)]
+pub(super) mod grounding_tests;
 
 #[cfg(test)]
 mod tests {

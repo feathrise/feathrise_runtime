@@ -20,6 +20,8 @@ mod resources; // 热更新脏状态、候选事务与公开诊断。
 #[cfg(feature = "runtime_test_support")]
 pub(crate) mod runtime_test_support; // 下游回归只构造真实共享门，不放宽生产候选生命周期入口。
 mod settlement; // World实例与碰撞必须联合就绪后才结算候选。
+pub use source_grounding::{Node as SourceGroundNode, SourceGroundSolver};
+pub use source_mesh_properties::SourceMeshHeight;
 mod source_grounding; // GLB 源节点按各场景各引用的真实地表准备初始姿态。
 pub(crate) use source_grounding::waits_for_source_ground;
 pub(crate) mod source_mesh_properties;

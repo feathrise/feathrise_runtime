@@ -24,7 +24,7 @@ mod query;
 mod resources;
 mod volume;
 mod volume_surface;
-pub(crate) use query::TerrainMeshQuery;
+pub use query::TerrainMeshQuery;
 pub(crate) use resources::TerrainTopologyRuntime;
 pub(crate) use resources::VolumeSurfaceState;
 pub use resources::{

@@ -20,7 +20,7 @@ use feathrise_environment::vegetation::blade::GpuBladeClipmapHeight; // 草根�
 use feathrise_scene_content::{ActiveDynamicScene, SceneId}; // 场景身份必须匹配。
 use std::sync::Arc; // 查询共享最多一个局部页组，不复制整图。 // 唯一显示实体。
 
-#[cfg(test)]
+#[cfg(any(test, feature = "runtime_test_support"))]
 pub(crate) fn test_ground_snapshot() -> ClipmapGroundSnapshot {
     query_fixture::snapshot()
 }
@@ -831,7 +831,8 @@ impl ClipmapGroundSnapshot {
     }
 
     /// 作者载体沿用公共最近面选择，bool只在真正采用三维命中时为true；容差不参与来源判定。
-    pub(crate) fn ray_surface_with_kind(&self, origin: Vec3, direction: Vec3, maximum: f32) -> Option<(Vec3, Vec3, bool)> {
+    #[doc(hidden)]
+    pub fn ray_surface_with_kind(&self, origin: Vec3, direction: Vec3, maximum: f32) -> Option<(Vec3, Vec3, bool)> {
         if !maximum.is_finite() || maximum <= 0.0 { return None; }
         let direction = direction.try_normalize()?;
         let (height, normal) = self.height_ray_surface(origin, direction);

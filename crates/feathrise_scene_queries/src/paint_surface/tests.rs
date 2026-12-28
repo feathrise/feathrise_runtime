@@ -3,7 +3,7 @@ use super::*;
 
 #[test]
 fn clipmap_height_surface_returns_actual_face_normal_and_instance_local_coordinates() {
-    let ground = crate::scenes::dynamic_scene::test_ground_snapshot();
+    let ground = crate::tests::test_ground_snapshot();
     let owner = ground.scene_id.clone();
     let id = feathrise_scene_content::TerrainId::parse("small-height").unwrap();
     let local_origin = Vec3::new(47.25, 50., 31.25);

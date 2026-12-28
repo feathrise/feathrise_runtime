@@ -286,7 +286,7 @@ fn active_batch(state: &ScenePlacementRuntimeState, scene_id: &SceneId) -> Optio
 pub(in crate::shared::placement_data) fn apply_commands(
     mut commands: MessageReader<SceneMotionCommand>,
     owners: MotionOwners,
-    scene: crate::scenes::dynamic_scene::TerrainObjectQueries,
+    scene: crate::scenes::dynamic_scene::TerrainQuerySources,
     subscenes: Query<&crate::SubsceneInstance>,
     editor: Option<Res<EditorInputState>>,
     mut controllers: Query<&mut MotionController>,

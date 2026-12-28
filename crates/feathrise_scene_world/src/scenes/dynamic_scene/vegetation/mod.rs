@@ -23,7 +23,7 @@ mod spawn; // 建立Blade修订根，并把Mesh块分帧排入隐藏父根后一
 mod systems; // 事件驱动加载、非阻塞轮询、热更与窗口跟随。
 mod transactions; // 首载与热更共用失败收口，避免状态分叉。
 mod volume;
-#[cfg(test)]
+#[cfg(feature = "runtime_test_support")]
 pub(in crate::scenes::dynamic_scene) use volume::native_fields_source_for_test;
 pub(super) fn install_volume(app:&mut bevy::prelude::App) {volume::install(app);}
 pub(in crate::scenes::dynamic_scene) fn add_volume_instance_systems(schedule:&mut bevy::prelude::Schedule) {volume::add_instance_systems(schedule);}

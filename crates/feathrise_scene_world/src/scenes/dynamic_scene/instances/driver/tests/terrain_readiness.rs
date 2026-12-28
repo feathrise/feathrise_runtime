@@ -58,7 +58,7 @@ fn active_terrain() -> (App, SceneId, Entity) {
 #[test]
 fn terrain_ground_epoch_rejects_replaced_retired_and_switched_surfaces_but_keeps_page_changes() {
     use crate::scenes::dynamic_scene::{
-        TerrainObjectQueries, clipmap::{DynamicClipmapGroundSurface, test_ground_snapshot},
+        TerrainQuerySources, clipmap::{DynamicClipmapGroundSurface, test_ground_snapshot},
         voxel_objects::VoxelObjectRuntime,
     };
     use bevy::ecs::system::RunSystemOnce;
@@ -68,14 +68,14 @@ fn terrain_ground_epoch_rejects_replaced_retired_and_switched_surfaces_but_keeps
     let world = app.world_mut();
     let capture = |world: &mut World| {
         let id = map.clone();
-        world.run_system_once(move |queries: TerrainObjectQueries| {
-            (queries.ground_epoch(&id), queries.snapshot_versioned(entity, &id).map(|(_, _, version)| version))
+        world.run_system_once(move |queries: TerrainQuerySources| {
+            (queries.ground_epoch(&id), queries.capture_versioned(entity, &id).map(|(_, _, version)| version))
         }).unwrap()
     };
     let current = |world: &mut World, version: &crate::TerrainSurfaceVersion| {
         let id = map.clone();
         let version = version.clone();
-        world.run_system_once(move |queries: TerrainObjectQueries| queries.is_surface_current(&id, &version)).unwrap()
+        world.run_system_once(move |queries: TerrainQuerySources| queries.is_surface_current(&id, &version)).unwrap()
     };
     // 同一活动实体的有效三角面换代，旧任务即使场景和作者修订都没动也不能采用。
     let collider = world.spawn_empty().id();

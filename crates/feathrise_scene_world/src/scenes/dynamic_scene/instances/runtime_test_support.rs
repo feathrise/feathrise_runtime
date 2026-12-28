@@ -123,3 +123,6 @@ pub fn install_active_terrain_instances(
     world.insert_resource(runtime);
     parents
 }
+
+pub use super::super::terrain_queries::paint_query_fixture;
+pub use super::super::voxel_objects::native_source_tests;

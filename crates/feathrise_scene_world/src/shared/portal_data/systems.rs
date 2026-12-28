@@ -376,7 +376,7 @@ pub(crate) fn rebuild_data_driven_portals(
     mut status: InstanceResMut<ScenePortalRuntimeStatus>,
     author_preview: Option<crate::scenes::dynamic_scene::author_sources::TerrainAuthorRes<feathrise_scene_content::SceneAuthorPreview>>,
     mut bindings:ResMut<super::bindings::PortalBindingResolver>,
-    queries:crate::TerrainObjectQueries,
+    queries:crate::TerrainQuerySources,
 ) {
     let (current_scene, frame, root_scene, root_request,graph,terrain_status) = current_scene;
     bindings.poll();

@@ -1,0 +1,25 @@
+# 组合承托与射线只读场景发布的碰撞树和高度快照。
+[package]
+name = "feathrise_scene_queries"
+description = "Read-only terrain ray, support and surface queries"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/feathrise/feathrise_runtime"
+
+[features]
+default = []
+author_view = ["feathrise_scene_world/author_view"]
+test_panel = ["feathrise_scene_world/test_panel", "dep:serde_json"]
+
+[dependencies]
+avian3d = { workspace = true }
+bevy = { workspace = true }
+feathrise_scene_core = { workspace = true }
+feathrise_scene_content = { workspace = true }
+feathrise_scene_world = { workspace = true }
+feathrise_terrain = { workspace = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+feathrise_scene_world = { workspace = true, features = ["runtime_test_support"] }

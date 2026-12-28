@@ -104,7 +104,7 @@ fn sample_density(uv: Vec2, resolution: [u32; 2], values: &[u8]) -> u8 {
     (a * (1. - fraction.y) + b * fraction.y).round() as u8
 }
 /// 工作量随作者格增长的分组、投射与像素打包全部在单个计算任务中完成。
-#[cfg(test)]
+#[cfg(any(test, feature = "runtime_test_support"))]
 pub(super) fn build(
     roots: Vec<(
         Arc<feathrise_terrain::volume::sparse::paged::VolumeFieldSnapshot>,

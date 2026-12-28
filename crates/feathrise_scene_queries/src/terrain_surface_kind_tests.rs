@@ -1,8 +1,7 @@
 //! 作者载体分流验证同次真实最近面；高度面不能因公共法线查询或射线后方洞面而转入三维字段。
 
 use super::*;
-use super::super::{clipmap::test_ground_snapshot, terrain_topology::TerrainMeshQuery};
-use std::sync::Arc;
+use super::tests::test_ground_snapshot;
 
 fn plane(height: f32) -> Collider {
     Collider::trimesh(vec![Vec3::new(20., height, 10.), Vec3::new(24., height, 10.),
@@ -34,7 +33,7 @@ fn a_farther_cave_cannot_change_the_nearest_height_surface_carrier() {
     for separation in [0.01, 0.0005] {
         let mut ground = test_ground_snapshot();
         let height = ground.ray_surface(origin, Vec3::NEG_Y, 100.).unwrap().0.y;
-        ground.terrain_meshes = Arc::from([TerrainMeshQuery::new(plane(height - separation), Mat4::IDENTITY).unwrap()]);
+        ground.set_query_mesh(TerrainMeshQuery::new(plane(height - separation), Mat4::IDENTITY).unwrap());
         let query = TerrainObjectRaySnapshot::Clipmap(ground, SceneSourceFrame::from_transform(Transform::IDENTITY));
         let point = ray_hit(&query, origin);
         assert!((point.y - height).abs() < 0.0001);
@@ -46,7 +45,7 @@ fn a_farther_cave_cannot_change_the_nearest_height_surface_carrier() {
 #[test]
 fn an_actual_closer_cave_keeps_three_dimensional_authoring() {
     let mut ground = test_ground_snapshot();
-    ground.terrain_meshes = Arc::from([TerrainMeshQuery::new(plane(40.), Mat4::IDENTITY).unwrap()]);
+    ground.set_query_mesh(TerrainMeshQuery::new(plane(40.), Mat4::IDENTITY).unwrap());
     let query = TerrainObjectRaySnapshot::Clipmap(ground, SceneSourceFrame::from_transform(Transform::IDENTITY));
     let origin = Vec3::new(22., 50., 12.);
     let point = ray_hit(&query, origin);

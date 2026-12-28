@@ -29,6 +29,7 @@ fn scene_and_character_share_one_controller_in_either_order() {
             feathrise_character::character_animation::AnimationControllerPlugin::install(&mut app);
         }
         app.add_plugins(GameScenePlugin);
+        assert!(app.world().contains_resource::<feathrise_scene_world::SourceGroundSolver>());
         assert!(app.is_plugin_added::<AnimationControllerPlugin>());
         feathrise_character::character_animation::AnimationControllerPlugin::install(&mut app);
         assert_eq!(app.get_added_plugins::<AnimationControllerPlugin>().len(), 1);
@@ -65,6 +66,50 @@ fn standalone_world_uses_original_three_argument_mesh_entry() {
     let child = world.get::<Children>(root).unwrap()[0];
     let mesh = &world.get::<Mesh3d>(child).unwrap().0;
     assert!(world.resource::<Assets<Mesh>>().get(mesh).unwrap().attribute(ATTRIBUTE_AUTHORING_WIRE).is_some());
+}
+
+#[test]
+fn scene_terrain_methods_keep_one_surface_identity_without_a_physics_collider() {
+    use crate::{TerrainObjectQueries as Queries, paint_surface::PaintSurfaceSnapshot};
+    use bevy::ecs::system::RunSystemOnce;
+    use feathrise_scene_content::{SceneInstanceId, SceneInstancePath, SceneTerrainBinding, TerrainId};
+
+    // 直接从原场景入口按类型调用。仅靠自动解引用，方法语法仍能编译，已有函数指针却会失效。
+    let (mut world, scene) = feathrise_scene_world::runtime_test_support::paint_query_fixture();
+    world.run_system_once(move |queries: Queries| {
+        let id = TerrainId::parse("volume").unwrap();
+        let path = SceneInstancePath::root(scene.clone()).terrain(id.clone());
+        let binding = SceneTerrainBinding::capture(id.clone(), default(), default()).unwrap();
+        type Lookup<'w, 's> = fn(&Queries<'w, 's>, &SceneId, &TerrainId) -> Option<Entity>;
+        let lookup: Lookup<'_, '_> = Queries::instance;
+        let entity = lookup(&queries, &scene, &id).unwrap();
+        let (source, object, _) = Queries::instance_source(&queries, &scene, &id).unwrap();
+        assert_eq!((source, &object.id), (entity, &id));
+        assert!(Queries::ground_epoch(&queries, &scene).is_some());
+        assert!(Queries::binding_pose(&queries, &scene, None, &binding).is_ok());
+        let missing = SceneInstanceId::parse("missing").unwrap();
+        assert!(Queries::subscene_instance(&queries, &scene, &missing).is_none());
+        assert!(Queries::next_instance(&queries, None).is_none());
+        assert!(!Queries::collision_is_ready(&queries, &scene, &id));
+        assert!(Queries::render_mesh(&queries, &scene, &id).is_none());
+        assert!(Queries::root_render_mesh(&queries, &scene).is_none());
+
+        let (terrain, ray): (_, TerrainObjectRaySnapshot) = Queries::snapshot(&queries, entity, &scene).unwrap();
+        let (definition, _, version) = Queries::snapshot_versioned(&queries, entity, &scene).unwrap();
+        let paint: PaintSurfaceSnapshot = Queries::paint_surface_snapshot(&queries, &path).unwrap();
+        assert!(Queries::is_surface_current(&queries, &scene, &version));
+        assert_eq!(terrain, definition.id);
+        assert_eq!(paint.instance_path, path);
+        assert_eq!(paint.geometry_revision, version.geometry_revision());
+        let origin = Vec3::Y * 4.;
+        let hit = paint.ray_surface(origin, Vec3::NEG_Y, 10.).unwrap();
+        assert_eq!(ray.ray(origin, Vec3::NEG_Y), Some(hit.position));
+
+        #[cfg(feature = "test_panel")]
+        assert!(Queries::voxel_diagnostic_snapshot(&queries, &scene, &id).is_some());
+        #[cfg(feature = "author_view")]
+        assert!(Queries::height_render_entity(&queries, &scene, &TerrainId::parse("height").unwrap()).is_none());
+    }).unwrap();
 }
 
 #[test]
