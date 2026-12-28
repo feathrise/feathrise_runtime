@@ -38,6 +38,7 @@ fn terrain_candidate(app: &mut App, map: &SceneId, name: &str, revision: u64) ->
 
 fn active_terrain() -> (App, SceneId, Entity) {
     let (mut app, map) = fixture();
+    feathrise_scene_terrain::install(&mut app);
     app.init_asset::<Image>()
         .init_asset::<bevy::shader::Shader>()
         .add_plugins(DynamicScenePlugin)

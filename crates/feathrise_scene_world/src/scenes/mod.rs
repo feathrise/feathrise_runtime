@@ -70,7 +70,7 @@ pub use self::dynamic_scene::{
     SparseClipmapSurfaceMaterial,
     StaticTerrainRaytracingSources,
     StreamedVolumeResident,
-    VolumeSurfaceFields, VolumeDisplayBuild, build_volume_display, volume_lod_signature,
+    VolumeSurfaceFields, VolumeDisplayBuild, volume_lod_signature,
     TerrainTopologySystems,
     TerrainVolumePreviewRequest,
     TerrainVolumePreviewTarget,

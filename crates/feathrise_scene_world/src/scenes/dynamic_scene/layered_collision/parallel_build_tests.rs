@@ -83,6 +83,7 @@ fn parallel_layout_matches_serial_and_reuses_real_arcs() {
             )
             .unwrap(); // 逐块串行基线。
             let actual = block_on(build::prepare_layout_parallel(
+                feathrise_scene_terrain::layered::CHUNK_JOBS,
                 Arc::clone(&current),
                 cache,
                 &pool,
@@ -161,6 +162,7 @@ fn parallel_cook_matches_nonflat_shapes_and_keeps_atomic_errors() {
         let layout = build::prepare_layout(&input).unwrap(); // 同一个目标窗口。
         let stamps = blank_stamps(&layout); // 所有块完整身份。
         let actual = block_on(build::cook_parallel(
+            feathrise_scene_terrain::layered::CHUNK_JOBS,
             Arc::clone(&input),
             layout,
             stamps,
@@ -186,6 +188,7 @@ fn parallel_cook_matches_nonflat_shapes_and_keeps_atomic_errors() {
         let reusable = layout.chunks.keys().copied().collect(); // 全部实际形状复用。
         let count = layout.chunks.len(); // 完整集合规模。
         let unchanged = block_on(build::cook_parallel(
+            feathrise_scene_terrain::layered::CHUNK_JOBS,
             Arc::clone(&input),
             layout,
             BTreeMap::new(),
@@ -200,6 +203,7 @@ fn parallel_cook_matches_nonflat_shapes_and_keeps_atomic_errors() {
         assert_eq!(unchanged.plans.len(), count); // 不能因复用丢失目标块。
         let bad = build::prepare_layout(&input).unwrap(); // 同样的有效几何。
         let failed = block_on(build::cook_parallel(
+            feathrise_scene_terrain::layered::CHUNK_JOBS,
             Arc::clone(&input),
             bad,
             BTreeMap::new(),
@@ -239,6 +243,7 @@ fn parallel_layout_and_cook_microbenchmark() {
         for workers in order {
             // 每个样本都从同一旧缓存开始。
             let layout = block_on(build::prepare_layout_parallel(
+                feathrise_scene_terrain::layered::CHUNK_JOBS,
                 Arc::clone(&current),
                 Some((Arc::clone(&old), Arc::clone(&previous))),
                 &pool,
@@ -262,6 +267,7 @@ fn parallel_layout_and_cook_microbenchmark() {
             let rebuilt = layout.rebuilt_blocks; // 布局真实重建数量。
             let reused = layout.reused_blocks; // 布局真实复用数量。
             let cooked = block_on(build::cook_parallel(
+                feathrise_scene_terrain::layered::CHUNK_JOBS,
                 Arc::clone(&current),
                 layout,
                 stamps,
@@ -371,6 +377,7 @@ fn conservative_parallel_budget_falls_back_without_rejecting_valid_layout() {
         .sum(); // 无接缝单层普通格的保守上界。
     assert!(worst_vertices > 1_048_576); // 确认覆盖了保守回退分支。
     let actual = block_on(build::prepare_layout_parallel(
+        feathrise_scene_terrain::layered::CHUNK_JOBS,
         Arc::new(input),
         None,
         &pool,

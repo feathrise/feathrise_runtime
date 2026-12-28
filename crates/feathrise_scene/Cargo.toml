@@ -14,6 +14,8 @@ test_panel = ["feathrise_scene_world/test_panel", "feathrise_scene_queries/test_
 runtime_test_support = ["feathrise_scene_world/runtime_test_support"]
 
 [dependencies]
+feathrise_terrain = { workspace = true }
+feathrise_scene_terrain = { workspace = true }
 feathrise_scene_queries = { workspace = true }
 feathrise_scene_placement = { workspace = true } # 上层一次装配批次规划和碰撞准备。
 bevy = { workspace = true }

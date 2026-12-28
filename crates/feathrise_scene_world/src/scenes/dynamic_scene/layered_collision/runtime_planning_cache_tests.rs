@@ -41,6 +41,7 @@ fn warm_layout(
 ) -> Layout {
     // 始终调用生产缓存路径。
     let layout = block_on(build::prepare_layout_parallel(
+        feathrise_scene_terrain::layered::CHUNK_JOBS,
         Arc::clone(input),
         previous,
         pool,

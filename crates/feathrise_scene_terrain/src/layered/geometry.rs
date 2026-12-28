@@ -1,8 +1,5 @@
 //! 平衡叶的闭合边界三角化；粗边补入细层权威采样点，不用裙边或重叠地面遮缝。
-use super::{
-    planning::chunk_bounds,
-    types::{ChunkGeometry, ChunkPlan},
-};
+use feathrise_scene_model::layered::{ChunkGeometry, ChunkPlan, chunk_bounds};
 use bevy::prelude::{Vec2, Vec3, Vec3Swizzles}; // 世界平面采样与碰撞三维顶点。
 use feathrise_scene_content::sparse_height::SparseHeightSpec; // 作者格坐标权威。
 use std::collections::BTreeMap; // 二倍基础格整数键避免浮点顶点去重误差。 // 不接触ECS或渲染。
@@ -67,15 +64,6 @@ pub(super) fn cut_holes(
     Ok(()) // 空块由布局阶段排除，不制造填洞的托底平面。
 }
 
-pub(super) fn build_chunk(
-    spec: &SparseHeightSpec,
-    chunk: &ChunkPlan,
-    mut sample: impl FnMut(Vec2) -> Option<f32>,
-) -> Result<ChunkGeometry, String> {
-    // 世界坐标采样便利接口。
-    build_chunk_grid(spec, chunk, |point| sample(world_point(spec, point))) // 正式运行时宜使用精确基础格接口。
-} // 同一世界点必须从同一版本高度源采样。
-
 pub(super) fn world_point(spec: &SparseHeightSpec, point: [f64; 2]) -> Vec2 {
     // 各层统一映射一次。
     Vec2::new(
@@ -84,7 +72,7 @@ pub(super) fn world_point(spec: &SparseHeightSpec, point: [f64; 2]) -> Vec2 {
     ) // 边界两侧得到逐位相同坐标。
 } // 不使用各块独立插值原点。
 
-pub(super) fn build_chunk_grid(
+pub fn build_chunk_grid(
     spec: &SparseHeightSpec,
     chunk: &ChunkPlan,
     mut sample: impl FnMut([f64; 2]) -> Option<f32>,

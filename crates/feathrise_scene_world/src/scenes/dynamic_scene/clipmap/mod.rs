@@ -37,10 +37,12 @@ pub use ground::{
 #[cfg(any(feature = "test_panel", feature = "author_view"))] // 动态场景插件只在F12构建安装专用材质和同步系统。
 pub(crate) use grid::{ClipmapTerrainGridPlugin, add_instance_grid_systems}; // 实例调度复用同一覆盖系统，发布包不注册额外材质。
 pub use material::SparseClipmapSurfaceMaterial;
+#[cfg(test)]
+pub(crate) use feathrise_scene_terrain::pages::encode_page_table_entry;
 pub(crate) use material::{
-    CLIPMAP_TILE_CELLS, ClipmapFlatHeightPage, ClipmapHeightAtlas, ClipmapHeightExtension,
+    ClipmapFlatHeightPage, ClipmapHeightAtlas, ClipmapHeightExtension,
     ClipmapHeightMaterial, ClipmapHeightMaterialPlugin, ClipmapHeightUniform,
-    SparseClipmapSurfaceLease, encode_page_table_entry,
+    SparseClipmapSurfaceLease,
 };
 pub use raytracing::{
     ClipmapRaytracingAnchor, ClipmapRaytracingInstanceRoute, ClipmapRaytracingPhase,

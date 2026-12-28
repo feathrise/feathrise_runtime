@@ -19,6 +19,7 @@ pub(super) async fn prepare(
     cached: Option<Arc<SourceIndex>>,
     identity: Identity,
     lease: VoxelWorkLease,
+    build_chunks: fn(TerrainMeshInput, &VolumeFieldSnapshot) -> Result<Vec<Mesh>, String>,
 ) -> Result<Built, String> {
     let lease = Arc::new(lease); // IO任务被取消时，正在运行的计算子任务仍持有同一席位。
     let index = if let Some(cached) = cached {
@@ -88,7 +89,7 @@ pub(super) async fn prepare(
                 collider.set_scale(identity.scale, 10);
             }
             let meshes =
-                super::super::volume_stream::build_surface_chunks(display_geometry, &fields)?
+                build_chunks(display_geometry, &fields.0)?
                     .into_iter()
                     .map(|mesh| {
                         let mut min = Vec3::splat(f32::INFINITY);

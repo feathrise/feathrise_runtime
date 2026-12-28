@@ -110,7 +110,6 @@ pub use scenes::{
     TerrainVolumeStreamSystems,
     VolumeDisplayBuild,
     VolumeSurfaceFields,
-    build_volume_display,
     validate_layered_collision_settings, // 作者保存任务调用，禁止在UI帧内执行完整规划。
     volume_lod_signature,
 }; // F3通过场景crate稳定入口读取接管证据，并在诊断发布后同帧应用新节点LOD状态。

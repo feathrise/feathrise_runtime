@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 fn fixture() -> App {
     let mut app = App::new();
+    feathrise_scene_terrain::install(&mut app);
     app.add_plugins((
         MinimalPlugins,
         AssetPlugin {

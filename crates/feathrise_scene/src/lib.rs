@@ -4,6 +4,17 @@ use bevy::prelude::*;
 use feathrise_scene_world::{BuiltinMeshBuilder, registration};
 
 mod animation_controller;
+
+/// 保留原四参作者入口及世界的唯一字段组件，实际派生与运行时同源。
+pub async fn build_volume_display(
+    objects: &std::path::Path,
+    source: &feathrise_terrain::volume::sparse::paged::PagedVolume,
+    foci: &[[f32; 3]],
+    lods: std::sync::Arc<[feathrise_terrain::volume::sparse::paged::VolumeDisplayLod]>,
+) -> Result<VolumeDisplayBuild, String> {
+    feathrise_scene_terrain::volume::build_volume_display(objects, source, foci, lods).await
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -68,7 +79,7 @@ pub use feathrise_scene_world::{
     WaterGpuUploadTicket, WaterInteractionSource, WaterSurfaceDescriptor, WaterSurfaceKind,
     WaterSurfaceMeshData, active_scene_motion_clips, advance_water_surface_material,
     arm_resident_scene_transition, author_view, build_painted_water_mesh,
-    build_painted_water_mesh_with_depth, build_river_water_surface, build_volume_display,
+    build_painted_water_mesh_with_depth, build_river_water_surface,
     build_waterfall_water_surface, building_placement_collision, builtin_placement_visual_ready,
     chunk_water_surfaces, clipmap_brush_overlay_evidence, close_resident_scene, components,
     create_water_surface_material, direct_primitive_requires_skinning, gpu_grass_content,
@@ -127,6 +138,7 @@ impl Plugin for GameScenePlugin {
         >());
         feathrise_scene_placement::collision::install(app);
         feathrise_scene_queries::install_ground_solver(app);
+        feathrise_scene_terrain::install(app);
         registration::install_context(app);
         character_animation::AnimationControllerPlugin::install(app);
         registration::install_domains(app);

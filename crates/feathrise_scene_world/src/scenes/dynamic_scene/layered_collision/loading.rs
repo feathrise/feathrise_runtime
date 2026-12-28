@@ -12,6 +12,7 @@ use std::{
 }; // 只浅克隆大型不可变源。 // 错误回显。
 const MAX_LOADING_PAGES: usize = 4; // 本域同时请求的未完成源页上限，避免一次向AssetServer突发512个任务。
 pub(super) fn load_and_cook(
+    jobs: ChunkJobs,
     assets: &LayeredAssets,
     state: &mut LayeredCollisionRuntime,
     desired: Arc<Request>,
@@ -165,6 +166,7 @@ pub(super) fn load_and_cook(
             request: Arc::clone(&desired), // 形状完成值与布局阶段沿用同一完整需求身份。
             completion: Completion::Cooked(
                 build::cook_parallel(
+                    jobs,
                     Arc::clone(&desired), // 所有worker共享同一冻结请求身份。
                     layout,
                     stamps,

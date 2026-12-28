@@ -1,14 +1,14 @@
 //! 完整体积面先统一派生法线，再按固定三角数分成上传单元；块数不限制地形规模。
-use super::display::VolumeSurfaceFields;
+use feathrise_terrain::volume::sparse::paged::VolumeFieldSnapshot;
 use bevy::prelude::*;
 use feathrise_terrain::{TerrainMeshInput, derive_vertex_normals};
 use std::collections::HashMap;
 
 const TRIANGLES_PER_CHUNK: usize = 16_384;
 
-pub(in crate::scenes::dynamic_scene) fn build_meshes(
+pub(super) fn build_meshes(
     input: TerrainMeshInput,
-    fields: &VolumeSurfaceFields,
+    fields: &VolumeFieldSnapshot,
 ) -> Result<Vec<Mesh>, String> {
     // 分块前在完整焊接网格计算一次法线；切块边缘不能各自平均而产生接缝。
     let normals = derive_vertex_normals(&input)?;
@@ -32,7 +32,7 @@ pub(in crate::scenes::dynamic_scene) fn build_meshes(
             &indices,
             &local_normals,
             |_, _| None,
-            |p| fields.0.exposed_depth(p),
+            |p| fields.exposed_depth(p),
         )?);
     }
     Ok(meshes)
@@ -41,23 +41,6 @@ pub(in crate::scenes::dynamic_scene) fn build_meshes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn volume_field_limit_uses_real_device_capacity_instead_of_a_fixed_cpu_budget() {
-        let buffer = bevy::render::storage::ShaderBuffer::from(vec![UVec4::ZERO; 16]);
-        let bytes = buffer.cast_slice::<u8>().unwrap().len() as u64;
-        let fields = VolumeSurfaceFields(
-            default(),
-            std::sync::Arc::new(std::sync::Mutex::new(Some(buffer))),
-        );
-        assert!(fields.validate_storage_limit(Some(bytes)).is_ok());
-        assert!(fields.validate_storage_limit(None).is_ok());
-        assert!(
-            fields
-                .validate_storage_limit(Some(bytes - 1))
-                .unwrap_err()
-                .contains("设备单绑定上限")
-        );
-    }
     #[test]
     fn large_volume_is_split_without_dropping_faces_or_changing_seam_normals() {
         let width = 370usize;

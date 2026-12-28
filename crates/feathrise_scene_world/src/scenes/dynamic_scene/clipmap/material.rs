@@ -29,7 +29,6 @@ use feathrise_environment::terrain_surface::TerrainSurfaceMaterial; // 新图仍
 
 use super::ClipmapBounds; // 与静态网格使用同一世界 X/Z 范围类型。
 
-pub(crate) const CLIPMAP_TILE_CELLS: u32 = 256; // 一页覆盖 256×256 作者单元、257×257 个高度点。
 const MAX_LOGICAL_CELLS: u32 = 65_536; // 8192m/0.125m 的单轴最大细格数。
 
 const HEIGHT_FUNCTIONS_SHADER: Handle<Shader> =
@@ -48,15 +47,7 @@ pub(crate) struct ClipmapHeightAtlas {
     pub max_mip: u32,           // 页表包含的最高持久父页层级，当前上限为八。
 }
 
-/// 坏页和非法格数必须在改写正式材质资产之前拒绝。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClipmapHeightPageError {
-    InvalidBounds,      // 有效页必须有有限非零世界面积。
-    InvalidGrid,        // 逻辑格数必须位于受测上限内。
-    InvalidHeightRange, // 高度解码不得包含 NaN、负跨度或无穷。
-    InvalidMip,         // 持久父页层级只能位于格式支持的零至八级。
-    InvalidLayerIndex,  // layer+1 必须保留零作缺页哨兵。
-}
+use feathrise_scene_model::pages::ClipmapHeightPageError;
 
 /// 所有渲染通道共用源图坐标与实例变换；移动实例不改写高度页。
 #[derive(Clone, Copy, Debug, PartialEq, ShaderType)]
@@ -220,25 +211,8 @@ impl ClipmapHeightExtension {
     }
 }
 
-/// 构造 RGBA32_UINT 页表的一个驻留项，调用方写入 tile 对应的 texel。
-pub(crate) fn encode_page_table_entry(
-    layer: u32,
-    min_height: f32,
-    max_height: f32,
-) -> Result<[u32; 4], ClipmapHeightPageError> {
-    if layer == u32::MAX {
-        return Err(ClipmapHeightPageError::InvalidLayerIndex); // 零哨兵要求 layer+1 不溢出。
-    }
-    let height_span = max_height - min_height; // 两个有限端点相减仍可能因极端输入溢出。
-    if !min_height.is_finite()
-        || !max_height.is_finite()
-        || max_height < min_height
-        || !height_span.is_finite()
-    {
-        return Err(ClipmapHeightPageError::InvalidHeightRange); // 不允许把非有限浮点位写进页表。
-    }
-    Ok([layer + 1, min_height.to_bits(), height_span.to_bits(), 0]) // x 为驻留层加一；y/z 按位保存解码范围。
-}
+#[cfg(test)]
+use feathrise_scene_terrain::pages::encode_page_table_entry;
 
 /// Bevy 仍使用 StandardMaterial 的完整光照，仅覆写必要入口。
 impl MaterialExtension for ClipmapHeightExtension {

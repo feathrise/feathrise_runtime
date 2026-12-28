@@ -1,8 +1,6 @@
 //! 场景体积驻留窗口：与F12共用联合采用门，远处数据保存在不可变块库。
-mod chunks;
 mod components;
 mod display;
-mod jobs;
 mod resources;
 mod systems;
 #[cfg(test)]
@@ -11,8 +9,8 @@ mod types;
 use bevy::prelude::*;
 use feathrise_scene_core::residency::SceneInstanceContextAppExt;
 pub use components::{StreamedVolumeResident, volume_lod_signature};
-pub use display::{VolumeDisplayBuild, VolumeSurfaceFields, build_volume_display};
-pub(in crate::scenes::dynamic_scene) use chunks::build_meshes as build_surface_chunks;
+pub use display::{VolumeDisplayBuild, VolumeSurfaceFields};
+pub(super) use types::Jobs;
 pub use resources::{TerrainVolumeStreamControl, TerrainVolumeStreamStatus};
 pub use types::TerrainVolumeStreamSystems;
 pub(super) fn install(app: &mut App) {

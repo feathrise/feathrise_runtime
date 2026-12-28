@@ -1,11 +1,9 @@
 //! 玩家中心、固定分块、按区域共享的可配置多层碰撞；与显示LOD完全独立。
 mod activity;
 mod activity_components; // 活动门独占的约束快照。
-mod build; // 后台布局、原始高度采样与形状构建。
+mod build; // 布局复用与整批几何预算。
 mod build_parallel; // 完整批次内按变化块有界并行，保留串行对照及原子发布。
 mod driver; // 玩家需求身份和单飞阶段推进。
-mod geometry; // 共享边与显式粗细过渡面。
-mod stitches; // 跨对象边界在后台补齐共同曲线的物理节点。
 mod lifecycle; // 首载、离场与失败保留旧版。
 mod loading; // 局部源页加载及复用身份。
 mod parallel; // 后台独立块worker调度及全员完成屏障。

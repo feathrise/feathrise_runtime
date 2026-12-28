@@ -9,6 +9,7 @@ use std::{
 }; // 快照共享及墙钟诊断。
 
 pub(super) async fn prepare_layout_parallel(
+    jobs: ChunkJobs,
     // 调用者必须位于后台CPU任务，主帧仅轮询父任务。
     request: Arc<Request>,                         // 完整冻结需求。
     previous: Option<(Arc<Request>, Arc<Layout>)>, // 只允许已经采用的缓存。
@@ -65,6 +66,7 @@ pub(super) async fn prepare_layout_parallel(
         // 洞口会增加边界顶点，走后台精确预算路径，避免普通格上界漏计裁切输出。
         // 保守上界超预算不等于实际超预算。
         let mut layout = build::prepare_layout_from_plan(
+            &jobs,
             &request,
             previous
                 .as_ref()
@@ -79,7 +81,7 @@ pub(super) async fn prepare_layout_parallel(
     let build_request = Arc::clone(&request); // 所有worker共享规格，不复制高度或场景。
     let completed = parallel::map(pool, changes, worker_limit, move |(key, plan)| {
         // helper保证全部worker实际退出后才返回。
-        Ok((key, build::layout_chunk(&build_request.spec, plan,&build_request.stitches)?))
+        Ok((key, (jobs.layout)(&build_request.spec, plan, &[], &build_request.stitches)?))
     })
     .await?; // 只等待后台协调器，不阻塞游戏主帧。
     let mut rebuilt_blocks = 0; // 空块不计为有效拓扑重建。
@@ -109,6 +111,7 @@ pub(super) async fn prepare_layout_parallel(
 } // 不改变范围、精度或预取行为。
 
 pub(super) async fn cook_parallel(
+    jobs: ChunkJobs,
     // 采样及Avian形状在有限worker中完成。
     request: Arc<Request>,                       // 冻结需求身份。
     layout: Layout,                              // 完整并且已通过几何预算的候选。
@@ -154,7 +157,7 @@ pub(super) async fn cook_parallel(
     let worker_craters = Arc::clone(&craters); // helper返回时必须归还闭包所有权。
     let shapes = parallel::map(pool, changes, worker_limit, move |(chunk, stamp)| {
         // 输出保持输入稳定键顺序。
-        let collider = build::cook_chunk(&request.spec, &chunk, &worker_sources, &worker_craters,&request.stitches)?;
+        let collider = (jobs.cook)(&request.spec, &chunk, &worker_sources, &worker_craters, &request.stitches)?;
         Ok((chunk.plan.clone(), stamp, collider)) // 完整块只放入后台结果。
     })
     .await?; // 全部结束才返回，包括其他worker失败的情况。

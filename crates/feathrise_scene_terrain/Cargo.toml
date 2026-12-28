@@ -1,0 +1,16 @@
+[package]
+description = "Terrain batch processing for resident scenes"
+name = "feathrise_scene_terrain"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/feathrise/feathrise_runtime"
+
+[dependencies]
+feathrise_terrain = { workspace = true }
+sha2 = { workspace = true }
+avian3d = { workspace = true }
+feathrise_environment = { workspace = true, features = ["blade", "terrain-surface"] }
+bevy = { workspace = true }
+feathrise_scene_content = { workspace = true }
+feathrise_scene_model = { workspace = true }

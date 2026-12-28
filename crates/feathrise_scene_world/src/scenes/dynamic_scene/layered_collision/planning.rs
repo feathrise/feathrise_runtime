@@ -49,16 +49,7 @@ fn layer_chunk_cells_log2(spec: &SparseHeightSpec, lod: &SceneCollisionLod, prev
     } // 不继承近层小块。
     log2 // 稳定身份。
 } // 不裁几何。
-pub(super) fn chunk_bounds(spec: &SparseHeightSpec, key: ChunkKey) -> ([u64; 2], [u64; 2]) {
-    // 管理盒。
-    let span = 1_u64 << (key.cells_log2 + key.level); // 基础格跨度。
-    let lo = [u64::from(key.x) * span, u64::from(key.z) * span]; // 世界固定原点。
-    let hi = [
-        (lo[0] + span).min(spec.cells[0]),
-        (lo[1] + span).min(spec.cells[1]),
-    ]; // 场景尾边。
-    (lo, hi) // 实际覆盖另有行索引。
-} // 不冒充完整地面。
+pub(super) use feathrise_scene_model::layered::chunk_bounds;
 fn distance_squared(spec: &SparseHeightSpec, center: Vec2, key: CellKey) -> f64 {
     #[cfg(test)] // 生产构建无计数开销。
     count_work(2); // 距离选级工作量。

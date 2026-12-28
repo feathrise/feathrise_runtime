@@ -61,13 +61,7 @@ pub(in crate::scenes::dynamic_scene) fn test_ground_with_surface_sheet(
     ground
 }
 
-pub(super) struct GroundPageBytes {
-    // 后台冻结的GPU上传字节；Arc共享且无可变接口。
-    pub heights: Vec<u8>, // R16_UNORM逐层257²。
-    pub table: Vec<u8>,   // RGBA32_UINT紧凑页表。
-    pub width: u32,       // 页表宽度。
-    pub height_bounds: [f32; 2], // 同一worker实际采样界；新候选绝不改变旧CPU/GPU版本的包围范围。
-} // 内部类型不暴露可写字节。
+pub(super) use feathrise_scene_model::pages::GroundPageBytes;
 
 #[derive(Resource, Default)] // 编辑器只读取当前正式快照。
 pub struct DynamicClipmapGroundSurface {

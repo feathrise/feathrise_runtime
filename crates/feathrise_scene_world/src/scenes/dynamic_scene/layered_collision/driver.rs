@@ -23,6 +23,7 @@ use feathrise_scene_content::{
 use std::{sync::Arc, time::Instant}; // 小型请求快照共享，真实延迟不参与请求身份。
 #[derive(SystemParam)] // 聚合只读资产输入，避免超出Bevy系统参数数量。
 pub(crate) struct LayeredAssets<'w, 's> {
+    jobs: Res<'w, ChunkJobs>,
     // 独立消息游标，不抢占显示或旧模式事件。
     pub(super) server: Res<'w, AssetServer>, // IO仍走正式资产源。
     pub(super) active: InstanceRes<'w, ActiveDynamicScene>, // 当前场景选择。
@@ -300,6 +301,7 @@ pub(crate) fn drive_layered_collision(
         return;
     } // 外部坏配置同样拒绝。
     let ticket = state.ticket; // 每个阶段冻结同一票据。
+    let jobs = (*assets.jobs).clone();
     if state.layout.is_none() {
         // 先后台规划，不在主帧做512平方邻接检查。
         let previous = state
@@ -313,6 +315,7 @@ pub(crate) fn drive_layered_collision(
                 request: Arc::clone(&desired), // 完成值保留完整冻结身份。
                 completion: Completion::Layout(
                     build::prepare_layout_parallel(
+                        jobs,
                         Arc::clone(&desired),
                         previous,
                         AsyncComputeTaskPool::get(),
@@ -325,6 +328,7 @@ pub(crate) fn drive_layered_collision(
         return; // 等待下一帧非阻塞接收。
     } // 布局完整后才请求真实需要的基础源页。
     super::loading::load_and_cook(
+        jobs,
         &assets,
         &mut state,
         desired,

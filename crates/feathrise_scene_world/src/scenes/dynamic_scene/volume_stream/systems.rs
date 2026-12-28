@@ -4,7 +4,7 @@ use super::super::{
     sparse_runtime::DynamicClipmapAuthoringView,
     terrain_topology::{TerrainVolumePreviewRequest, TerrainVolumePreviewTarget},
 };
-use super::{components::StreamedVolumeResident, jobs, resources::*, types::*};
+use super::{components::StreamedVolumeResident, resources::*, types::*};
 use crate::{
     DeferredTerrainPreviewCollider, ScenePlacementInstance, ScenePlacementRuntimePhase,
     ScenePlacementRuntimeStatus, terrain_placement_collision,
@@ -23,6 +23,7 @@ use std::sync::{
 
 #[derive(SystemParam)]
 pub(super) struct Graphics<'w, 's> {
+    jobs: Res<'w, Jobs>,
     asset_root: Option<Res<'w, feathrise_scene_content::RuntimeAssetRoot>>,
     retirement: Option<Res<'w, super::display::FieldGarbage>>,
     clipmap: Option<feathrise_scene_core::residency::InstanceRes<'w, super::super::sparse_runtime::SparseClipmapRuntime>>,
@@ -218,6 +219,7 @@ pub(super) fn drive(
                         meshes,
                         fields,
                     }) if !meshes.is_empty() => {
+                        let fields = super::display::VolumeSurfaceFields::from(fields);
                         if let Err(error) = fields.validate_storage_limit(control.gpu_storage_limit)
                         {
                             state.failed = Some(work.identity);
@@ -425,7 +427,7 @@ pub(super) fn drive(
     let asset_root = graphics.asset_root.as_deref().cloned().unwrap_or_default(); // 在请求边界冻结路径，后台不再查可变全局来源。
     state.work = Some(Work {
         identity: desired.clone(),
-        task: IoTaskPool::get().spawn(jobs::build(asset_root, desired, progress.clone())),
+        task: (graphics.jobs.start)(IoTaskPool::get(), asset_root, desired, progress.clone()),
         started: time.elapsed_secs_f64(),
         progress,
         observed: 0,

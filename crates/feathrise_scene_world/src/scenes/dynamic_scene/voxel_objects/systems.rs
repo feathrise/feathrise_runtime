@@ -22,6 +22,7 @@ use feathrise_scene_core::residency::{InstanceFrame, InstanceRes, InstanceResMut
 
 #[derive(SystemParam)]
 pub(in crate::scenes::dynamic_scene) struct AssetsInput<'w> {
+    jobs: Res<'w, super::super::volume_stream::Jobs>,
     asset_root: Option<Res<'w, feathrise_scene_content::RuntimeAssetRoot>>,
     sources: Res<'w, Assets<SceneVoxelTerrainSource>>,
     server: Res<'w, AssetServer>,
@@ -486,7 +487,7 @@ pub(in crate::scenes::dynamic_scene) fn drive(
         runtime.started = Some(desired.clone());
         let asset_root = assets.asset_root.as_deref().cloned().unwrap_or_default(); // 原一体未注入时沿用SDK目录。
         runtime.task =
-            Some(IoTaskPool::get().spawn(build::prepare(asset_root, source, cached, desired, lease)));
+            Some(IoTaskPool::get().spawn(build::prepare(asset_root, source, cached, desired, lease, assets.jobs.chunks)));
         status.detail = "正在后台流送独立体素显示、字段和碰撞窗口".into();
     }
 }

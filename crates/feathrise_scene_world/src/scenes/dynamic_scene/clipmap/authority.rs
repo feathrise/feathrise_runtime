@@ -573,6 +573,98 @@ pub(crate) fn clear_authoritative_height_pages(
 mod tests {
     use super::*;
 
+    #[test]
+    fn authoritative_page_queue_survives_camera_motion_and_discards_stale_requests_after_eviction() {
+        use crate::scenes::dynamic_scene::{
+            clipmap::{ClipmapBounds, ClipmapFlatHeightPage, ClipmapHeightExtension, sync_clipmap_ground_surface},
+            sparse_runtime::{SparseClipmapDisplay, SparseClipmapRuntime},
+        };
+        use bevy::asset::{AssetApp, AssetPlugin};
+        use feathrise_scene_content::{
+            ActiveDynamicScene, SPARSE_HEIGHT_TILE_CELLS, SparseHeightManifest,
+            compile_display_lod_plan, default_display_lods_for_spec,
+        };
+
+        // 空清单的缺页仍须走真实请求和采用流程，调度只在主图执行，不需要磁盘 IO 或 RenderApp。
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<SparseHeightManifestAsset>()
+            .init_asset::<SparseHeightTileAsset>()
+            .init_resource::<SparseHeightLiveOverride>()
+            .init_resource::<SparseHeightSessionCrater>()
+            .init_resource::<DynamicClipmapGroundSurface>()
+            .init_resource::<AuthoritativeHeightRuntime>()
+            .add_systems(Update, (drive_authoritative_height_pages, sync_clipmap_ground_surface).chain());
+        let root = app.world_mut().spawn_empty().id();
+        let display = app.world_mut().spawn((SparseClipmapDisplay, Transform::IDENTITY)).id();
+        let scene = SceneId::parse("MAP-authority-evict").unwrap();
+        let spec = SparseHeightSpec::new([0.; 2], [8192.; 2], 0.125, -1024., 2048.).unwrap();
+        let plan = compile_display_lod_plan(&spec, &default_display_lods_for_spec(&spec).unwrap()).unwrap();
+        let manifest = SparseHeightManifest::empty(scene.clone(), spec.clone()).unwrap();
+        let handle = app.world_mut().resource_mut::<Assets<SparseHeightManifestAsset>>()
+            .add(SparseHeightManifestAsset { manifest: manifest.clone() });
+        let adopt = |pages: &mut SparseHeightPageRuntime, revision| {
+            pages.adopt_raytracing_source_for_test(
+                root, handle.clone(), &manifest, Handle::default(), revision, None, None,
+            );
+        };
+        let mut pages = SparseHeightPageRuntime::default();
+        adopt(&mut pages, 1);
+        pages.extension = Some(ClipmapHeightExtension::new_flat(
+            ClipmapBounds::new(Vec2::ZERO, Vec2::from_array(spec.world_max)).unwrap(),
+            UVec2::splat(spec.cells[0] as u32),
+            &ClipmapFlatHeightPage { heights: Handle::default(), page_table: Handle::default() },
+        ).unwrap());
+        app.insert_resource(pages)
+            .insert_resource(ActiveDynamicScene { scene_id: Some(scene.clone()) })
+            .insert_resource(SparseClipmapRuntime::adopted_blade_geometry_for_test(scene, root, display, plan));
+        let advance = |app: &mut App| {
+            app.update();
+            app.world().resource::<DynamicClipmapGroundSurface>().snapshot.clone().unwrap()
+        };
+
+        let point = Vec2::ONE;
+        let waiting = ClipmapGroundHit::WaitingForHeight;
+        let hit = ClipmapGroundHit::Hit(Vec3::new(1., 0., 1.));
+        assert_eq!(advance(&mut app).sample_authoritative_surface(point), waiting);
+        let warm = advance(&mut app);
+        assert_eq!(warm.sample_authoritative_surface(point), hit);
+        let page_width = SPARSE_HEIGHT_TILE_CELLS as f32 * spec.actual_spacing_meters[0] as f32;
+        app.world_mut().get_mut::<Transform>(display).unwrap().translation.x += page_width;
+        let moved = advance(&mut app);
+        assert_ne!(moved.query_revision(), warm.query_revision());
+        assert_eq!(moved.authoritative_page_revision(), warm.authoritative_page_revision());
+
+        // 一批请求填满缓存，唯一更早请求的首页会被淘汰；冻结的旧查询仍持有原只读页。
+        for index in 1..=MAX_AUTHORITY_PAGES {
+            let other = point + Vec2::X * (index as f32 * page_width);
+            assert_eq!(moved.sample_authoritative_surface(other), waiting);
+        }
+        let evicted = advance(&mut app);
+        assert_eq!(evicted.content_key(), moved.content_key());
+        assert_ne!(evicted.authoritative_page_revision(), moved.authoritative_page_revision());
+        assert_eq!(moved.sample_authoritative_surface(point), hit);
+        // 仅最早的首页失效，不能靠清空整个缓存满足淘汰断言。
+        for index in 1..=MAX_AUTHORITY_PAGES {
+            let other = point + Vec2::X * (index as f32 * page_width);
+            assert_eq!(
+                evicted.sample_authoritative_surface(other),
+                ClipmapGroundHit::Hit(Vec3::new(other.x, 0., other.y))
+            );
+        }
+        assert_eq!(evicted.sample_authoritative_surface(point), waiting);
+
+        // 旧查询已经排队一次，又在新清单采用后迟到一次。两次都不能给新代次预填首页。
+        adopt(&mut app.world_mut().resource_mut::<SparseHeightPageRuntime>(), 2);
+        let next = advance(&mut app);
+        assert_ne!(next.content_key(), evicted.content_key());
+        assert_eq!(evicted.sample_authoritative_surface(point), waiting);
+        let current = advance(&mut app);
+        assert_eq!(current.authoritative_page_revision(), next.authoritative_page_revision());
+        assert_eq!(current.sample_authoritative_surface(point), waiting);
+        assert_eq!(advance(&mut app).sample_authoritative_surface(point), hit);
+    }
+
     fn snapshot(heights: [u32; 4]) -> AuthorityHeightSnapshot {
         let scene_id = SceneId::parse("MAP-authority-test").unwrap();
         let spec = SparseHeightSpec::new([0.0, 0.0], [64.0, 64.0], 64.0, -10.0, 20.0).unwrap();

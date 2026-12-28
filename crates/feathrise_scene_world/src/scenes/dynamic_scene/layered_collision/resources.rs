@@ -1,5 +1,11 @@
 //! 多层共享碰撞的单飞任务、内容身份与已发布块；不拥有显示网格。
-use super::types::{ChunkGeometry, ChunkKey, ChunkPlan};
+use super::types::{ChunkKey, ChunkPlan};
+use feathrise_scene_model::layered::{LayeredChunkJobs, LayoutChunk};
+
+pub(super) type ChunkJobs = LayeredChunkJobs<
+    feathrise_environment::vegetation::blade::GpuBladeClipmapStitches,
+    Collider,
+>;
 use avian3d::prelude::Collider; // 后台完成形状后才交给主世界。
 use bevy::{prelude::*, tasks::Task}; // 主世界资源与非阻塞任务句柄。
 use feathrise_scene_content::sparse_height::{SparseCraterTiles, SparseHeightTile, SparseHeightTileKey}; // 局部作者源与会话破坏。
@@ -27,13 +33,6 @@ pub(super) struct Request {
     pub lods: Vec<SceneCollisionLod>,   // 保存后的配置快照。
     pub anchor: Vec2,                 // 候选冻结的玩家圆心，绝不采用相机焦点。
 } // 每个异步阶段均携带此身份。
-
-pub(super) struct LayoutChunk {
-    // 后台生成的零高度拓扑及精确采样需求。
-    pub plan: ChunkPlan,                      // 接缝标识参与缓存判断。
-    pub geometry: ChunkGeometry,              // 只在后台填高度和构造Collider。
-    pub tiles: BTreeSet<SparseHeightTileKey>, // 仅当前块顶点真正需要的基础页。
-} // 不枚举块范围内没有被采样的整图格点。
 
 pub(super) struct Layout {
     // 一次完整窗口，全部成功后方可采用。

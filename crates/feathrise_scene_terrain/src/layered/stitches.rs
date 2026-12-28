@@ -1,5 +1,5 @@
 //! 物理只加密实际碰到外边的三角形；共同曲线节点与显示LOD独立，不把粗碰撞边跨过曲线拐点。
-use super::types::ChunkGeometry;
+use feathrise_scene_model::layered::ChunkGeometry;
 use bevy::prelude::*;
 use feathrise_environment::vegetation::blade::GpuBladeClipmapStitches;
 use feathrise_scene_content::SparseHeightSpec;

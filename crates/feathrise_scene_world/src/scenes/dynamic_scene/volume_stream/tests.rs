@@ -30,6 +30,7 @@ fn mesh() -> Mesh {
 fn setup() -> (App, Identity) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
+    feathrise_scene_terrain::install(&mut app);
     install_proxy_observers(&mut app);
     let id = SceneId("MAP-stream-test".into());
     let root = app.world_mut().spawn_empty().id();
@@ -386,6 +387,20 @@ fn volume_stream_real_saved_root_keeps_far_geometry_and_switches_after_joint_ado
         VolumeBrush, VolumeBrushKind,
         sparse::{paged::*, *},
     };
+    // 在真实安装的计算入口上重放保存、窗口切换和损坏版本，核实后台任务确实返回了进度。
+    fn build_at(app: &App, root: &std::path::Path, id: Identity) -> Result<Built, String> {
+        let jobs = app.world().resource::<Jobs>();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let task = (jobs.start)(
+            IoTaskPool::get(),
+            feathrise_scene_content::RuntimeAssetRoot::new(root.to_owned()).unwrap(),
+            id,
+            progress.clone(),
+        );
+        let result = bevy::tasks::block_on(task);
+        assert!(progress.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        result
+    }
     fn queue(app: &mut App, id: &Identity, built: Built) -> Entity {
         app.world_mut().resource_mut::<Runtime>().work = Some(Work {
             identity: id.clone(),
@@ -511,9 +526,21 @@ fn volume_stream_real_saved_root_keeps_far_geometry_and_switches_after_joint_ado
         })
         .collect();
     std::fs::write(temp.0.join(&id.record.asset_path), &bytes).unwrap();
-    let built = bevy::tasks::block_on(jobs::build_at(&temp.0, id.clone())).unwrap();
+    let built = build_at(&app, &temp.0, id.clone()).unwrap();
     assert!(built.meshes.iter().map(Mesh::count_vertices).sum::<usize>() > 3);
     assert_eq!(built.record.asset_path, id.record.asset_path);
+    // 以同一焦点核对作者四参入口和实际流送任务，避免两条路径采用不同的法线切块或材料字段。
+    {
+        let focus = [0.5 * source.extent(); 3];
+        let author: crate::VolumeDisplayBuild = bevy::tasks::block_on(
+            feathrise_scene_terrain::volume::build_volume_display(&objects, &source, &[focus], id.lods.clone()),
+        ).unwrap();
+        assert!(author.meshes.iter().map(Mesh::count_vertices)
+            .eq(built.meshes.iter().map(Mesh::count_vertices)));
+        assert_eq!(author.fields.0.samples_at(&[32, 0, 32]).count(), 2);
+        assert!(author.footprint.iter().copied().eq(built.record.terrain_patch.as_ref().unwrap()
+            .cutouts.iter().map(|hole| [hole.min, hole.max])));
+    }
     assert_eq!(built.fields.0.samples_at(&[32, 0, 32]).count(), 2);
     {
         let buffer = built.fields.1.lock().unwrap();
@@ -544,7 +571,7 @@ fn volume_stream_real_saved_root_keeps_far_geometry_and_switches_after_joint_ado
         Some(&Visibility::Inherited)
     );
     id.center = [100, 0, 100];
-    let built = bevy::tasks::block_on(jobs::build_at(&temp.0, id.clone())).unwrap();
+    let built = build_at(&app, &temp.0, id.clone()).unwrap();
     assert_eq!(
         built.record.terrain_patch.as_ref().unwrap().cutouts.len(),
         2
@@ -618,5 +645,5 @@ fn volume_stream_real_saved_root_keeps_far_geometry_and_switches_after_joint_ado
         2
     );
     id.record.terrain_patch.as_mut().unwrap().volume_cell_size = Some(0.25);
-    assert!(bevy::tasks::block_on(jobs::build_at(&temp.0, id)).is_err());
+    assert!(build_at(&app, &temp.0, id).is_err());
 }

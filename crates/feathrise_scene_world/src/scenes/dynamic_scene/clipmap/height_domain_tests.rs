@@ -139,3 +139,44 @@ fn unbounded_float_gpu_rejects_only_nonfinite_span_without_replacing_old_pages()
         "有限f32作者数据不能被静默截回旧量程或编码NaN：{error}"
     );
 }
+
+#[test]
+fn height_page_jobs_keep_one_revision_and_identical_cpu_gpu_bytes() {
+    let jobs = feathrise_scene_terrain::pages::HEIGHT_PAGE_JOBS;
+    let (manifest, mut live, previous) = source(512.25);
+    let old_snapshot = live.snapshot();
+    // 不能只比较平地的全零量化字节。让修订后的基础页同时包含峰值与零高程。
+    let key = SparseHeightTileKey { x: 0, z: 0 };
+    let mut tile = SparseHeightTile::blank(&manifest.spec, key).unwrap();
+    tile.set([0, 0], manifest.spec.encode_height(24.0).unwrap()).unwrap();
+    live.publish_tiles(&manifest.scene_id, 3, [Arc::new(tile)]).unwrap();
+    let request = (jobs.plan)(
+        &manifest,
+        previous.root,
+        previous.manifest_revision,
+        [32, 32],
+        &previous.display_plan,
+        Some(&live),
+        None,
+    )
+    .unwrap();
+    assert_eq!(request.live_revision, Some(3));
+    assert_ne!(request, previous);
+    let build = |snapshot| {
+        (jobs.build)(
+            request.clone(),
+            manifest.spec.clone(),
+            BTreeMap::new(),
+            snapshot,
+            BTreeMap::new(),
+        )
+    };
+    assert!(build(old_snapshot).is_err());
+    let built = build(live.snapshot()).unwrap();
+    assert_eq!(built.identity, request);
+    assert_eq!(built.cpu.width, built.table_size.x);
+    assert!(built.height_bytes.iter().any(|&byte| byte != 0));
+    assert!(built.page_table_bytes.iter().any(|&byte| byte != 0));
+    assert!(built.cpu.heights == built.height_bytes, "CPU 和 GPU 高度层不一致");
+    assert!(built.cpu.table == built.page_table_bytes, "CPU 和 GPU 页表不一致");
+}

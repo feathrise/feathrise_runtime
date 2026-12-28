@@ -10,3 +10,7 @@ pub use components::{SubsceneActive, SubsceneInstance};
 pub use messages::ScenePlacementRebuildRequest;
 pub use resources::{DynamicVegetationStatus, ScenePlacementRuntimeStatus, SubsceneRuntimeStatus};
 pub use types::{DynamicVegetationPhase, ScenePlacementRuntimePhase};
+
+pub mod pages;
+pub mod volume;
+pub mod layered;

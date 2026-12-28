@@ -62,7 +62,7 @@ pub use terrain_topology::{
 pub use volume_stream::{
     StreamedVolumeResident, TerrainVolumeStreamControl, TerrainVolumeStreamStatus,
     TerrainVolumeStreamSystems,
-    VolumeSurfaceFields, VolumeDisplayBuild, build_volume_display, volume_lod_signature,
+    VolumeSurfaceFields, VolumeDisplayBuild, volume_lod_signature,
 };
 mod vegetation; // 独立密度层驱动GPU叶片窗口与空间分块Mesh散布。
 mod water; // 场景私有R8覆盖驱动正式GPU水面、波浪和踏水波纹。
