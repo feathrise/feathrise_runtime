@@ -129,6 +129,7 @@ sha2 = "0.11.0"
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 
 feathrise_grounding = { version = "0.2.0", path = "crates/feathrise_grounding" } # 统一按 Avian 真实地形高度吸附所有地面实体
+feathrise_scene_world = { version = "0.2.0", path = "crates/feathrise_scene_world" }
 feathrise_scene = { version = "0.2.0", path = "crates/feathrise_scene" } # 工程提供场景与预设，公共层负责场景生命周期。
 feathrise_environment = { version = "0.2.0", path = "crates/feathrise_environment" } # 统一聚合GPU叶片植被、树木及灌木岩石固定景观，消费者通过feature按需启用。
 feathrise_vegetation = { version = "0.2.0", path = "crates/feathrise_vegetation" } # 内容无关的种植分布、空间竞争、足迹净空与可插拔实现后端。

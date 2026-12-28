@@ -25,7 +25,7 @@ pub(crate) fn publish_geometry_targets(
     runtime: Res<RaytracingRuntime>,
     materials: Res<Assets<StandardMaterial>>,
     mut targets: ResMut<TerrainGeometryTargets>,
-    mut route: ResMut<feathrise_scene::ClipmapRaytracingInstanceRoute>,
+    mut route: ResMut<feathrise_scene_world::ClipmapRaytracingInstanceRoute>,
 ) {
     let mut next = TerrainGeometryTargets::default();
     if runtime.target == RaytracingPrototypeTarget::DynamicSceneTerrain
@@ -58,7 +58,7 @@ pub(crate) fn publish_geometry_targets(
     } else {
         None
     };
-    let routed = feathrise_scene::ClipmapRaytracingInstanceRoute {
+    let routed = feathrise_scene_world::ClipmapRaytracingInstanceRoute {
         anchor: index.and(runtime.root),
         index: index.unwrap_or(0),
     };

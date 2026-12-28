@@ -91,7 +91,7 @@ impl Plugin for RaytracingPlugin {
 
         app.init_resource::<RaytracingPrototypeRequest>()
             .init_resource::<custom_materials::CustomDeferredMaterials>()
-            .init_resource::<feathrise_scene::ClipmapRaytracingRequest>()
+            .init_resource::<feathrise_scene_world::ClipmapRaytracingRequest>()
             .init_resident_resource::<RaytracingPrototypeStatus>()
             .init_resource::<RaytracingCapability>()
             .init_resident_resource::<RaytracingSceneTracker>()
@@ -102,7 +102,7 @@ impl Plugin for RaytracingPlugin {
             .init_resident_resource::<DeferredRasterBridgeTargets>()
             .init_resource::<DisabledHostTimer>()
             .init_resource::<telemetry::TerrainGeometryTargets>()
-            .init_resource::<feathrise_scene::ClipmapRaytracingInstanceRoute>()
+            .init_resource::<feathrise_scene_world::ClipmapRaytracingInstanceRoute>()
             .add_resident_systems(
                 Update,
                 (
@@ -110,7 +110,7 @@ impl Plugin for RaytracingPlugin {
                     sync_clipmap_proxy_request,
                 )
                     .chain()
-                    .before(feathrise_scene::ClipmapRaytracingPublishSet),
+                    .before(feathrise_scene_world::ClipmapRaytracingPublishSet),
             )
             .add_resident_systems(
                 Update,
@@ -137,8 +137,8 @@ impl Plugin for RaytracingPlugin {
                     finish_disabled_host_measurement,
                 )
                     .chain()
-                    .after(feathrise_scene::ClipmapRaytracingPublishSet)
-                    .after(feathrise_scene::TerrainTopologySystems::Publish), // 正式三维地形先取得联合采用证明。
+                    .after(feathrise_scene_world::ClipmapRaytracingPublishSet)
+                    .after(feathrise_scene_world::TerrainTopologySystems::Publish), // 正式三维地形先取得联合采用证明。
             )
             .add_resident_systems(
                 PostUpdate,

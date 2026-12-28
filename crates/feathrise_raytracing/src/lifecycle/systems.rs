@@ -12,7 +12,7 @@ use bevy::{
 use bevy_solari::prelude::SolariLighting;
 use feathrise_scene_core::view::PrimarySceneView; // 只允许项目唯一玩法主相机取得Solari租约。
 use feathrise_environment::terrain_surface::{TerrainSurfaceMaterial, TerrainSurfaceMaterialOverride}; // 通用地表热更、Deferred租约与精确材质恢复。
-use feathrise_scene::{
+use feathrise_scene_world::{
     DynamicSceneRuntimeStatus, DynamicSceneTerrainPrimitive,
 }; // 生命周期只读取两类目标的公共身份；动态植被、水和放置物完全不进入候选查询。
 use feathrise_settings::GraphicsRuntimeLeaseRegistry; // 释放本crate持有的明确运行时租约。
@@ -44,14 +44,14 @@ pub(crate) fn coordinate_lifecycle(
         &Mesh3d,
         Or<(
             With<DynamicSceneTerrainPrimitive>,
-            With<feathrise_scene::ClipmapRaytracingAnchor>,
+            With<feathrise_scene_world::ClipmapRaytracingAnchor>,
         )>,
     >, // 只读真实源，不读移动环带。
     dynamic_status: Res<DynamicSceneRuntimeStatus>, // 动态场景必须保持完整Ready修订。
     cameras: Query<(Entity, &RenderTarget), (With<PrimarySceneView>, With<Camera3d>)>, // Marker身份之外再以目标类型排除纹理相机。
     time: Res<Time<Real>>, // 暂停玩法或打开F1也继续执行三十秒停止线。
     mut runtime: ResMut<RaytracingRuntime>, // 状态机与全部可撤销所有权。
-    clipmap_status: Option<Res<feathrise_scene::ClipmapRaytracingStatus>>, // 无真实源时显示后台阶段/失败，避免误称未支持场景。
+    clipmap_status: Option<Res<feathrise_scene_world::ClipmapRaytracingStatus>>, // 无真实源时显示后台阶段/失败，避免误称未支持场景。
 ) {
     let request_rose = request.enabled && !runtime.last_request_enabled;
     runtime.last_request_enabled = request.enabled;
@@ -103,7 +103,7 @@ pub(crate) fn coordinate_lifecycle(
             runtime.blocker = Some(
                 if *current_scene.get() == ScenePhase::Active
                     && let Some(status) = clipmap_status.as_ref()
-                    && status.phase != feathrise_scene::ClipmapRaytracingPhase::Disabled
+                    && status.phase != feathrise_scene_world::ClipmapRaytracingPhase::Disabled
                 {
                     RaytracingPrototypeBlocker::MeshUnavailable {
                         detail: status.detail.clone().unwrap_or_else(|| {

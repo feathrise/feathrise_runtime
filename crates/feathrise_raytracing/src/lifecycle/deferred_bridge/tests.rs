@@ -120,7 +120,7 @@ fn custom_bridge_app() -> App {
     assets!(feathrise_environment::mesh_wind::TreeWindMaterial);
     assets!(feathrise_environment::terrain_surface::TerrainSurfaceMaterial);
     assets!(feathrise_vegetation::VegetationMeshBillboardMaterial);
-    assets!(feathrise_scene::SparseClipmapSurfaceMaterial);
+    assets!(feathrise_scene_world::SparseClipmapSurfaceMaterial);
     app.insert_resource(bevy::pbr::DefaultOpaqueRendererMethod::forward())
         .init_resource::<DeferredRasterBridgeState>()
         .init_resource::<DeferredRasterBridgeTargets>()

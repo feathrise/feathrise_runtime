@@ -6,7 +6,7 @@ use bevy::{
     prelude::*,                             // Observer、Children、Mesh3d与资源系统参数。
 };
 use feathrise_environment::terrain_surface::TerrainSurfaceCarrier; // 通过显式地表承接标记选择扩展材质路径。
-use feathrise_scene::{
+use feathrise_scene_world::{
     DYNAMIC_TERRAIN_MESH_NAME, DYNAMIC_TERRAIN_WHITE_MATERIAL_NAME, DynamicSceneTerrainPrimitive,
 }; // 复用场景crate的动态地形身份与完整就绪证据，禁止在光追crate复制字符串或加载状态机。
 mod static_terrain;
@@ -36,12 +36,12 @@ pub(crate) fn discover_candidates(
         &Mesh3d,
         Has<TerrainSurfaceCarrier>,
         Has<DynamicSceneTerrainPrimitive>,
-        Has<feathrise_scene::ClipmapRaytracingAnchor>,
+        Has<feathrise_scene_world::ClipmapRaytracingAnchor>,
     )>, // 候选必须同时具备双身份、可见源Mesh和明确内容角色。
     meshes: Res<Assets<Mesh>>,  // 冻结当前已加载源统计与格式。
     mut revisions: ResMut<MeshRevisionRegistry>, // 为每个源AssetId取得当前修订。
     mut runtime: ResMut<RaytracingRuntime>, // 写入固定顺序候选和预算快照。
-    terrain_sources: Option<Res<feathrise_scene::StaticTerrainRaytracingSources>>,
+    terrain_sources: Option<Res<feathrise_scene_world::StaticTerrainRaytracingSources>>,
     static_sources: Query<static_terrain::StaticSourceData<'_>>,
 ) {
     if runtime.stage != RaytracingPrototypeStage::DiscoveringCandidates
@@ -85,12 +85,12 @@ fn discover_dynamic_terrain(
         &Mesh3d,
         Has<TerrainSurfaceCarrier>,
         Has<DynamicSceneTerrainPrimitive>,
-        Has<feathrise_scene::ClipmapRaytracingAnchor>,
+        Has<feathrise_scene_world::ClipmapRaytracingAnchor>,
     )>,
     meshes: &Assets<Mesh>,
     revisions: &mut MeshRevisionRegistry,
     runtime: &mut RaytracingRuntime,
-    terrain_sources: Option<&feathrise_scene::StaticTerrainRaytracingSources>,
+    terrain_sources: Option<&feathrise_scene_world::StaticTerrainRaytracingSources>,
     static_sources: &Query<static_terrain::StaticSourceData<'_>>,
 ) {
     let Ok((

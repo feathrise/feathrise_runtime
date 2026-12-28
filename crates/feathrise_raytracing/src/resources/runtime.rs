@@ -158,7 +158,7 @@ pub(crate) struct DeferredRasterBridgeState {
     pub(crate) terrain_surface: HashMap<AssetId<TerrainSurfaceMaterial>, OpaqueRendererMethod>, // 通用地表扩展。
     pub(crate) billboard: HashMap<AssetId<VegetationMeshBillboardMaterial>, OpaqueRendererMethod>, // 远景动态公告板。
     pub(crate) sparse_clipmap:
-        HashMap<AssetId<feathrise_scene::SparseClipmapSurfaceMaterial>, OpaqueRendererMethod>, // 可见双层高度材质。
+        HashMap<AssetId<feathrise_scene_world::SparseClipmapSurfaceMaterial>, OpaqueRendererMethod>, // 可见双层高度材质。
 }
 
 /// 全局 Deferred 材质桥期间，显式辅助 PBR 相机持有的最小兼容租约。

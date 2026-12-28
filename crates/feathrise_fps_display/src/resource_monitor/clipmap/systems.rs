@@ -3,7 +3,7 @@
 use super::resources::*;
 use bevy::prelude::*;
 use feathrise_scene_content::{SceneInstanceRootRequest, SceneTerrainDisplayLodStatus};
-use feathrise_scene::{SubsceneActive, SubsceneInstance};
+use feathrise_scene_world::{SubsceneActive, SubsceneInstance};
 use feathrise_scene_core::residency::InstanceResourceTable;
 use crate::resources::{ResourceMonitorPage, ResourceMonitorState};
 use std::ops::Bound::{Excluded, Unbounded};

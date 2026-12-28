@@ -1,16 +1,10 @@
 //! 在共享面角数据上补齐 Bevy 显示属性，调用方负责后台调度和资产安装。
 
 use bevy_math::Vec3;
-use bevy_mesh::{Indices, Mesh, MeshVertexAttribute, PrimitiveTopology, VertexFormat};
+use bevy_mesh::{Indices, Mesh, PrimitiveTopology};
 use bevy_shape::Aabb3d;
 
-use feathrise_mesh_core::{EditableMeshGeometry, expand_triangles};
-
-/// 声明UV1承载作者真实边编码；私有固定ID排在标准属性之后，不改变原属性偏移或正式Shader输入。
-/// 额外Float32使完整顶点步长增加4字节，避免与普通UV1网格共用源管线/多重绘制批次；无需逐实体提取标记。
-pub const ATTRIBUTE_AUTHORING_WIRE: MeshVertexAttribute = MeshVertexAttribute::new(
-    "AuthoringWire", 0x4155_5448_5749_5245, VertexFormat::Float32,
-);
+use feathrise_mesh_core::{ATTRIBUTE_AUTHORING_WIRE, EditableMeshGeometry, expand_triangles};
 
 /// 正式显示与编辑幽灵共用十二三角及逐三角法线，非平面四边面不会假装成单一平面。
 /// 输入必须先通过目标validate；固定36顶点和36索引的构造预算与场景规模无关。
@@ -99,7 +93,7 @@ mod tests {
             let mut layouts = bevy_mesh::MeshVertexBufferLayouts::default();
             let authoring_layout = authoring.get_mesh_vertex_buffer_layout(&mut layouts);
             let plain_layout = plain.get_mesh_vertex_buffer_layout(&mut layouts);
-            assert!(authoring_layout.0.contains(ATTRIBUTE_AUTHORING_WIRE));
+            assert!(authoring_layout.0.contains(crate::ATTRIBUTE_AUTHORING_WIRE));
             assert!(!plain_layout.0.contains(ATTRIBUTE_AUTHORING_WIRE));
             let mut inputs = vec![Mesh::ATTRIBUTE_POSITION.at_shader_location(0), Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
                 Mesh::ATTRIBUTE_UV_0.at_shader_location(2), Mesh::ATTRIBUTE_UV_1.at_shader_location(3)];

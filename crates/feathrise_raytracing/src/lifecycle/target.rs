@@ -1,7 +1,7 @@
 //! 动态场景唯一地形的目标登记及存活验证。
 
 use bevy::{camera::RenderTarget, prelude::*}; // State、窗口目标、Query、Mesh3d与资源系统参数。
-use feathrise_scene::{
+use feathrise_scene_world::{
     ClipmapRaytracingAnchor, DynamicSceneRuntimePhase, DynamicSceneRuntimeStatus,
     DynamicSceneTerrainPrimitive, DynamicSparseClipmapPrimitive, SubsceneRuntimeStatus,
 }; // 动态场景必须复用场景运行时的完整Ready证据和正式地形标记。
@@ -25,7 +25,7 @@ pub(crate) fn observe_dynamic_scene_target(
         )>,
     >, // GPU平面环带不能冒充BLAS；仅接受经过完整高度准备的世界固定锚点。
     mut tracker: ResMut<RaytracingSceneTracker>, // 相同实体、Mesh和场景修订的稳定帧不推进代次。
-    terrain_sources: Option<Res<feathrise_scene::StaticTerrainRaytracingSources>>,
+    terrain_sources: Option<Res<feathrise_scene_world::StaticTerrainRaytracingSources>>,
 ) {
     if *scene.get() != ScenePhase::Active
         || status.phase != DynamicSceneRuntimePhase::Ready

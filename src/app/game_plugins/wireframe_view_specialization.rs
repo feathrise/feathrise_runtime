@@ -205,9 +205,18 @@ mod tests {
             1
         );
         assert_eq!(dirty.iter_to_dequeue(changed, &visible).count(), 1);
-        assert_eq!(dirty.iter_to_queue(changed, &visible, &pending).count(), 1);
+        // 与正式排队系统一样跨视图复用暂存集合，每次迭代由 Bevy 清空。
+        let mut queued_this_frame = default();
         assert_eq!(
-            dirty.iter_to_queue(unchanged, &visible, &pending).count(),
+            dirty
+                .iter_to_queue(changed, &visible, &pending, &mut queued_this_frame)
+                .count(),
+            1
+        );
+        assert_eq!(
+            dirty
+                .iter_to_queue(unchanged, &visible, &pending, &mut queued_this_frame)
+                .count(),
             0
         );
     }

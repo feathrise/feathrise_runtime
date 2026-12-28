@@ -40,7 +40,7 @@ pub(crate) fn sync_raytracing_request_from_settings(
 pub(crate) fn sync_clipmap_proxy_request(
     request: Res<RaytracingPrototypeRequest>,
     capability: Res<crate::resources::RaytracingCapability>,
-    mut clipmap: ResMut<feathrise_scene::ClipmapRaytracingRequest>,
+    mut clipmap: ResMut<feathrise_scene_world::ClipmapRaytracingRequest>,
 ) {
     let enabled = request.enabled && capability.available;
     if clipmap.enabled != enabled {

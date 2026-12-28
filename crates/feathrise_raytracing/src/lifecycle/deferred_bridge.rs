@@ -16,7 +16,7 @@ use feathrise_environment::{
     mesh_wind::TreeWindMaterial,
     terrain_surface::TerrainSurfaceMaterial,
 };
-use feathrise_scene::SparseClipmapSurfaceMaterial; // 真正显示的地表是两层 ExtendedMaterial，不能只预热隐藏内层。
+use feathrise_scene_world::SparseClipmapSurfaceMaterial; // 真正显示的地表是两层 ExtendedMaterial，不能只预热隐藏内层。
 use feathrise_vegetation::VegetationMeshBillboardMaterial; // AlphaMask远景公告板继续使用自有顶点Shader。
 use bevy_solari::prelude::SolariLighting; // 运行期新增或重载材质后只重置一次Solari时间历史。
 

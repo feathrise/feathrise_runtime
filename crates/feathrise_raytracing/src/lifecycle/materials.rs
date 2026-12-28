@@ -36,7 +36,7 @@ type SurfaceSourceData<'a> = (
 );
 type SurfaceSourceFilter = Or<(
     With<TerrainSurfaceCarrier>,
-    With<feathrise_scene::ClipmapRaytracingAnchor>,
+    With<feathrise_scene_world::ClipmapRaytracingAnchor>,
     With<TerrainVolumeSurface>,
 )>; // CPU 锚点不具备可见地表身份。
 

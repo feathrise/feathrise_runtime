@@ -23,7 +23,7 @@ pub(super) type StaticSourceData<'a> = (
 /// 只读取已经联合采用的有限集合，第17个实例即拒绝，不扫描普通摆放。
 pub(super) fn append(
     candidates: &mut Vec<SourceCandidate>,
-    published: &feathrise_scene::StaticTerrainRaytracingSources,
+    published: &feathrise_scene_world::StaticTerrainRaytracingSources,
     sources: &Query<StaticSourceData<'_>>,
     meshes: &Assets<Mesh>,
     revisions: &mut MeshRevisionRegistry,

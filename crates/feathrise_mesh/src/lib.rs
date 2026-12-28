@@ -3,5 +3,5 @@
 
 mod builtin;
 
-pub use builtin::{ATTRIBUTE_AUTHORING_WIRE, editable_cuboid_mesh, editable_mesh_mesh};
+pub use builtin::{editable_cuboid_mesh, editable_mesh_mesh};
 pub use feathrise_mesh_core::*;

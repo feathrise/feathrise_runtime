@@ -6,7 +6,7 @@ use feathrise_environment::vegetation::{
     VegetationMeshPrototypeRegistry, VegetationMeshRenderStats, VegetationPrototypeId,
 };
 use feathrise_scene_content::VegetationPresetRegistry;
-use feathrise_scene::DynamicVegetationStatus;
+use feathrise_scene_world::DynamicVegetationStatus;
 
 #[derive(SystemParam)]
 pub(super) struct MeshMonitorQueries<'w> {
