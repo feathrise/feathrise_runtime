@@ -49,13 +49,60 @@ impl From<Arc<SceneMotionTrack>> for PlacementMotion {
     fn from(track: Arc<SceneMotionTrack>) -> Self { Self::Legacy(track) }
 }
 
+/// 正式规划一次确定生成途径。灯光、风区随根就绪，内置网格还要核对可视子节点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementSource {
+    Scene,
+    DirectMesh,
+    BuiltinMesh,
+    LightOrWind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementReuse {
+    Rebuild,
+    SameBuildingRevision,
+    Allowed,
+}
+
+/// 与计划中的记录和运动快照一同冻结。实际实体、来源句柄和批次门仍须在交接时复核。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacementRoute {
+    pub source: PlacementSource,
+    pub reuse: PlacementReuse,
+    pub static_gltf_collision: bool,
+}
+
+impl PlacementRoute {
+    pub fn allows_reuse(self, active_revision: u64, planned_revision: u64) -> bool {
+        match self.reuse {
+            PlacementReuse::Rebuild => false,
+            PlacementReuse::SameBuildingRevision => active_revision == planned_revision,
+            PlacementReuse::Allowed => true,
+        }
+    }
+}
+
 /// 完整校验后持有的一项场景或单primitive实例计划。
 #[derive(Debug)]
 pub struct PendingPlacementPlan {
+    pub route: PlacementRoute,
     pub motion: Option<PlacementMotion>,
     pub record: ScenePlacementRecord, // 强句柄等待期保留文件内目标与原始变换的同一完整JSON快照。
     pub scene: Handle<WorldAsset>,  // Scene0继续作为同源GLTF解析与完整场景依赖的强句柄。
-    pub transform: Transform, // 已校验记录一次转换为Bevy运行时变换，不在生成帧重复计算。
+    pub rotation: Quat, // 保留已校验的四元数，避免从作者角度反算造成舍入差异。
+}
+
+impl PendingPlacementPlan {
+    /// 平移和缩放已由规划器原样写入记录，生成根时只组装一次，不再解析地形绑定。
+    #[inline]
+    pub fn transform(&self) -> Transform {
+        Transform {
+            translation: Vec3::from_array(self.record.translation),
+            rotation: self.rotation,
+            scale: Vec3::from_array(self.record.scale),
+        }
+    }
 }
 
 /// 一次正式摆放文件的有界增量规划事务。

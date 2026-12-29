@@ -7,6 +7,7 @@ use bevy::world_serialization::{WorldAsset, WorldAssetRoot};
 use feathrise_scene_content::{SceneId, ScenePlacementAssetTarget, ScenePlacementHeightMode, ScenePlacementRecord};
 
 use super::*;
+use feathrise_scene_placement::reuse_placement;
 use crate::shared::placement_data::resources::PendingPlacementPlan;
 use crate::shared::placement_data::components::ScenePlacementPrimitiveVisual;
 use crate::shared::placement_data::direct_mesh::{PendingPlacementPrimitive, check_primitive, spawn_primitive};
@@ -32,7 +33,10 @@ fn direct_root_keeps_scene_source_after_its_plan_is_released() {
         "asset_target":{"kind":"primitive", "mesh":0, "primitive":0, "collision":false},
         "translation":[0,0,0], "yaw_degrees":0, "scale":[1,1,1]
     })).unwrap();
-    let plan = PendingPlacementPlan { motion: None, record, scene, transform: Transform::IDENTITY };
+    let plan = PendingPlacementPlan {
+        route: reuse_placement(&record, false),
+        rotation: record.rotation(), motion: None, record, scene,
+    };
     let container = world.spawn_empty().id();
     let root = world.run_system_once(move |mut commands: Commands| {
         spawn_direct_root(&mut commands, &SceneId::parse("MAP-direct-source").unwrap(), &plan,
@@ -90,10 +94,11 @@ fn primitive_plan_spawns_exact_mesh_and_material_without_world_scene_root() {
                 scale: [1.0, 2.0, 1.0],
             };
             let plan = PendingPlacementPlan {
+                route: reuse_placement(&record, false),
+                rotation: record.rotation(),
                 motion: None,
                 record,
                 scene: Handle::<WorldAsset>::default(), // 同源Scene0只负责规划加载锚点，实体不得实例化它。
-                transform: Transform::from_xyz(3.0, 4.0, 5.0),
             };
             let asset = PendingPlacementPrimitive { mesh: expected_mesh.clone(), material: expected_material.clone() };
             check_primitive(&meshes, &plan.record.id, 6, 0, &asset).expect("静态primitive应允许直接生成");
@@ -204,11 +209,12 @@ fn skinned_primitive_is_rejected_by_direct_mesh_guard() {
                 scale: [1.0, 1.0, 1.0],          // 保持原始比例。
             }; // 完成最小正式记录。
             let plan = PendingPlacementPlan {
+                route: reuse_placement(&record, false),
+                rotation: record.rotation(),
                 motion: None,
                 // 使用候选生成函数的真实计划结构。
                 record,                                 // 保留作者目标和诊断身份。
                 scene: Handle::<WorldAsset>::default(), // 同源Scene0锚点不应被生成。
-                transform: Transform::IDENTITY,         // 生成前不应采用任何变换。
             }; // 完成单项候选计划。
             let asset = PendingPlacementPrimitive { mesh: skinned_handle.clone(),
                 material: Handle::<StandardMaterial>::Uuid(Uuid::from_u128(303), PhantomData) };

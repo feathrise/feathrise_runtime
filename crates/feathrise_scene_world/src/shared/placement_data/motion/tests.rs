@@ -451,7 +451,7 @@ fn cinematic_scene_clip_samples_match_playback_modes_without_fixed_steps() {
     }
 }
 
-fn manual_motion_app() -> (App, Arc<SceneMotionClips>) {
+pub(in crate::shared::placement_data) fn manual_motion_app() -> (App, Arc<SceneMotionClips>) {
     manual_motion_app_with_triggers(json!([{
         "center":[0,1,0],"half_extents":[2,1,2],"enter":"play","exit":"reverse"
     }]))

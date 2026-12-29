@@ -2,3 +2,5 @@
 pub mod collision;
 mod mesh_lod;
 pub mod planning;
+mod reuse;
+pub use reuse::reuse_placement;

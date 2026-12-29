@@ -106,26 +106,10 @@ pub struct ScenePlacementInstance {
 impl ScenePlacementInstance {
     /// 为当前作者会话的一条已校验摆放记录建立活动预览根身份。
     pub fn new(scene_id: &SceneId, record: &ScenePlacementRecord) -> Self {
-        Self {
-            scene_id: scene_id.clone(),                // 预览根只证明创建它的当前草稿场景。
-            id: record.id.clone(),                 // 稳定记录ID与其余结构字段来自同一不可变快照。
-            editor: record.editor.clone(),
-            asset_path: record.asset_path.clone(), // 后续换资产必须重建预览，不能原地漂移证据。
-            asset_target: record.asset_target.clone(), // 作者网格只共享不可变来源；保存和恢复保持同一子资产。
-            building_preset_id: record.building_preset_id.clone(), // 预览根冻结创建时的规范建筑身份。
-            terrain_patch: record.terrain_patch.clone(),
-            collision_layer: record.collision_layer,
-            mesh_lod: record.mesh_lod,
-            translation: record.translation, // 数组是Copy，不产生额外堆分配。
-            rotation: record.rotation(),
-            scale: record.scale,             // 保留作者原始缩放值供精确比较。
-            gate: PlacementInstanceGate::new(true), // 编辑器独立预览根创建后立即属于作者活动集合。
-            previous_gate: None,
-            authoring_version: None,
-        }
-    } // 完成摆放根身份构造。
+        Self::new_pending(scene_id, record, PlacementInstanceGate::new(true))
+    }
 
-    /// 为隐藏正式候选建立共享批次身份；只有整批原子采用后才会变为活动。
+    /// 作者预览传入独立活动门，正式候选传入共享等待门。两者只在门的归属上有差异。
     pub(super) fn new_pending(
         scene_id: &SceneId,
         record: &ScenePlacementRecord,
@@ -184,16 +168,13 @@ impl ScenePlacementInstance {
     /// 更新同一内置摆放的作者快照，保留所属批次的采用与退役门。
     /// 【功能设计】属性热改不能用独立活动门替换正式共享门，否则旧批次退役后仍会冒充可编辑根。
     pub fn with_updated_record(&self, record: &ScenePlacementRecord) -> Option<Self> {
-        if self.id != record.id || self.asset_path != record.asset_path
+        if !self.same_source(record)
             || !self.asset_target.is_builtin() || !record.asset_target.is_builtin()
             || self.asset_target.is_builtin_mesh() != record.asset_target.is_builtin_mesh()
         {
             return None; // 切换记录或外部资产必须重建正式身份，不能借用本根原有信用。
         }
-        let mut updated = Self::new_pending(&self.scene_id, record, self.gate.clone());
-        updated.previous_gate = self.previous_gate.clone();
-        updated.authoring_version = Some(AuthoringVersion::default());
-        Some(updated) // 保留正式采用/退役门，同时撤销旧作者版本的保存回收租约。
+        Some(self.updated_snapshot(record))
     }
 
     /// 作者属性预览只更新LOD策略，保持原根的批次门和其他来源字段；正式保存仍走完整候选。
@@ -211,16 +192,20 @@ impl ScenePlacementInstance {
 
     /// 仅变换热改复用真实运行根；资产、碰撞与LOD结构变化仍走正式候选。
     pub fn with_updated_transform_record(&self, record: &ScenePlacementRecord) -> Option<Self> {
-        if self.id != record.id || self.asset_path != record.asset_path
-            || self.editor.components != record.editor.components
-            || self.asset_target != record.asset_target || self.building_preset_id != record.building_preset_id
-            || self.terrain_patch != record.terrain_patch || self.mesh_lod != record.mesh_lod || self.collision_layer != record.collision_layer {
+        if !self.same_source(record) || self.editor.components != record.editor.components
+            || !self.same_structure(record)
+        {
             return None;
         }
+        Some(self.updated_snapshot(record))
+    }
+
+    /// 热改只撤销旧作者版本的保存回收权，原批次门和取消后仍有效的旧门一并保留。
+    fn updated_snapshot(&self, record: &ScenePlacementRecord) -> Self {
         let mut updated = Self::new_pending(&self.scene_id, record, self.gate.clone());
         updated.previous_gate = self.previous_gate.clone();
         updated.authoring_version = Some(AuthoringVersion::default());
-        Some(updated)
+        updated
     }
 
     /// 同一作者记录跨批次沿用实体；候选失败时仍借旧活动门，采用后只借新门。
@@ -260,6 +245,19 @@ impl ScenePlacementInstance {
         self.terrain_patch.as_ref()
     }
 
+    fn same_source(&self, record: &ScenePlacementRecord) -> bool {
+        self.id == record.id && self.asset_path == record.asset_path
+    }
+
+    /// 变换热改和保存共同核对网格、建筑和碰撞身份。组件值由热改与旧根复用单独复核。
+    fn same_structure(&self, record: &ScenePlacementRecord) -> bool {
+        self.asset_target == record.asset_target
+            && self.building_preset_id == record.building_preset_id
+            && self.terrain_patch == record.terrain_patch
+            && self.collision_layer == record.collision_layer
+            && self.mesh_lod == record.mesh_lod
+    }
+
     /// 当前根是否对应同一份草稿记录。
     pub fn matches_record(
         &self,
@@ -267,13 +265,8 @@ impl ScenePlacementInstance {
         record: &ScenePlacementRecord,
     ) -> bool {
         self.scene_id == *scene_id // 跨场景同名placement首先失败关闭。
-            && self.id == record.id // 同图内稳定ID必须一致。
-            && self.asset_path == record.asset_path // GLB/GLTF文件来源必须与草稿完全一致。
-            && self.asset_target == record.asset_target // 文件内Scene0或子资产目标同样必须一致。
-            && self.building_preset_id == record.building_preset_id // 建筑分类和空间语义不能借用普通资产旧根证明。
-            && self.terrain_patch == record.terrain_patch
-            && self.collision_layer == record.collision_layer
-            && self.mesh_lod == record.mesh_lod
+            && self.same_source(record)
+            && self.same_structure(record)
             && self.translation == record.translation // 平移变化必须由对应预览或正式候选证明。
             && self.rotation == record.rotation() // 旋转变化不能借用旧根Ready。
             && self.scale == record.scale // 缩放变化不能借用旧根Ready。
@@ -404,6 +397,49 @@ mod builtin_record_update_tests {
         changed = source;
         changed.asset_target = ScenePlacementAssetTarget::Scene0;
         assert!(instance.with_updated_record(&changed).is_none());
+    }
+
+    #[test]
+    fn transform_edits_keep_batch_ownership_and_require_the_original_structure() {
+        let map = SceneId("MAP-transform".into());
+        let old = PlacementInstanceGate::new(true);
+        let next = PlacementInstanceGate::new(false);
+        let original = ScenePlacementInstance::new_pending(&map, &record(), old.clone());
+        let carried = original.carried_to(next.clone()).unwrap();
+        let mut changed = record();
+        changed.translation[0] = 4.;
+        changed.yaw_degrees = 20.;
+        changed.scale[1] = 2.;
+        let updated = carried.with_updated_transform_record(&changed).unwrap();
+        assert!(!carried.matches_record(&map, &changed));
+        assert!(updated.matches_record(&map, &changed));
+        assert_ne!(original.authoring_version(), updated.authoring_version());
+        next.retire();
+        assert!(updated.is_active() && !updated.is_pending());
+        old.retire();
+        assert!(!updated.is_active() && !updated.is_pending());
+
+        let preview = ScenePlacementInstance::new(&map, &changed);
+        assert!(preview.matches_record(&map, &changed));
+        assert!(!preview.matches_record(&SceneId("MAP-other".into()), &changed));
+        let changes: [fn(&mut ScenePlacementRecord); 7] = [
+            |r| r.id.push('2'),
+            |r| r.asset_path = "other.glb".into(),
+            |r| r.asset_target = ScenePlacementAssetTarget::Scene0,
+            |r| r.building_preset_id = Some("hall".into()),
+            |r| r.terrain_patch = Some(Default::default()),
+            |r| r.collision_layer = feathrise_scene_content::CollisionLayerId(1),
+            |r| r.mesh_lod = Some(Default::default()),
+        ];
+        for edit in changes {
+            let mut other = changed.clone();
+            edit(&mut other);
+            assert!(!preview.matches_record(&map, &other));
+            assert!(preview.with_updated_transform_record(&other).is_none());
+        }
+        Arc::make_mut(&mut changed.editor).components.insert("game.test".into(), serde_json::json!(1));
+        assert!(preview.matches_record(&map, &changed));
+        assert!(preview.with_updated_transform_record(&changed).is_none());
     }
 
     #[test]

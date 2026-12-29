@@ -57,6 +57,51 @@ fn active_terrain() -> (App, SceneId, Entity) {
 }
 
 #[test]
+fn placement_epoch_retires_only_the_discarded_instances_gpu_tickets() {
+    use crate::WaterGpuUploadQueue;
+    use feathrise_scene_core::residency::{SceneDetachedRoots, SceneInstanceDetached};
+
+    let (mut app, map, active) = active_terrain();
+    let candidate = terrain_candidate(&mut app, &map, "height", 2);
+    let world = app.world_mut();
+    world.init_resource::<WaterGpuUploadQueue>();
+    let warmup = |world: &mut World, instance| {
+        world.resource_mut::<SceneRuntimeScope>().instance = instance;
+        let entity = world.spawn((SceneInstanceDetached, Mesh3d::default(), Transform::IDENTITY)).id();
+        *world.resource_mut::<SceneRuntimeScope>() = default();
+        entity
+    };
+    // 同一路径新旧实例共用资产。候选既有多层预热，也有先于批次清理退出的独立预热。
+    let old = warmup(world, Some(active));
+    let first = warmup(world, Some(candidate));
+    let second = warmup(world, Some(candidate));
+    let early = warmup(world, Some(candidate));
+    let parent = warmup(world, None);
+    assert_eq!(table_mut::<SceneDetachedRoots>(world, candidate).0, [first, second, early]);
+    let mut submit = |entities| world.resource_mut::<WaterGpuUploadQueue>().submit_assets(
+        vec![Handle::<Mesh>::default().id()], vec![Handle::<StandardMaterial>::default().id().untyped()], entities,
+    );
+    let parent_ticket = submit(vec![parent]);
+    let layers = submit(vec![first, second]);
+    let active_ticket = submit(vec![old]);
+    let independent = submit(vec![early]);
+
+    world.resource_mut::<InstanceAssetJournalEpoch>().0 += 1;
+    drive(world); // 旧候选不再执行安装或撤销日程。
+    assert!(world.resource::<SubsceneRuntime>().candidate.is_none());
+    assert!(world.resource::<WaterGpuUploadQueue>().has_request(layers));
+    world.entity_mut(early).insert(bevy::ecs::entity_disabling::Disabled);
+    world.despawn(early);
+    world.despawn(parent); // 父图的原取消入口仍独占自己的票。
+    drive(world); // 正式游标回收其余离屏实体和实例资源表。
+    assert!(world.get_entity(first).is_err() && world.get_entity(second).is_err());
+    assert!(!world.resource::<InstanceResourceTable<SceneDetachedRoots>>().values.contains_key(&candidate));
+    let queue = world.resource::<WaterGpuUploadQueue>();
+    assert!(queue.has_request(active_ticket) && queue.has_request(parent_ticket));
+    assert!(!queue.has_request(layers) && !queue.has_request(independent), "废弃候选仍在等待 GPU 回执");
+}
+
+#[test]
 fn terrain_ground_epoch_rejects_replaced_retired_and_switched_surfaces_but_keeps_page_changes() {
     use crate::scenes::dynamic_scene::{
         TerrainQuerySources, clipmap::{DynamicClipmapGroundSurface, test_ground_snapshot},

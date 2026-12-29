@@ -175,10 +175,11 @@ impl PlacementPlanner for BatchPlanner {
                 }
             }
             planning.plans.push(PendingPlacementPlan {
+                route: crate::reuse_placement(&record, motion.is_some()),
                 motion,
                 record,       // 已校验完整快照移入候选计划。
                 scene,                        // Scene0锚点与上述记录的asset_path精确对应。
-                transform, // 变换不在候选生成帧重新校验或转换。
+                rotation: transform.rotation, // 平移和缩放取上方同一份已解析记录。
             });
             planning.next_record += 1; // 只有计划所有权完整存入后才推进文档游标。
             advance.records_completed += 1;

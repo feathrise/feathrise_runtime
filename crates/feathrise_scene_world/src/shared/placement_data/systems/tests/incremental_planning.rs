@@ -18,6 +18,8 @@ use crate::shared::placement_data::resources::{
     PendingPlacementRevision, PlacementSceneLoadTracker,
 }; // 新修订取消测试通过唯一写侧资源进行。 // 候选夹具携带“已完成但无建筑”的正式净空快照。
 
+mod reuse;
+
 const LARGE_SCENE_FIXTURE_COUNT: usize = 8_320;
 const TEST_BUILDING_PRESET_REVISION: u64 = 17; // 所有规划阶段固定到同一份空建筑目录。
 
@@ -71,6 +73,8 @@ fn builtin_cuboid_planning_never_tracks_a_fake_scene_dependency() {
     assert!(advance.complete);
     let (pending, tracker) = planning::finish_planning(work);
     assert_eq!(pending.plans.len(), 1);
+    assert_eq!(pending.plans[0].route.source, feathrise_scene_model::planning::PlacementSource::BuiltinMesh);
+    assert!(pending.plans[0].route.allows_reuse(1, 2));
     assert!(tracker.scene_ids.is_empty());
     assert!(tracker.scene_checks.is_empty());
 }
@@ -149,11 +153,13 @@ fn volume_stream_carrier_is_validated_without_loading_scene_or_cutting_author_bb
 
 /// 构造一项已经完成校验、等待候选生成的强句柄计划。
 fn pending_plan(index: usize) -> PendingPlacementPlan {
+    let record = record(index);
     PendingPlacementPlan {
+        route: feathrise_scene_placement::reuse_placement(&record, false),
         motion: None,
-        record: record(index),                  // 每项拥有独立稳定ID和有界作者快照。
+        record,                                 // 每项拥有独立稳定ID和有界作者快照。
         scene: Handle::<WorldAsset>::default(), // 弱默认句柄足以验证析构预算。
-        transform: Transform::IDENTITY,         // 测试不进入真实实体生成。
+        rotation: Quat::IDENTITY,               // 测试不进入真实实体生成。
     }
 }
 

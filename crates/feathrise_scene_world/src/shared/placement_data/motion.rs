@@ -192,3 +192,5 @@ fn sample(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::manual_motion_app;

@@ -78,6 +78,7 @@ pub(super) fn install(app: &mut App) {
         .add_observer(physics::consolidate_static_bodies)
         .add_observer(physics::repair_collider_body)
         .add_observer(physics::consolidate_late_owned_bodies)
+        .add_observer(crate::WaterGpuUploadQueue::retire_instance_warmup)
         .add_resident_systems(PreUpdate, driver::invalidate_submaps_for_placement_changes)
         .add_resident_systems(Update, driver::drive.after(SceneInstanceGraphPublishSet)
             .before(crate::SceneApplicationSet::PublishSource)

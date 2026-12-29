@@ -3,6 +3,7 @@
 use feathrise_scene_core::residency::InstanceQuery; // 实例实体查询只借用当前来源域。
 use feathrise_scene_core::residency::{InstanceResMut}; // 每个子场景借用独立状态，父图保留原资源。
 use bevy::prelude::*; // 候选实体生成、场景根强持有、容器显隐与固定预算标记清理。
+use feathrise_scene_model::planning::PlacementSource;
 use feathrise_scene_content::SceneId; // 候选容器名称继续使用重建系统已解析的当前场景身份。
 use avian3d::prelude::{RigidBody, RigidBodyDisabled}; // 所有内置盒共享禁用候选刚体，采用/退役只切换一次物理门。
 
@@ -114,15 +115,16 @@ fn spawn_direct_root(
     commands: &mut Commands, scene_id: &SceneId, plan: &PendingPlacementPlan,
     staging_root: Entity, gate: &PlacementInstanceGate, generation: u32, revision: u32,
 ) -> Entity {
+    let transform = plan.transform();
     let mut root = commands.spawn((
         Name::new(format!("场景子资产实例_{}", plan.record.id)),
-        plan.transform, Visibility::Inherited,
+        transform, Visibility::Inherited,
         ScenePlacementInstance::new_pending(scene_id, &plan.record, gate.clone()),
         PlacementDirectSource(plan.scene.clone()), // 直接图元同样由真实活动根保活完整来源。
         PlacementPendingInstance, PlacementPendingRevision { generation, revision }, ChildOf(staging_root),
     ));
     if let Some(track) = &plan.motion {
-        super::super::motion::spawn(&mut root, plan.transform, &plan.record, track.clone());
+        super::super::motion::spawn(&mut root, transform, &plan.record, track.clone());
     }
     root.id()
 }
@@ -130,7 +132,7 @@ fn spawn_direct_root(
 /// 只在完整图元组生成之后启动真实网格碰撞；此前候选保持隐藏且没有 Ready 信用。
 fn finish_direct_root(commands: &mut Commands, root: Entity, plan: &PendingPlacementPlan) -> bool {
     let requires_collision = plan.motion.is_none() && (plan.record.building_preset_id.is_some()
-        || plan.record.terrain_patch.is_some() || plan.record.asset_target.has_gltf_collision());
+        || plan.record.terrain_patch.is_some() || plan.route.static_gltf_collision);
     let mut root_commands = commands.entity(root);
     if let Some(collision) = building_placement_collision(&plan.record) {
         root_commands.insert(collision).insert(PlacementBuildingCollisionGeneration::default())
@@ -153,10 +155,11 @@ fn spawn_ready_placement(
     generation: u32,
     revision: u32,
 ) -> Result<(Entity, bool), String> {
-    if plan.record.asset_target.is_builtin() {
+    let transform = plan.transform();
+    if matches!(plan.route.source, PlacementSource::BuiltinMesh | PlacementSource::LightOrWind) {
         let mut root_commands = commands.spawn((
             Name::new(format!("场景内置摆放_{}", plan.record.id)),
-            plan.transform,
+            transform,
             Visibility::Inherited,
             ScenePlacementInstance::new_pending(scene_id, &plan.record, gate.clone()),
             PlacementPendingInstance,
@@ -164,18 +167,18 @@ fn spawn_ready_placement(
             ChildOf(staging_root),
         ));
         if let Some(track) = &plan.motion {
-            super::super::motion::spawn(&mut root_commands, plan.transform, &plan.record, track.clone());
+            super::super::motion::spawn(&mut root_commands, transform, &plan.record, track.clone());
         }
         let root = root_commands.observe(super::super::settlement::on_builtin_visual_ready).id();
         super::super::builtin::spawn_builtin_placement_visual(commands, root, plan.record.asset_target.clone());
         // 灯光与风区组件随根的同一批命令安装；网格须等实际几何与碰撞的完成回执。
-        return Ok((root, !plan.record.asset_target.is_builtin_mesh()));
+        return Ok((root, plan.route.source == PlacementSource::LightOrWind));
     }
     {
         let mut root_commands = commands.spawn((
             Name::new(format!("场景实例_{}", plan.record.id)),
             WorldAssetRoot(plan.scene.clone()),
-            plan.transform,
+            transform,
             ScenePlacementInstance::new_pending(scene_id, &plan.record, gate.clone()),
             PlacementPendingInstance,
             PlacementPendingRevision {
@@ -184,7 +187,7 @@ fn spawn_ready_placement(
             },
             ChildOf(staging_root),
         ));
-        if plan.motion.is_none() && plan.record.asset_target.is_scene0()
+        if plan.motion.is_none() && plan.route.source == PlacementSource::Scene
             && plan.record.terrain_patch.is_none() && plan.record.building_preset_id.is_none()
             && std::path::Path::new(&plan.record.asset_path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
         {
@@ -204,7 +207,7 @@ fn spawn_ready_placement(
                 .observe(super::super::settlement::on_placement_building_collision_ready);
         }
         if let Some(track) = &plan.motion {
-            super::super::motion::spawn(&mut root_commands, plan.transform, &plan.record, track.clone());
+            super::super::motion::spawn(&mut root_commands, transform, &plan.record, track.clone());
         } else if let Some(collision) = super::super::terrain_placement_collision(&plan.record) {
             root_commands
                 .insert(collision)
@@ -237,7 +240,7 @@ fn spawn_placement_batch(
         let plan = &pending.plans[staging.next_plan];
         let mut refresh = None;
         if staging.direct_mesh.is_none()
-            && let Some(found) = reuse::reuse_placement(commands, &pending.scene_id, plan, staging, active, reusable_roots) {
+            && let Some(found) = reuse::stage_reused_placement(commands, &pending.scene_id, plan, staging, active, reusable_roots) {
             match found {
                 reuse::Reuse::Carried(entity, ready) => {
                     if ready { staging.ready_roots.insert(entity); }
@@ -250,9 +253,7 @@ fn spawn_placement_batch(
                 reuse::Reuse::Refresh(root, source) => refresh = Some((root, source)),
             }
         }
-        let (entity, immediately_ready) = if matches!(&plan.record.asset_target,
-            feathrise_scene_content::ScenePlacementAssetTarget::Mesh { .. }
-                | feathrise_scene_content::ScenePlacementAssetTarget::Primitive { .. }) {
+        let (entity, immediately_ready) = if plan.route.source == PlacementSource::DirectMesh {
             if staging.direct_mesh.is_none() {
                 let (root, previous) = match refresh {
                     Some((root, source)) => (root, Some(source)),
@@ -300,7 +301,7 @@ fn spawn_placement_batch(
         staging.roots.push(entity); // 采用时不扫描世界，只解除本候选已知根的隔离标记。
         if plan.record.terrain_patch.is_some() {
             staging.terrain_roots.push(entity);
-        } else if plan.motion.is_none() && plan.record.asset_target.has_gltf_collision() {
+        } else if plan.route.static_gltf_collision {
             staging.primitive_collision_roots.push(entity);
         }
         staging.next_plan += 1; // 根及全部图元、observer命令完整建立后才推进。

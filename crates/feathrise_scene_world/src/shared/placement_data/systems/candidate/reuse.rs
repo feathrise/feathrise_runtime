@@ -88,7 +88,7 @@ pub(super) enum Reuse {
 }
 
 /// 命中ID仅是线索，正式作者记录必须完全一致才有权沿用原Entity。
-pub(super) fn reuse_placement(
+pub(super) fn stage_reused_placement(
     commands: &mut Commands,
     map: &SceneId,
     plan: &PendingPlacementPlan,
@@ -97,13 +97,8 @@ pub(super) fn reuse_placement(
     roots: &PlacementReuseInputs,
 ) -> Option<Reuse> {
     let active = active?;
-    // 地形根依赖本批次洞口/碰撞发布票据，仍由原完整地形候选处理；普通对象沿用运行状态。
-    if plan.record.terrain_patch.is_some()
-        || (plan.motion.is_none() && plan.record.asset_target.has_gltf_collision()) // 静态 GLB 碰撞仍须对应新网格。
-        || plan.record.terrain_binding.is_some()
-        || (plan.record.building_preset_id.is_some()
-            && active.building_preset_revision != staging.building_preset_revision)
-    {
+    // 记录本身的限制随规划冻结，建筑目录仍以当前两批的实际修订为准。
+    if !plan.route.allows_reuse(active.building_preset_revision, staging.building_preset_revision) {
         return None;
     }
     let entity = staging
@@ -115,7 +110,7 @@ pub(super) fn reuse_placement(
     let (instance, asset, direct_source, collision_generation, collision_ready, builtin_visual, motion, source_collision, source_grounding) =
         roots.roots.get(entity).ok()?;
     // 作者记录没变也可能换成冻结来源；旧 WorldAsset 不能借新候选的身份继续复用。
-    if plan.record.asset_target.is_scene0() && asset.is_none_or(|asset| asset.0.id() != plan.scene.id()) {
+    if plan.route.source == PlacementSource::Scene && asset.is_none_or(|asset| asset.0.id() != plan.scene.id()) {
         return None;
     }
     if source_grounding || source_collision.is_some_and(|source| source.is_tracked()) {
@@ -130,10 +125,7 @@ pub(super) fn reuse_placement(
     if instance.editor_components() != &plan.record.editor.components || !instance.matches_record(map, &plan.record) {
         return None;
     }
-    if matches!(&plan.record.asset_target,
-        feathrise_scene_content::ScenePlacementAssetTarget::Mesh { .. }
-            | feathrise_scene_content::ScenePlacementAssetTarget::Primitive { .. })
-    {
+    if plan.route.source == PlacementSource::DirectMesh {
         let source = direct_source?;
         if source.0.id() != plan.scene.id() {
             // 换源仍必须逐图元等待新资产。没有原始图元地址或依赖碰撞的对象走完整候选。
@@ -143,7 +135,7 @@ pub(super) fn reuse_placement(
     }
     // Avian 会连同旧刚体销毁仍由它持有的 ColliderOf 实体，即使网格的 ChildOf 已经搬走。
     // 缺网格或碰撞仍属于将退役批次时，走原隐藏候选，在新批次下准备完整网格和碰撞后再交接。
-    if plan.record.asset_target.is_builtin_mesh()
+    if plan.route.source == PlacementSource::BuiltinMesh
         && !builtin_visual
             .and_then(|visual| roots.builtin_visuals.get(visual.0).ok())
             .is_some_and(|(parent, collider)| {

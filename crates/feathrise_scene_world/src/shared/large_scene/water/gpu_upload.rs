@@ -6,6 +6,7 @@
 
 use bevy::{
     asset::{AssetId, UntypedAssetId},
+    ecs::entity_disabling::Disabled,
     pbr::{PreparedMaterial, SpecializedMaterialPipelineCache},
     prelude::*,
     render::{
@@ -20,6 +21,7 @@ use bevy::{
 };
 
 use super::painted::StagedWaterSurface;
+use feathrise_scene_core::residency::{SceneInstanceDetached, SceneInstanceOwner};
 use std::sync::Arc;
 
 pub use feathrise_scene_model::water::MAX_WATER_GPU_UPLOAD_BYTES_PER_FRAME;
@@ -142,6 +144,28 @@ impl WaterGpuUploadQueue {
     /// 采用、失败或换代都撤销目标；迟到回执因ticket永不复用而自然失效。
     pub fn retire(&mut self, ticket: WaterGpuUploadTicket) {
         self.requests.retain(|request| request.ticket != ticket);
+    }
+
+    /// 整个子场景退役后不再执行各域的撤销日程。每票只用该批独占的首个预热实体认领，
+    /// 随原离屏根清理撤票，既不扫描历史根，也不因父图或同源实例的资产相同而误撤。
+    pub(crate) fn retire_instance_warmup(
+        event: On<Despawn<SceneInstanceDetached>>,
+        warmups: Query<(), (With<SceneInstanceOwner>, With<Mesh3d>, Allow<Disabled>)>,
+        queue: Option<ResMut<Self>>,
+    ) {
+        let Some(mut queue) = queue else { return };
+        if !warmups.contains(event.entity) { return; }
+        if let Some(ticket) = queue.requests.iter()
+            .find(|request| request.warmup_entities.first() == Some(&event.entity))
+            .map(|request| request.ticket)
+        {
+            queue.retire(ticket);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_request(&self, ticket: WaterGpuUploadTicket) -> bool {
+        self.requests.iter().any(|request| request.ticket == ticket)
     }
 }
 

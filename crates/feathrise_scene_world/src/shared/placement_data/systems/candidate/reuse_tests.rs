@@ -125,8 +125,9 @@ fn begin(app: &mut App, records: Vec<feathrise_scene_content::ScenePlacementReco
         plans: records
             .into_iter()
             .map(|record| PendingPlacementPlan {
+                route: feathrise_scene_placement::reuse_placement(&record, false),
                 motion: None,
-                transform: Transform::from_translation(Vec3::from_array(record.translation)),
+                rotation: record.rotation(),
                 record,
                 scene: Default::default(),
             })

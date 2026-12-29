@@ -292,7 +292,8 @@ fn shared_source_cancels_across_frames_then_updates_all_original_entities() {
             let mut record = plans[0].record.clone();
             record.id = format!("copy-{index}");
             plans.push(PendingPlacementPlan {
-                record, scene: plans[0].scene.clone(), transform: plans[0].transform, motion: None,
+                route: feathrise_scene_placement::reuse_placement(&record, false),
+                record, scene: plans[0].scene.clone(), rotation: plans[0].rotation, motion: None,
             });
         }
     };
