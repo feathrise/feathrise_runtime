@@ -25,6 +25,16 @@ pub struct PaintSurfaceHit {
     pub normal: Vec3,
 }
 
+impl From<feathrise_scene_world::terrain_ray::PaintSurface> for PaintSurfaceSnapshot {
+    fn from(source: feathrise_scene_world::terrain_ray::PaintSurface) -> Self {
+        Self {
+            instance_path: source.instance_path,
+            geometry_revision: source.geometry_revision,
+            geometry: source.geometry.into(),
+        }
+    }
+}
+
 impl PaintSurfaceSnapshot {
     /// 二维密度只消费真正的高度外表面，洞内使用三维地形载体。
     /// 缺页与失败必须保留明确状态，不能在后台批次中被当作“没有面”跳过。

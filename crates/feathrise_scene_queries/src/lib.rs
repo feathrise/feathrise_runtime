@@ -136,15 +136,32 @@ impl TerrainObjectRaySnapshot {
                 .is_some_and(|(surface, _)| surface.distance(point) < 0.05),
         }
     }
+    /// 垂直承托只接受朝上的真实面；对象缩放时法线按逆转置矩阵换回世界。
+    pub fn support_below(&self, origin: Vec3, distance: f32) -> Option<Vec3> {
+        match self.support_below_status(origin, distance) { ClipmapGroundHit::Hit(point) => Some(point), _ => None }
+    }
+    pub fn ray(&self, origin: Vec3, direction: Vec3) -> Option<Vec3> {
+        match self.ray_status(origin, direction) {
+            ClipmapGroundHit::Hit(point) => Some(point),
+            _ => None,
+        }
+    }
+}
+
+mod snapshot;
+use feathrise_scene_world::terrain_ray::{Geometry, TerrainSolver};
+
+// 旧快照和只读索引借用同一份几何，以下是唯一的射线和承托实现。
+impl TerrainSolver for TerrainObjectRaySnapshot {
     /// 字段投射也使用真实三维面与逆转置法线；调用方在worker中执行密集射线。
-    pub fn ray_surface(&self, origin: Vec3, direction: Vec3, maximum: f32) -> Option<(Vec3,Vec3)> {
+    fn ray_surface(source: Geometry<'_>, origin: Vec3, direction: Vec3, maximum: f32) -> Option<(Vec3,Vec3)> {
         let direction = direction.try_normalize()?;
-        match self {
-            Self::Mesh(collider, frame) => {
+        match source {
+            Geometry::Mesh(collider, frame) => {
                 let query = TerrainMeshQuery::new(collider.clone(), frame.source_to_world).ok()?;
                 query.ray_normal(origin, direction, maximum).map(|(distance,normal)| (origin+direction*distance,normal))
             }
-            Self::Clipmap(ground, frame) => {
+            Geometry::Clipmap(ground, frame) => {
                 let local_direction = frame.world_to_source.transform_vector3(direction);
                 let scale = local_direction.length();
                 let (point,normal) = ground.ray_surface(frame.to_local(origin), local_direction/scale, maximum*scale)?;
@@ -152,13 +169,9 @@ impl TerrainObjectRaySnapshot {
             }
         }
     }
-    /// 垂直承托只接受朝上的真实面；对象缩放时法线按逆转置矩阵换回世界。
-    pub fn support_below(&self, origin: Vec3, distance: f32) -> Option<Vec3> {
-        match self.support_below_status(origin, distance) { ClipmapGroundHit::Hit(point) => Some(point), _ => None }
-    }
-    pub fn support_below_status(&self, origin: Vec3, distance: f32) -> ClipmapGroundHit {
-        match self {
-            Self::Clipmap(ground, frame) => {
+    fn support_below_status(source: Geometry<'_>, origin: Vec3, distance: f32) -> ClipmapGroundHit {
+        match source {
+            Geometry::Clipmap(ground, frame) => {
                 if !source_up_is_world_up(*frame) {
                     return ground.support_below_in_frame(origin, distance, *frame);
                 }
@@ -169,7 +182,7 @@ impl TerrainObjectRaySnapshot {
                     status => status,
                 }
             }
-            Self::Mesh(collider, frame) => {
+            Geometry::Mesh(collider, frame) => {
                 let Ok(query) = TerrainMeshQuery::new(collider.clone(), frame.source_to_world) else { return ClipmapGroundHit::Failed; };
                 match query.ray_normal(origin,Vec3::NEG_Y,distance) {
                     Some((distance,normal)) if normal.y > 0.05 => ClipmapGroundHit::Hit(origin + Vec3::NEG_Y*distance),
@@ -180,12 +193,12 @@ impl TerrainObjectRaySnapshot {
     }
     /// 【功能设计】网格吸附沿实际对象的原承托层移动；输入与返回均为世界坐标。
     /// 只在调用方唯一后台查询槽执行，共享原BVH并仅收集XZ线段穿越的真实三角面。
-    pub fn sample_support_along_surface(&self, point: Vec3, target_xz: Vec2) -> ClipmapGroundHit {
+    fn sample_support_along_surface(source: Geometry<'_>, point: Vec3, target_xz: Vec2) -> ClipmapGroundHit {
         if !point.is_finite() || !target_xz.is_finite() {
             return ClipmapGroundHit::Failed;
         }
-        match self {
-            Self::Mesh(collider, frame) => {
+        match source {
+            Geometry::Mesh(collider, frame) => {
                 let Ok(query) = TerrainMeshQuery::new(collider.clone(), frame.source_to_world) else {
                     return ClipmapGroundHit::Failed;
                 };
@@ -194,7 +207,7 @@ impl TerrainObjectRaySnapshot {
                 feathrise_terrain::follow_terrain_surface(point, target_xz, triangles)
                     .map_or(ClipmapGroundHit::Miss, ClipmapGroundHit::Hit)
             }
-            Self::Clipmap(ground, frame) => {
+            Geometry::Clipmap(ground, frame) => {
                 if !source_up_is_world_up(*frame) {
                     return ground.support_along_surface_in_frame(point, target_xz, *frame);
                 }
@@ -209,10 +222,10 @@ impl TerrainObjectRaySnapshot {
         }
     }
     /// 真实三角范围只供后台索引构建；不按源码初始高度截断洞底或边界体素盖印。
-    pub fn mesh_bounds(&self) -> Option<(Vec3, Vec3)> {
-        match self {
-            Self::Mesh(shape,frame) => TerrainMeshQuery::new(shape.clone(),frame.source_to_world).ok().map(|query|query.bounds()),
-            Self::Clipmap(ground,frame) => ground.surface_bounds().map(|(min,max)| {
+    fn mesh_bounds(source: Geometry<'_>) -> Option<(Vec3, Vec3)> {
+        match source {
+            Geometry::Mesh(shape,frame) => TerrainMeshQuery::new(shape.clone(),frame.source_to_world).ok().map(|query|query.bounds()),
+            Geometry::Clipmap(ground,frame) => ground.surface_bounds().map(|(min,max)| {
                 let center=frame.to_world((min+max)*0.5); let half=(max-min)*0.5;
                 let matrix=frame.source_to_world; let world_half=matrix.transform_vector3(Vec3::X).abs()*half.x
                     +matrix.transform_vector3(Vec3::Y).abs()*half.y+matrix.transform_vector3(Vec3::Z).abs()*half.z;
@@ -220,19 +233,12 @@ impl TerrainObjectRaySnapshot {
             }),
         }
     }
-    pub fn ray(&self, origin: Vec3, direction: Vec3) -> Option<Vec3> {
-        match self.ray_status(origin, direction) {
-            ClipmapGroundHit::Hit(point) => Some(point),
-            _ => None,
-        }
-    }
-
     /// 悬停可以忽略缺页，正式落笔必须知道上层是否已完成。同一次世界射线保留完整四态。
-    pub fn ray_status(&self, origin: Vec3, direction: Vec3) -> ClipmapGroundHit {
+    fn ray_status(source: Geometry<'_>, origin: Vec3, direction: Vec3) -> ClipmapGroundHit {
         if !origin.is_finite() { return ClipmapGroundHit::Failed; }
         let Some(direction) = direction.try_normalize() else { return ClipmapGroundHit::Failed; };
-        match self {
-            Self::Clipmap(ground, frame) => {
+        match source {
+            Geometry::Clipmap(ground, frame) => {
                 let Some(local) = frame.world_to_source.transform_vector3(direction).try_normalize() else {
                     return ClipmapGroundHit::Failed;
                 };
@@ -242,7 +248,7 @@ impl TerrainObjectRaySnapshot {
                 }
             }
             // 无效变换不能作为空命中放行后层。距离与法线仍共用同一真实三角面查询。
-            Self::Mesh(collider, frame) => {
+            Geometry::Mesh(collider, frame) => {
                 let Ok(query) = TerrainMeshQuery::new(collider.clone(), frame.source_to_world)
                     else { return ClipmapGroundHit::Failed; };
                 query.ray(origin, direction, 1_000_000.0).map_or(ClipmapGroundHit::Miss,

@@ -12,6 +12,8 @@ pub mod author_view;
 #[doc(hidden)]
 pub use scenes::dynamic_scene::TerrainMeshQuery;
 #[doc(hidden)]
+pub mod terrain_ray;
+#[doc(hidden)]
 pub use shared::placement_data::{SourceGroundNode, SourceGroundSolver, SourceMeshHeight};
 pub use application::{SceneViewLayers, ScenePhysicsPolicy, SceneApplicationHooks, SceneApplicationStartupStatus, SceneApplicationSet, SceneCollisionParticipant, SceneRuntimeObserver, VegetationInteractionSource, WaterInteractionSource};
 pub use scenes::dynamic_scene::sources::SceneRuntimeCatalog;

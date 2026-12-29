@@ -171,3 +171,35 @@ fn cold_support_waits_for_the_real_page_and_keeps_the_original_residency() {
         ClipmapGroundHit::WaitingForHeight
     );
 }
+
+#[test]
+fn published_geometry_and_sdk_snapshots_share_the_same_surface_solver() {
+    type Solver = TerrainObjectRaySnapshot;
+    let check = |geometry: TerrainQueryGeometry, origin: Vec3| {
+        let snapshot = Solver::from(geometry.clone());
+        let ray = || Geometry::from(&geometry);
+        assert_eq!(<Solver as TerrainSolver>::mesh_bounds(ray()), snapshot.mesh_bounds());
+        for direction in [Vec3::NEG_Y, Vec3::ZERO] {
+            assert_eq!(<Solver as TerrainSolver>::ray_status(ray(), origin, direction), snapshot.ray_status(origin, direction));
+            assert_eq!(<Solver as TerrainSolver>::ray_surface(ray(), origin, direction, 40.), snapshot.ray_surface(origin, direction, 40.));
+        }
+        for depth in [0.1, 40.] {
+            assert_eq!(<Solver as TerrainSolver>::support_below_status(ray(), origin, depth),
+                snapshot.support_below_status(origin, depth));
+        }
+        if let Some(point) = snapshot.support_below(origin, 40.) {
+            let target = point.xz() + Vec2::splat(0.1);
+            assert_eq!(<Solver as TerrainSolver>::sample_support_along_surface(ray(), point, target),
+                snapshot.sample_support_along_surface(point, target));
+        }
+    };
+    let frame = SceneSourceFrame::from_transform(Transform::from_xyz(3., 7., -2.)
+        .with_rotation(Quat::from_rotation_z(-0.26)).with_scale(Vec3::new(0.7, 2., 1.3)));
+    check(TerrainQueryGeometry::Mesh(Collider::cuboid(4., 2., 4.), frame), frame.to_world(Vec3::ZERO) + Vec3::Y * 10.);
+    let mut ground = test_ground_snapshot();
+    let ClipmapGroundHit::Hit(local) = ground.sample_authoritative_surface(Vec2::new(20.3, 15.7)) else { panic!("真实高度页应就绪") };
+    let origin = frame.to_world(local) + Vec3::Y * 10.;
+    check(TerrainQueryGeometry::Clipmap(ground.clone(), frame), origin);
+    ground.ready = false;
+    check(TerrainQueryGeometry::Clipmap(ground, frame), origin);
+}
