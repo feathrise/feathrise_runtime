@@ -73,7 +73,7 @@ pub struct Packet {
 }
 impl Packet {
     /// 控制与画面使用同一工程身份。限制为可无损识别的整数序号和播放器能接收的有限时间。
-    pub(super) fn timeline(&self) -> Option<(u64, f32, bool)> {
+    pub fn timeline(&self) -> Option<(u64, f32, bool)> {
         let sequence = self.data["sequence"].as_u64()?;
         let cursor = self.data["cursor"].as_f64()?;
         (sequence > 0 && cursor >= 0. && (cursor as f32).is_finite())

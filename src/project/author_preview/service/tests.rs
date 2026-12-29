@@ -1,6 +1,22 @@
 //! 无GPU回归验证真实截图事件的所有权移动、迟到拒收、证据身份和非阻塞停止回执。
 use super::*;
 
+#[test]
+fn preview_packets_keep_the_legacy_type_and_timeline() {
+    use feathrise_editor_protocol::author_preview;
+    use std::any::TypeId;
+    assert_eq!(TypeId::of::<wire::Packet>(), TypeId::of::<author_preview::Packet>());
+    let packet = wire::Packet {
+        project: "sample".into(), session: 3, revision: 4, message: "timeline".into(),
+        kind: "skill".into(), data: serde_json::json!({"sequence": 8, "cursor": 2.5, "playing": false}),
+    };
+    let mut bytes = Vec::new();
+    wire::write(&mut bytes, &packet, &[]).unwrap();
+    let (control, pixels) = author_preview::read(&mut bytes.as_slice()).unwrap().unwrap();
+    assert_eq!(control.timeline(), Some((8, 2.5, false)));
+    assert!(pixels.is_empty());
+}
+
 type Fixture = (
     App,
     async_channel::Sender<Packet>,

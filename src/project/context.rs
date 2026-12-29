@@ -1,16 +1,17 @@
 //! 工程的不可变路径身份；调用方显式提供工程入口，不包含验证DLL的ABI或预检算法。
 
 use bevy::prelude::Resource;
+use feathrise_scene_data::project_descriptor::{self, read_descriptor_file};
+pub(crate) use feathrise_scene_data::project_descriptor::{ordinary, read_small_file, read_small_json};
+#[cfg(test)]
+use feathrise_scene_data::project_descriptor::DESCRIPTOR_FILE_NAME as TOML_DESCRIPTOR;
 use serde_json::Value;
 use std::{
-    fs::{self, File},
-    io::Read,
+    fs,
     path::{Component, Path, PathBuf},
 };
 
-const DESCRIPTOR_LIMIT: u64 = 64 * 1024;
-const TOML_DESCRIPTOR: &str = "feathrise.toml";
-const DESCRIPTOR_NAMES: [&str; 2] = [TOML_DESCRIPTOR, "editor-project.json"];
+const DESCRIPTOR_LIMIT: u64 = project_descriptor::DESCRIPTOR_MAX_BYTES as u64;
 const EXPORT_MARKER: &str = "feathrise-export.json";
 const ROOT_LIMIT: usize = 16;
 
@@ -23,24 +24,14 @@ pub struct ProjectContext {
 }
 
 impl ProjectContext {
-    /// 定位工程根的清单，供 RPG 等调用方沿用同一优先级。实际读取时仍需校验文件归属。
+    /// 沿用 SDK 旧入口，工程启动、编辑器和作者插件共享清单优先级。
     pub fn find_descriptor(root: &Path) -> Result<Option<PathBuf>, String> {
-        for name in DESCRIPTOR_NAMES {
-            let path = root.join(name);
-            match fs::symlink_metadata(&path) {
-                Ok(_) => return Ok(Some(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(error) => return Err(format!("工程清单不可读：{error}")),
-            }
-        }
-        Ok(None)
+        project_descriptor::find_descriptor(root)
     }
 
-    /// 读同一份工程清单，并复用普通文件与 64 KiB 的校验。
+    /// 读取本工程的受限清单，复用作者插件使用的同一个入口。
     pub fn read_descriptor(root: &Path) -> Result<Option<Value>, String> {
-        Self::find_descriptor(root)?
-            .map(|path| read_descriptor_file(&path))
-            .transpose()
+        project_descriptor::read_descriptor(root)
     }
 
     /// 调用方提供本次启动的 Cargo 入口目录；包名在工程 main 中取得，不能使用共享库的包身份。
@@ -178,43 +169,6 @@ fn text<'a>(value: &'a Value, key: &str, maximum: usize) -> Result<&'a str, Stri
         .ok_or_else(|| format!("工程字段{key}必须是{maximum}字节内的非空普通文本"))
 }
 
-fn read_descriptor_file(path: &Path) -> Result<Value, String> {
-    if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("toml")) {
-        let bytes = read_small_file(path, DESCRIPTOR_LIMIT)?;
-        let source = std::str::from_utf8(&bytes).map_err(|error| format!("工程清单不是 UTF-8：{error}"))?;
-        toml::from_str(source).map_err(|error| format!("工程清单 TOML 无效：{error}"))
-    } else {
-        read_small_json(path, DESCRIPTOR_LIMIT)
-    }
-}
-
-pub(crate) fn read_small_json(path: &Path, limit: u64) -> Result<Value, String> {
-    let bytes = read_small_file(path, limit)?;
-    // 编辑器打开和完整导出均保留原清单，运行时沿用作者 JSON 的 UTF-8 BOM 兼容规则。
-    feathrise_scene_content::authoring_io::parse_json_bytes(&bytes)
-        .map_err(|error| format!("配置JSON无效：{}：{error}", path.display()))
-}
-
-pub(crate) fn read_small_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !ordinary(&metadata) || !metadata.is_file() || metadata.len() > limit {
-        return Err(format!(
-            "配置必须是{limit}字节内的普通配置文件：{}",
-            path.display()
-        ));
-    }
-    let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(|error| error.to_string())?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    if bytes.len() as u64 > limit {
-        return Err("配置读取期间超过约定容量".into());
-    }
-    Ok(bytes)
-}
-
 pub(super) fn validate_relative(relative: &Path, allow_empty: bool) -> Result<(), String> {
     if !allow_empty && relative.as_os_str().is_empty() {
         return Err("工程相对路径不能为空".into());
@@ -229,17 +183,6 @@ pub(super) fn validate_relative(relative: &Path, allow_empty: bool) -> Result<()
         }
     }
     Ok(())
-}
-
-pub(crate) fn ordinary(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    !metadata.file_type().is_symlink()
 }
 
 fn checked_optional_directory(root: &Path, relative: &Path) -> Result<PathBuf, String> {
@@ -591,5 +534,47 @@ mod tests {
                 .starts_with("runtime-context-")
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn descriptor_readers_share_priority_and_the_raw_byte_limit() {
+        let fixture = ExportFixture::new();
+        let root = &fixture.0;
+        let read = || {
+            let value = feathrise_scene_data::project_descriptor::read_descriptor(root);
+            assert_eq!(crate::ProjectContext::read_descriptor(root), value);
+            value
+        };
+        assert_eq!(read().unwrap(), None);
+
+        // 保留有效的旧清单。优先文件一旦出现即必须使用，损坏时不能退回旧内容。
+        for (name, source, expected) in [
+            ("editor-project.json", "\u{feff}{\"content_marker\":\"legacy\"}", "legacy"),
+            ("feathrise.toml", "\u{feff}content_marker = 'current'", "current"),
+        ] {
+            let path = root.join(name);
+            fs::create_dir(&path).unwrap();
+            assert!(read().is_err(), "{name} 不能是目录");
+            fs::remove_dir(&path).unwrap();
+            fs::write(&path, b"[").unwrap();
+            assert!(read().is_err(), "{name} 损坏时应拒绝");
+
+            // 编辑器按字节解析、插件按文件读取。两者都只允许一个 UTF-8 BOM。
+            let double = format!("\u{feff}{source}");
+            fs::write(&path, &double).unwrap();
+            let bytes = project_descriptor::parse_descriptor::<Value>(name, double.as_bytes());
+            let file = read();
+            assert!(bytes.is_err() && file.is_err(), "{name} 双 BOM：字节 {bytes:?}，文件 {file:?}");
+
+            // 两份内容只差一个合法空格。64 KiB 按原字节计，包含开头的 BOM。
+            let mut bytes = source.as_bytes().to_vec();
+            bytes.resize(64 * 1024 + 1, b' ');
+            fs::write(&path, &bytes).unwrap();
+            assert!(read().is_err(), "{name} 超过 64 KiB");
+            bytes.pop();
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(ProjectContext::find_descriptor(root).unwrap(), Some(path));
+            assert_eq!(read().unwrap(), Some(serde_json::json!({"content_marker": expected})));
+        }
     }
 }

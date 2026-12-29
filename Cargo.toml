@@ -21,7 +21,7 @@ bevy_hanabi = { version = "=0.20.0", default-features = false, features = ["3d"]
 async-channel = "=2.5.0"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
-toml = "1.1.4"
+feathrise_scene_data = { workspace = true, features = ["project_descriptor"] }
 sha2 = { version = "=0.11.0" } # 嵌入握手独立核对当前真实EXE，不复述宿主提供的构建身份。
 subsecond = { version = "=0.7.9", optional = true } # 与已验证dx固定版本一致；旧补丁库保留到进程退出。
 bevy_embedded_assets = { version = "=0.17.0", features = ["default-source"], optional = true } # 导出专用：由本次 BEVY_ASSET_PATH 冻结资产快照。
@@ -50,6 +50,7 @@ winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] 
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi"] }
 
 [dev-dependencies]
+toml = "1.1.4" # 工程测试夹具写入 TOML，正常读取统一由数据层负责。
 # 示例沿用现有开发动态链接，普通库依赖不强制该选项。
 bevy = { workspace = true, features = ["dynamic_linking"] }
 # 原工程入口测试通过装配库取得字体；归并后由测试直接消费同一 registry 原件。

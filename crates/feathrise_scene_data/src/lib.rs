@@ -3,6 +3,8 @@
 //! GLB 来源身份由角色、编辑器与场景共同安装。目录加载和热更新由原 SceneContentPlugin 装配。
 //! 迁移的资产与反射组件显式保留原 type_path，已有文件和实例复制仍指向同一类型。
 
+#[cfg(feature = "project_descriptor")]
+pub mod project_descriptor; // 只读清单无需工程运行装配，普通场景数据用户不引入 TOML。
 mod assets; // 场景目录、单图清单、传送图和摆放实例资产。
 mod author_layer_settings; // 地表与静水共用逐层参与、锁定及会话预览协议。
 #[cfg(test)]

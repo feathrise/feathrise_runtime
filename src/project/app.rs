@@ -293,6 +293,60 @@ mod tests {
         check_host_app(true);
     }
 
+    // 两种入口都保留真实的窗口配置和资产插件，只禁用原生窗口、设备与全局日志。
+    fn add_headless_plugins(app: &mut App, plugins: bevy::app::PluginGroupBuilder) {
+        app.add_plugins(
+            plugins
+                .set(RenderPlugin {
+                    render_creation: WgpuSettings { backends: None, ..default() }.into(),
+                    ..default()
+                })
+                .disable::<WinitPlugin>()
+                .disable::<PipelinedRenderingPlugin>()
+                .disable::<bevy::audio::AudioPlugin>()
+                .disable::<bevy::log::LogPlugin>(),
+        );
+    }
+
+    #[test]
+    fn embedded_and_standalone_windows_keep_their_own_project_and_close_policy() {
+        use bevy::window::WindowMode;
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let packages = ["minimal_project", "minimal_project_plugin"];
+        // 发布包不含工作区示例。源码版只要存在其中一个，就必须能按各自包名装入两份清单。
+        if packages.iter().all(|name| !examples.join(name).try_exists().unwrap()) {
+            return;
+        }
+        let [first, second] = packages.map(|name| {
+            crate::ProjectContext::load(&examples.join(name), name).unwrap()
+        });
+        assert_ne!(first.id, second.id);
+        for (project, embedded) in [(&first, true), (&second, false)] {
+            let mut app = App::new();
+            let display = StartupDisplayPreferences { fullscreen: true, ..default() };
+            app.insert_resource(display);
+            let assets = prepare_project_app(&mut app, project, None).unwrap();
+            // 嵌入准备后，宿主入口即使在安装 AssetPlugin 前重试也不能改绑或接管窗口。
+            if embedded {
+                assert!(crate::prepare_project(&mut app, &second).is_err());
+                assert!(!app.world().contains_resource::<HostManagedPresentMode>());
+            }
+            let plugins = config::default_plugins(default(), display, assets, embedded);
+            add_headless_plugins(&mut app, plugins);
+            assert_eq!(app.world().resource::<crate::ProjectContext>(), project);
+            assert_eq!(crate::GameView::load(project).unwrap(), crate::project::GameView::ThirdPerson);
+            let asset = app.get_added_plugins::<AssetPlugin>()[0];
+            assert_eq!(std::path::Path::new(&asset.file_path), project.asset_root());
+            let windows = app.get_added_plugins::<WindowPlugin>();
+            assert_eq!(windows.len(), 1);
+            assert_eq!(windows[0].close_when_requested, !embedded);
+            let primary = windows[0].primary_window.as_ref().unwrap();
+            assert_eq!(primary.visible, !embedded);
+            // 嵌入时只租用窗口，工程请求的玩家全屏模式仍须保留。
+            assert!(matches!(primary.mode, WindowMode::BorderlessFullscreen(_)));
+        }
+    }
+
     fn check_host_app(host_scene: bool) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("examples/support")
@@ -336,20 +390,7 @@ mod tests {
         assert!(app.world().contains_resource::<HostManagedPresentMode>());
         assert!(!app.world().contains_resource::<AssetServer>());
         assert!(prepare_project(&mut app, &project).is_err());
-        // 仅验证插件装配，沿用宿主基础插件登记资产类型，禁用系统窗口和 GPU 设备。
-        app.add_plugins(
-            DefaultPlugins
-                .build()
-                .set(assets)
-                .set(RenderPlugin {
-                    render_creation: WgpuSettings { backends: None, ..default() }.into(),
-                    ..default()
-                })
-                .disable::<WinitPlugin>()
-                .disable::<PipelinedRenderingPlugin>()
-                .disable::<bevy::audio::AudioPlugin>()
-                .disable::<bevy::log::LogPlugin>(),
-        );
+        add_headless_plugins(&mut app, DefaultPlugins.set(assets));
         assert!(app.world().contains_resource::<AssetServer>());
         assert!(matches!(
             prepare_project(&mut app, &project),
@@ -362,10 +403,23 @@ mod tests {
         use feathrise_scene_content::SceneContentPlugin;
         app.add_plugins(GraphicsSettingsPlugin);
         if host_scene {
+            // 宿主保留 Avian 的碰撞缓存。SDK 自装时才会关闭此插件。
+            app.add_plugins((PhysicsPlugins::default(), HanabiPlugin));
+            #[cfg(feature = "default_font")]
+            app.add_plugins(crate::DefaultFontPlugin);
             app.init_state::<ScenePhase>()
-                .add_plugins((SceneContentPlugin, SceneLoadingPlugin, GameScenePlugin));
+                .add_plugins((SceneContentPlugin, SceneLoadingPlugin, GameScenePlugin))
+                .add_plugins((crate::game_plugins::SceneRuntimePlugin, ProjectSceneAssetsPlugin));
         }
-        app.add_plugins(ProjectRuntimePlugin);
+        app.add_plugins(crate::ProjectRuntimePlugin);
+        assert_eq!(app.get_added_plugins::<crate::project::ProjectRuntimePlugin>().len(), 1);
+        assert_eq!(app.get_added_plugins::<PhysicsSchedulePlugin>().len(), 1);
+        assert_eq!(app.is_plugin_added::<ColliderCachePlugin>(), host_scene);
+        assert_eq!(app.get_added_plugins::<HanabiPlugin>().len(), 1);
+        assert_eq!(
+            app.get_added_plugins::<crate::app::default_font::DefaultFontPlugin>().len(),
+            usize::from(cfg!(feature = "default_font")),
+        );
         assert_eq!(app.get_added_plugins::<GraphicsSettingsPlugin>().len(), 1);
         assert_eq!(app.get_added_plugins::<SceneContentPlugin>().len(), 1);
         assert_eq!(app.get_added_plugins::<SceneLoadingPlugin>().len(), 1);

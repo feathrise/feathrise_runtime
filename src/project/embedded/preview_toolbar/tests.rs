@@ -42,6 +42,53 @@ fn press(app: &mut App, action: ToolbarAction) {
 }
 
 #[test]
+fn simultaneous_close_and_toolbar_return_do_not_retry_a_failed_handoff() {
+    use super::super::{resources::Runtime, systems::drive, transport::{Inbound, test_runtime}, window};
+    use bevy::window::{CursorOptions, PrimaryWindow, WindowCloseRequested};
+    use feathrise_editor_protocol::Message;
+    use feathrise_scene_core::input::EditorInputState;
+
+    let (mut runtime, input, output) = test_runtime();
+    runtime.ready = true;
+    runtime.sources_ready = false;
+    let mut app = fixture();
+    app.add_plugins(bevy::input::InputPlugin)
+        .add_message::<WindowCloseRequested>()
+        .init_resource::<EditorInputState>()
+        .insert_non_send(runtime)
+        .add_systems(PreUpdate, window::close_requested.before(bevy::input::InputSystems))
+        .add_systems(Update, drive.after(systems::interact).before(systems::present));
+    let window = app.world_mut().spawn((Window { focused: true, visible: true, ..default() },
+        PrimaryWindow, CursorOptions::default())).id();
+    let next_reply = || output.try_iter().map(|frame| frame.message).find(|m| !matches!(m, Message::Status { .. }));
+    enter(&mut app);
+
+    // 有意让两个意图共存，核实控制层防御边界，不假定实体鼠标能穿过暂停输入门。
+    app.world_mut().write_message(WindowCloseRequested { window });
+    press(&mut app, ToolbarAction::Return);
+    assert!(matches!(next_reply(), Some(Message::RequestMode { mode: Mode::Editing })));
+    assert!(app.world().resource::<EmbeddedProjectState>().transitioning);
+
+    // 缺失窗口租约触发真实预检失败。旧工具条意图不能在失败后重新暂停玩法。
+    input.try_send(Inbound::Control(Message::SetMode {
+        request_id: 7, mode: Mode::Editing, required_revision: 0,
+    })).unwrap();
+    app.update();
+    assert!(matches!(next_reply(), Some(Message::Failure { request_id: 7, code, .. })
+        if code == feathrise_editor_protocol::RETURN_REJECTED_PLAYING));
+    let state = app.world().resource::<EmbeddedProjectState>();
+    assert_eq!(state.mode, Mode::Playing);
+    assert!(!state.transitioning && !app.world().resource::<EditorInputState>().scene_editor_open);
+    let runtime = app.world().non_send::<Runtime>();
+    assert!(!runtime.requested_return && !runtime.input_suspended && runtime.pending_mode.is_none());
+    assert!(app.should_exit().is_none());
+    app.update();
+    assert!(next_reply().is_none(), "旧意图不能自动重试");
+    press(&mut app, ToolbarAction::Return);
+    assert!(matches!(next_reply(), Some(Message::RequestMode { mode: Mode::Editing })));
+}
+
+#[test]
 fn only_preview_shows_three_real_buttons_and_returns_with_an_intent() {
     let mut app = fixture();
     app.update();

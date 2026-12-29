@@ -93,6 +93,8 @@ fn stop_session(world: &mut World, runtime: &mut Runtime) {
     runtime.native_handoff = None;
     runtime.native_result = None;
     runtime.window_return_requested = false;
+    // 等待 Stopped 刷入期间，工程的作者系统仍会运行，不能再采用刚完成的旧领域任务。
+    super::AuthorDomainExtension::revoke(world);
     super::window::suspend_input(world, runtime);
 }
 
@@ -188,15 +190,14 @@ fn drive_inner(world: &mut World, runtime: &mut Runtime) -> Result<(), String> {
     publish_snapshot(world, runtime)?;
     super::preview::advance(world, runtime)?;
     poll_source_readiness(world, runtime);
+    // 原生关闭与工具条返回合并为一次意图。先取走按钮标志，失败清理后才不会重放旧点击。
+    runtime.window_return_requested |= super::preview_toolbar::take_return_request(world);
     apply_mode(world, runtime)?;
     let editing = world.resource::<EmbeddedProjectState>().mode == Mode::Editing;
     let transitioning = world.resource::<EmbeddedProjectState>().transitioning;
     world.resource_mut::<EditorInputState>().scene_editor_open = editing
         || transitioning || runtime.native_handoff.is_some() || runtime.native_result.is_some();
-    if !editing
-        && !runtime.requested_return
-        && (runtime.window_return_requested || super::preview_toolbar::take_return_request(world))
-    {
+    if !editing && !runtime.requested_return && runtime.window_return_requested {
         runtime.transport.send(Message::RequestMode {
             mode: Mode::Editing,
         })?;
@@ -622,30 +623,40 @@ fn apply_mode(world: &mut World, runtime: &mut Runtime) -> Result<(), String> {
     {
         return Ok(());
     }
-    if !request.native_started {
-        let (request_id, mode) = (request.request_id, request.mode);
-        if let Err(message) = super::window::begin_handoff(world, runtime, request_id, mode) {
-            runtime.pending_mode = None;
-            runtime.transport.send(Message::Failure { request_id, code: "native-window".into(), message })?;
-        } else {
-            runtime.pending_mode.as_mut().unwrap().native_started = true;
+    let (request_id, mode) = (request.request_id, request.mode);
+    let outcome = if request.native_started {
+        let Some((id, result)) = runtime.native_result.take() else { return Ok(()); };
+        if id != request_id {
+            return Err("原生窗口结果不属于当前模式请求".into());
         }
-        return Ok(());
-    }
-    let Some((request_id, outcome)) = runtime.native_result.take() else { return Ok(()); };
-    if request_id != request.request_id {
-        return Err("原生窗口结果不属于当前模式请求".into());
-    }
+        result
+    } else {
+        match super::window::begin_handoff(world, runtime, request_id, mode) {
+            Ok(()) => {
+                runtime.pending_mode.as_mut().unwrap().native_started = true;
+                return Ok(());
+            }
+            // 若旧交接尚未结清，窗口状态不可推断，交由控制失败路径收口。
+            Err(message) if runtime.native_handoff.is_some() || runtime.native_result.is_some() => return Err(message),
+            Err(message) => Err(message),
+        }
+    };
     if let Err(message) = outcome {
         runtime.pending_mode = None;
         runtime.requested_return = false;
         runtime.window_return_requested = false;
-        // 只有旧承载已实际恢复才收到失败结果；保留旧模式与原World，交还其输入策略。
-        let mode = world.resource::<EmbeddedProjectState>().mode;
+        // 原生 X 或工具条在预检前已暂停玩法。未动窗口和已恢复旧承载都要交还输入，允许再次返回。
+        let previous = world.resource::<EmbeddedProjectState>().mode;
         world.resource_mut::<EmbeddedProjectState>().transitioning = false;
-        reset_mode_input(world, mode);
-        super::window::restore_mode_cursor(world, runtime, mode);
-        runtime.transport.send(Message::Failure { request_id, code: "native-window".into(), message })?;
+        reset_mode_input(world, previous);
+        super::window::restore_mode_cursor(world, runtime, previous);
+        // 仅在未修改窗口或回滚已完成且模式一致时报告可重试。恢复失败仍走原生致命错误。
+        let code = if mode == Mode::Editing && previous == Mode::Playing && runtime.native_mode == previous {
+            feathrise_editor_protocol::RETURN_REJECTED_PLAYING
+        } else {
+            "native-window"
+        };
+        runtime.transport.send(Message::Failure { request_id, code: code.into(), message })?;
         return Ok(());
     }
     let request = runtime.pending_mode.take().unwrap();
@@ -682,6 +693,30 @@ fn apply_mode(world: &mut World, runtime: &mut Runtime) -> Result<(), String> {
 #[cfg(test)]
 mod native_result_tests {
     use super::*;
+
+    #[test]
+    fn only_a_confirmed_playing_window_can_report_a_retryable_return() {
+        for (previous, target, native, retry) in [
+            (Mode::Playing, Mode::Editing, Mode::Playing, true),
+            (Mode::Playing, Mode::Editing, Mode::Editing, false),
+            (Mode::Editing, Mode::Playing, Mode::Editing, false),
+        ] {
+            let (mut runtime, _, output) = super::super::transport::test_runtime();
+            runtime.native_mode = native;
+            runtime.pending_mode = Some(super::super::resources::PendingMode {
+                request_id: 7, mode: target, revision: 1, started: Instant::now(), native_started: true,
+            });
+            runtime.native_result = Some((7, Err("交接已回滚".into())));
+            let mut world = World::new();
+            world.insert_resource(EmbeddedProjectState {
+                mode: previous, world_id: 1, revision: 1, transitioning: true,
+            });
+            apply_mode(&mut world, &mut runtime).unwrap();
+            let expected = if retry { feathrise_editor_protocol::RETURN_REJECTED_PLAYING } else { "native-window" };
+            assert!(matches!(output.try_recv().unwrap().message,
+                Message::Failure { request_id: 7, code, .. } if code == expected));
+        }
+    }
 
     #[test]
     fn editing_completion_settles_repeated_close_but_playing_keeps_a_new_close() {

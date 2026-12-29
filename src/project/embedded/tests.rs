@@ -125,6 +125,54 @@ fn commands_before_window_ready_and_disconnects_revoke_gameplay_and_late_handoff
 }
 
 #[test]
+fn stopping_revokes_author_work_before_the_project_can_adopt_a_late_result() {
+    use super::{AuthorDomainExtension, AuthorDomainExtensionStatus, transport::{Inbound, test_runtime_with_writer}};
+    use feathrise_editor_protocol::{Message, PreviewKind};
+    use feathrise_scene_content::{ActiveDynamicScene, SceneId, embedded_author_preview::{AUTHOR_PREVIEW_FORMAT, AuthorPreview, encode}};
+
+    // 项目插件在玩法集合之后按请求身份轮询。启动帧有权处理，停止帧和等待刷写期间都不能再采用。
+    fn project_poll(request: Option<Res<AuthorDomainExtension>>, mut counters: Query<&mut ProjectCounter>) {
+        if request.is_some() { counters.single_mut().unwrap().0 += 1; }
+    }
+    for disconnect in [false, true] {
+        let (mut runtime, input, output, _writer) = test_runtime_with_writer(4);
+        runtime.ready = true;
+        runtime.sources_ready = false;
+        let map = SceneId::parse("MAP-stop").unwrap();
+        let bytes = encode(&AuthorPreview::Extension {
+            scene_id: map.clone(), revision: 9, domain: "test/content".into(), payload: Arc::new(vec![1]),
+        }).unwrap();
+        let preview = super::preview::prepare(PreviewKind::AuthorDomain, 7, 1, map.as_str(), AUTHOR_PREVIEW_FORMAT, &bytes).unwrap();
+        let mut app = stopping_app(runtime);
+        app.init_resource::<feathrise_scene_core::input::EditorInputState>()
+            .insert_resource(ActiveDynamicScene { scene_id: Some(map.clone()) })
+            .configure_sets(Update, ProjectGameplay.run_if(super::project_simulation_active))
+            .add_systems(Update, (super::systems::drive.before(ProjectGameplay),
+                advance.in_set(ProjectGameplay), project_poll.after(ProjectGameplay)));
+        app.world_mut().resource_mut::<EmbeddedProjectState>().mode = Mode::Editing;
+        let probe = app.world_mut().spawn(ProjectCounter(0)).id();
+        input.try_send(Inbound::Preview(preview)).unwrap();
+        app.update();
+        assert_eq!(app.world().get::<ProjectCounter>(probe).unwrap().0, 1);
+
+        app.insert_resource(AuthorDomainExtensionStatus {
+            scene_id: map, revision: 9, domain: "test/content".into(), error: None,
+        });
+        input.try_send(if disconnect { Inbound::Disconnected("断链".into()) } else { Inbound::Stop(1) }).unwrap();
+        app.update();
+        assert!(!app.world().contains_resource::<AuthorDomainExtension>());
+        assert!(!app.world().contains_resource::<AuthorDomainExtensionStatus>());
+        assert_eq!(app.should_exit(), disconnect.then_some(AppExit::error()));
+        app.update();
+        assert_eq!(app.world().get::<ProjectCounter>(probe).unwrap().0, 1);
+        let mut replies = output.try_iter().map(|frame| frame.message).filter(|m| !matches!(m, Message::Status { .. }));
+        assert!(matches!((disconnect, replies.next()),
+            (false, Some(Message::Stopped)) | (true, Some(Message::Failure { .. }))));
+        assert!(replies.next().is_none(), "停止后不能回填 PreviewApplied");
+    }
+}
+
+#[test]
 fn stop_is_terminal_even_when_a_native_mode_result_is_ready_in_the_same_frame() {
     use super::{resources::PendingMode, transport::{Inbound, test_runtime_with_writer, write_outgoing}};
     use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowCloseRequested};

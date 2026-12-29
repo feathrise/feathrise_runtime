@@ -3,7 +3,7 @@ use bevy::prelude::*;
 mod service;
 #[cfg(feature = "validation")]
 pub mod validation;
-pub mod wire;
+pub use feathrise_editor_protocol::author_preview as wire;
 pub(super) use service::run;
 
 /// 预览独占层，不与场景、玩家及作者手柄共享可见性。

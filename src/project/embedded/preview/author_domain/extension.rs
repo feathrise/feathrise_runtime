@@ -10,6 +10,14 @@ pub struct AuthorDomainExtension {
     pub domain: String,
     pub payload: Arc<Vec<u8>>,
 }
+impl AuthorDomainExtension {
+    /// 快照换代和会话停止都须在领域插件本帧轮询前撤回请求、回执和显示凭据。
+    pub(in crate::project::embedded) fn revoke(world: &mut World) {
+        world.remove_resource::<Self>();
+        world.remove_resource::<AuthorDomainExtensionStatus>();
+        world.remove_resource::<AuthorDomainExtensionScene>();
+    }
+}
 #[derive(Resource)]
 pub struct AuthorDomainExtensionStatus {
     pub scene_id: SceneId,
@@ -90,9 +98,7 @@ impl State {
     }
     pub(super) fn clear(&mut self, world: &mut World) {
         self.current = None;
-        world.remove_resource::<AuthorDomainExtension>();
-        world.remove_resource::<AuthorDomainExtensionStatus>();
-        world.remove_resource::<AuthorDomainExtensionScene>();
+        AuthorDomainExtension::revoke(world);
     }
     #[cfg(feature = "validation")]
     pub(super) fn evidence(&self, world: &World) -> serde_json::Value {
