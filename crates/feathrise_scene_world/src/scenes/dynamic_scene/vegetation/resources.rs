@@ -18,7 +18,7 @@ pub use feathrise_scene_model::{DynamicVegetationPhase, DynamicVegetationStatus}
 /// 一层已请求但尚未采用的强资产句柄。
 #[derive(Clone)]
 pub(super) struct DynamicVegetationLayerAssets {
-    pub(super) source_density: Option<Arc<[u8]>>, // 草稿已在后台冻结的CPU源与图片同代。
+    pub(super) source_density: Option<Arc<[u8]>>, // 草稿或磁盘后台冻结的同代 CPU 源。
     pub(super) in_memory_density: bool, // Assets直接登记的草稿图片没有AssetServer文件加载状态。
     pub(super) definition: SceneVegetationLayer,
     pub(super) density: Handle<Image>,
@@ -31,7 +31,7 @@ pub(super) struct DynamicVegetationLayerAssets {
 }
 
 /// 一个资源修订的不可拆分输入集合。
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct DynamicVegetationPending {
     pub(super) scene_id: SceneId,
     pub(super) manifest: SceneManifestAsset,
@@ -44,84 +44,28 @@ pub(super) struct DynamicVegetationPending {
     pub(super) blade_profile_banks: Vec<GpuBladeProfileBank>,
     pub(super) generation: u32,
     pub(super) revision: u32,
-    /// 只在当前资源修订扫描一次Mesh密度，避免等待大资源期间逐帧遍历整图。
-    pub(super) mesh_profiles_scanned: bool,
+    /// 游标归当前强句柄集合所有。换图或换代丢弃整个半成品。
+    pub(super) capture: Option<super::density::DensityCapture>,
+    /// 捕获开始后才建立，保留到正式采用，覆盖观察系统与 ECS 消费之间新增的图片消息。
+    pub(super) density_events: Option<bevy::ecs::message::MessageCursor<AssetEvent<Image>>>,
     /// 非零Mesh层需要的正式四级profile；空白层不触发大GLB加载。
     pub(super) required_mesh_profiles: BTreeSet<String>,
     /// 请求集合的显式重试语义要求每个植被修订只写一次，稳定等待帧不能推进加载代次。
     pub(super) mesh_profiles_requested: bool,
 }
 
-/// 一层Mesh资产的不可变散布源；每个空间分块任务只浅克隆这些CPU快照。
-#[derive(Clone, Debug)]
-pub(super) struct DynamicMeshLayerBuild {
-    pub(super) layer_index: usize,
-    pub(super) layer: SceneVegetationLayer, // 作者格距、稳定种子和姿态范围始终来自完整正式层。
-    pub(super) density: Arc<[u8]>,        // R8基础级在当前修订内只保存一份，不随常驻块数量增长。
-}
-
-/// 一层 Blade 的原始基础级 R8；建筑净空每次都从该不可变作者值重新派生。
-#[derive(Clone, Debug)]
-pub(super) struct DynamicBladeLayerBuild {
-    pub(super) runtime_layer_id: u64, // 四个LOD窗口通过正式层身份共同切换密度句柄。
-    pub(super) resolution: [u32; 2],  // 派生单Mip图片严格保持作者基础级尺寸。
-    pub(super) density: Arc<[u8]>,    // 原始R8只冻结一次，净空任务只浅克隆。
-}
-
-/// Mesh 分块的高度后端；Clipmap 只标记能力，实际局部页快照在提交单块任务时取得。
-#[derive(Clone, Debug)]
-pub(super) enum DynamicVegetationGroundSource {
-    Heightfield {
-        heights: Arc<[u16]>,
-        resolution: [u32; 2],
-        base_height: f32,
-        height_scale: f32,
-    },
-    Clipmap,
-}
-
-/// 当前完整修订的不可变Mesh散布源；它不预生成全图逐株数组。
-#[derive(Clone, Debug)]
-pub(super) struct DynamicVegetationBuild {
-    pub(super) volume_mesh_layers: Arc<[SceneVegetationLayer]>, // 三维种植保留完整正式定义，不能因室外R8为空丢掉原型来源。
-    pub(super) generation: u32,
-    pub(super) revision: u32,
-    pub(super) mesh_layers: Vec<DynamicMeshLayerBuild>,
-    pub(super) blade_layers: Vec<DynamicBladeLayerBuild>, // 不改写原KTX2的Blade基础级快照。
-    pub(super) ground: DynamicVegetationGroundSource,     // GLB整图或Clipmap局部页二选一。
-    pub(super) world_min: [f32; 2], // 全图最小角也是所有分块共用的稳定候选原点。
-    pub(super) world_max: [f32; 2], // 分块边界在此范围内钳制，最外块独占闭边界。
-}
-
-/// 一层已经在后台完成建筑净空栅格化的临时 Blade 密度。
-pub(super) struct DynamicBladeClearanceLayerBuild {
-    pub(super) runtime_layer_id: u64, // 主线程只替换同一正式层的四个窗口。
-    pub(super) resolution: [u32; 2],  // 创建内存Image所需的完整二维尺寸。
-    pub(super) density: Vec<u8>,      // 从原始R8复制并清零净空纹素的完成值。
-}
-
-/// 一次 Blade 建筑净空后台任务的完整原子结果。
-pub(super) struct DynamicBladeClearanceBuild {
-    pub(super) generation: u32,         // 切换场景后的迟到结果不得采用。
-    pub(super) revision: u32,           // 植被热更后的迟到结果不得采用。
-    pub(super) clearance_revision: u64, // 建筑移动、删除或撤销后的旧结果不得采用。
-    pub(super) draft_revision: Option<u64>, // 最新完整密度即使没有建筑变化也必须更新全部草窗。
-    pub(super) layers: Vec<DynamicBladeClearanceLayerBuild>, // 全部Blade层共同完成后才替换窗口。
-}
+pub(super) use feathrise_scene_model::vegetation::{
+    DynamicBladeClearanceBuild, DynamicMeshChunkKey, DynamicMeshLayerBuild,
+    DynamicVegetationBuild, DynamicVegetationGroundSource,
+};
+#[cfg(test)]
+pub(super) use feathrise_scene_model::vegetation::DynamicBladeLayerBuild;
 
 /// Blade窗口和全部Mesh空间块共用的当前修订父根。
 pub(super) struct DynamicVegetationRootBuild {
     pub(super) root: Entity,              // 原子替换时只切换这一棵修订根。
     pub(super) blade_layer_count: usize,  // 状态面板无需重新遍历正式层。
     pub(super) blade_window_count: usize, // 每个Blade层固定四窗的真实创建数。
-}
-
-/// 一个Mesh层空间块的稳定身份；层索引和全图块坐标共同决定唯一内容。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct DynamicMeshChunkKey {
-    pub(super) layer_index: usize, // 同一坐标的树木、灌木和岩石分别拥有独立常驻生命周期。
-    pub(super) x: i32,             // 以场景世界原点对齐的固定块列，不随相机移动改变散布。
-    pub(super) z: i32,             // 以场景世界原点对齐的固定块行，不随相机移动改变散布。
 }
 
 /// 单个空间块的后台精确散布结果。
@@ -172,6 +116,16 @@ pub(super) struct DynamicMeshResidentChunk {
     pub(super) collision_proxies: BTreeMap<u64, Entity>,
 }
 
+/// 磁盘冻结和正式建根复用唯一任务槽，旧修订未完成前不能再投递。
+pub(super) enum VegetationOutput {
+    Density {
+        generation: u32,
+        revision: u32,
+        frozen: feathrise_scene_model::vegetation::FrozenDensities,
+    },
+    Build(DynamicVegetationBuild),
+}
+
 /// 动态场景唯一植被写侧状态。
 #[derive(Resource, Default)]
 pub(crate) struct DynamicVegetationState {
@@ -184,9 +138,11 @@ pub(crate) struct DynamicVegetationState {
     pub(super) terrain_generation: Option<u64>, // 完整GLB高度换代时建立一次植被修订。
     pub(super) definition_handle: Option<Handle<SceneVegetationAsset>>,
     pub(super) pending: Option<DynamicVegetationPending>,
-    pub(super) task: Option<Task<Result<DynamicVegetationBuild, String>>>,
+    pub(super) task: Option<Task<Result<VegetationOutput, String>>>,
     pub(super) blade_clearance_task: Option<Task<Result<DynamicBladeClearanceBuild, String>>>, // 单在途CPU遮罩任务限制瞬时内存。
     pub(super) blade_clearance_task_identity: Option<(u32, u32, u64, Option<u64>)>, // 根、净空与密度来源共同绑定单飞任务。
+    /// 即使撤销最后一栋建筑，窗口也可能仍持有无净空的派生图。
+    pub(super) blade_maps_derived: bool,
     pub(super) blade_clearance_applied_revision: Option<(u64, Option<u64>)>, // 密度刷印也使遮罩更新，窗口实体保持稳定。
     pub(super) active_root: Option<Entity>,
     pub(super) mesh_source: Option<Arc<DynamicVegetationBuild>>, // 主线程与每帧常驻系统只浅克隆当前修订源，不保存全图逐株数组。
@@ -226,6 +182,10 @@ pub(crate) struct DynamicVegetationState {
 impl DynamicVegetationState {
     pub(in crate::scenes::dynamic_scene) fn background_busy(&self) -> bool {
         self.task.is_some() || self.blade_clearance_task.is_some() || self.mesh_chunk_task.is_some()
+            // 开始复制后保留已有准备席位，不能因等待地表而轮出，反复错过原图消息。
+            || self.pending.as_ref().is_some_and(|pending| {
+                pending.capture.is_some() && pending.density_events.is_some()
+            })
     }
     pub(in crate::scenes::dynamic_scene) fn background_finished(&self) -> bool {
         self.task.as_ref().is_none_or(|task| task.is_finished()) && self.blade_clearance_task.as_ref().is_none_or(|task| task.is_finished()) && self.mesh_chunk_task.as_ref().is_none_or(|task| task.is_finished())

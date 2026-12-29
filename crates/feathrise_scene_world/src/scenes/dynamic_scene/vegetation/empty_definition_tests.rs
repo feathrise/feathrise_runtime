@@ -18,6 +18,7 @@ impl Fixture {
     fn new() -> Self {
         let map = SceneId::parse("MAP-empty-vegetation-definition").unwrap();
         let mut app = App::new();
+        feathrise_scene_vegetation::install(&mut app);
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .init_asset::<Image>()
             .init_asset::<Mesh>()

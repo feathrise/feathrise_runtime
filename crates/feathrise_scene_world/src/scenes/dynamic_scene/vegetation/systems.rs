@@ -7,16 +7,15 @@ use feathrise_environment::vegetation::blade::GpuBladeProfileBanks; // 每份候
 use feathrise_environment::vegetation::{VegetationMeshPrototypeRegistry, VegetationPrototypeId};
 use feathrise_scene_content::{SceneVegetationKind, VegetationPresetRegistry};
 
-use super::build::{
-    DynamicBladeLayerJob, DynamicMeshLayerJob, DynamicVegetationBuildJob, build_dynamic_vegetation,
+use feathrise_scene_model::vegetation::{
+    DynamicBladeLayerBuild, DynamicVegetationBuildJob, VegetationLayerInput,
 };
 use super::helpers::{
-    copy_r8_base, pending_asset_failure, pending_assets_loaded, prepare_pending_blade_meshes,
-    validate_r8_base,
+    pending_asset_failure, pending_assets_loaded, prepare_pending_blade_meshes,
 };
 use super::resources::{
     DynamicVegetationGroundSource, DynamicVegetationPhase, DynamicVegetationState,
-    DynamicVegetationStatus,
+    DynamicVegetationStatus, VegetationOutput,
 };
 use super::spawn::create_vegetation_root; // 修订根立即发布Blade窗口，Mesh随后由空间常驻系统按块加入。
 use super::transactions::fail_current_revision;
@@ -40,11 +39,13 @@ pub(in crate::scenes::dynamic_scene) fn begin_dynamic_vegetation(
     };
 }
 
-/// 数值资产成功后只扫描一次非零Mesh层；正式原型就绪后冻结共享CPU源，不生成全图逐株数组。
+/// 磁盘基础级分帧捕获，非零证据和共享源在后台生成；草稿直接复用同代结果。
 pub(in crate::scenes::dynamic_scene) fn start_dynamic_vegetation_build(
+    jobs: Res<super::VegetationJobs>,
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     images: Res<Assets<Image>>,
+    image_events: Res<Messages<AssetEvent<Image>>>,
     mut meshes: ResMut<Assets<Mesh>>, // 发布 Blade 窗口前一次性核对顶点 ABI，并补齐旧 HN-02 网格的 UV0。
     mut profile_requests: InstanceResMut<DynamicMeshProfileRequests>,
     preset_registry: Res<VegetationPresetRegistry>,
@@ -54,7 +55,8 @@ pub(in crate::scenes::dynamic_scene) fn start_dynamic_vegetation_build(
     mut state: InstanceResMut<DynamicVegetationState>,
     mut status: InstanceResMut<DynamicVegetationStatus>,
 ) {
-    if state.dirty || state.task.is_some() || state.mesh_chunk_task.is_some() {
+    let refreshing = super::density::refreshing(&state);
+    if state.dirty || state.task.is_some() || (!refreshing && state.mesh_chunk_task.is_some()) {
         return; // 旧空间块必须先自然完成并被身份门丢弃，禁止与新修订源并发形成无界后台工作。
     }
     let Some(pending) = state.pending.as_ref() else {
@@ -67,7 +69,7 @@ pub(in crate::scenes::dynamic_scene) fn start_dynamic_vegetation_build(
         // 分页不重建密度；空容器的零层修订不等待GLB，其他地形仍保留原同代门。
         return; // GLB新代次已到达时旧候选不得启动后台散布。
     }
-    if state.attempted_revision == Some((state.generation, state.revision)) {
+    if !refreshing && state.attempted_revision == Some((state.generation, state.revision)) {
         return;
     }
     if let Some(error) = pending_asset_failure(&asset_server, pending) {
@@ -88,62 +90,26 @@ pub(in crate::scenes::dynamic_scene) fn start_dynamic_vegetation_build(
     if prepared_blade_mesh_count > 0 {
         info!("动态植被已为{prepared_blade_mesh_count}份旧Blade网格自动补齐根尖UV"); // 首载日志提供资产兼容修复证据。
     }
-    if !pending.mesh_profiles_scanned {
-        let mut required_profiles = std::collections::BTreeSet::new();
-        for layer in &pending.layers {
-            if layer.definition.kind != SceneVegetationKind::Mesh {
-                continue;
-            }
-            let Some(image) = images.get(&layer.density) else {
-                return;
-            };
-            let label = format!("植被层{}密度", layer.definition.id);
-            let expected = match validate_r8_base(image, layer.definition.resolution, &label) {
-                Ok(expected) => expected,
-                Err(error) => {
-                    fail_current_revision(&mut commands, &mut state, &mut status, error);
-                    return;
-                }
-            };
-            let data = image.data.as_ref().expect("R8校验已确认CPU基础级存在");
-            if data[..expected].iter().any(|value| *value != 0) {
-                let Some(profile) = layer.definition.runtime_profile.as_deref() else {
-                    let error = format!("植被层{}缺少正式Mesh profile", layer.definition.id);
-                    fail_current_revision(&mut commands, &mut state, &mut status, error);
-                    return;
-                };
-                required_profiles.insert(profile.to_owned());
-            }
+    if pending.capture.is_some() {
+        if let Err(error) = super::density::advance(&mut state, &images, &jobs, &image_events) {
+            fail_current_revision(&mut commands, &mut state, &mut status, error);
+            return;
         }
-        let pending = state.pending.as_mut().expect("扫描期间待采用输入仍存在");
-        pending.required_mesh_profiles = required_profiles;
-        pending.mesh_profiles_scanned = true;
+        if !refreshing {
+            status.phase = DynamicVegetationPhase::Building;
+            status.detail = "正在分段读取植被密度，后台核对所需原型".into();
+        }
+        return;
     }
-    if !state
-        .pending
-        .as_ref()
-        .expect("扫描后待采用输入仍存在")
-        .mesh_profiles_requested
-    {
-        let required_profiles = state
-            .pending
-            .as_ref()
-            .expect("扫描后待采用输入仍存在")
-            .required_mesh_profiles
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>(); // 草稿可在后台预先给出非零层，正式原型请求仍统一发生在主世界。
-        for profile in required_profiles {
-            if let Err(error) = profile_requests.request(&profile) {
+    if !pending.mesh_profiles_requested {
+        for profile in &pending.required_mesh_profiles {
+            if let Err(error) = profile_requests.request(profile) {
                 fail_current_revision(&mut commands, &mut state, &mut status, error);
                 return;
             }
         }
-        state
-            .pending
-            .as_mut()
-            .expect("原型请求后待采用输入仍存在")
-            .mesh_profiles_requested = true; // 稳定等待帧不得反复推进显式重试修订。
+        // 每份修订只请求一次，稳定等待帧不能推进显式重试代次。
+        state.pending.as_mut().expect("原型请求后待采用输入仍存在").mesh_profiles_requested = true;
     }
     let pending = state.pending.as_ref().expect("资产就绪后待采用输入仍存在");
     if let Some((layer, error)) = pending.layers.iter().find_map(|layer| {
@@ -194,69 +160,36 @@ pub(in crate::scenes::dynamic_scene) fn start_dynamic_vegetation_build(
         );
         return;
     }
-    let mut mesh_layers = Vec::new();
-    let mut volume_mesh_layers = Vec::new();
-    let mut blade_layers = Vec::new(); // Blade原始基础级只为建筑净空派生冻结一次。
-    for (layer_index, layer) in pending.layers.iter().enumerate() {
-        let Some(density_image) = images.get(&layer.density) else {
+    let mut layers = Vec::with_capacity(pending.layers.len());
+    for layer in &pending.layers {
+        let definition = &layer.definition;
+        if definition.kind == SceneVegetationKind::Mesh {
+            let profile = definition.runtime_profile.as_deref().expect("Mesh定义已校验正式profile");
+            if !pending.required_mesh_profiles.contains(profile) {
+                // 室外空画布不保留密度图，层位仍供三维种植使用。
+                layers.push(VegetationLayerInput::Mesh(definition.clone(), None));
+                continue;
+            }
+        }
+        let Some(density) = layer.source_density.clone() else {
+            let error = format!("植被层{}缺少同代密度源", definition.id);
+            fail_current_revision(&mut commands, &mut state, &mut status, error);
             return;
         };
-        let label = format!("植被层{}密度", layer.definition.id);
-        if layer.definition.kind == SceneVegetationKind::Mesh {
-            volume_mesh_layers.push(layer.definition.clone()); // 仅室外实例可因R8为空跳过，三维来源仍按需请求正式原型。
-            let profile = layer
-                .definition
-                .runtime_profile
-                .as_deref()
-                .expect("Mesh定义已校验正式profile");
-            if !pending.required_mesh_profiles.contains(profile) {
-                continue; // 空白Mesh画布不复制CPU快照，也不启动无意义的全图候选扫描。
-            }
-            let source = layer.source_density.clone().map(Ok).unwrap_or_else(|| {
-                copy_r8_base(density_image, layer.definition.resolution, &label)
-                    .map(std::sync::Arc::from)
-            }); // 未保存Mesh草稿直接浅克隆worker冻结值，不在帧线程复制整张R8。
-            let density = match source {
-                Ok(density) => density,
-                Err(error) => {
-                    fail_current_revision(&mut commands, &mut state, &mut status, error);
-                    return;
-                }
-            };
-            mesh_layers.push(DynamicMeshLayerJob {
-                layer_index,
-                layer: layer.definition.clone(),
-                density,
-            });
+        layers.push(if definition.kind == SceneVegetationKind::Mesh {
+            VegetationLayerInput::Mesh(definition.clone(), Some(density))
         } else {
-            let source = layer.source_density.clone().map(Ok).unwrap_or_else(|| {
-                copy_r8_base(density_image, layer.definition.resolution, &label)
-                    .map(std::sync::Arc::from) // 只有磁盘初载才走既有基础级复制。
-            }); // 草稿直接共享后台冻结源，连续笔划不在帧线程复制整图。
-            let density = match source {
-                Ok(density) => density, // 草稿只浅克隆后台共享源；磁盘初载保留原路径。
-                Err(error) => {
-                    fail_current_revision(&mut commands, &mut state, &mut status, error);
-                    return;
-                }
-            };
-            let runtime_layer_id = layer
-                .definition
-                .runtime_layer_id
-                .expect("Blade定义已校验正式运行时层ID");
-            blade_layers.push(DynamicBladeLayerJob {
-                runtime_layer_id,                        // 四个LOD窗口共享这一正式层身份。
-                resolution: layer.definition.resolution, // 内存派生图保持作者尺寸。
-                density,                                 // 原始R8进入后台共享源，不改写Image。
-            });
-        }
+            VegetationLayerInput::Blade(DynamicBladeLayerBuild {
+                runtime_layer_id: definition.runtime_layer_id.expect("Blade定义已校验正式运行时层ID"),
+                resolution: definition.resolution,
+                density,
+            })
+        });
     }
     let job = DynamicVegetationBuildJob {
-        volume_mesh_layers,
         generation: pending.generation,
         revision: pending.revision,
-        mesh_layers,
-        blade_layers,
+        layers,
         ground: if pending.clipmap_height.is_some() || pending.manifest.terrain.kind == feathrise_scene_content::SceneTerrainKind::Voxel {
             DynamicVegetationGroundSource::Clipmap // 单块提交时再取得当前局部页与环带。
         } else {
@@ -270,8 +203,8 @@ pub(in crate::scenes::dynamic_scene) fn start_dynamic_vegetation_build(
         world_min: pending.manifest.world_min,
         world_max: pending.manifest.world_max,
     };
-    state.task =
-        Some(AsyncComputeTaskPool::get().spawn(async move { build_dynamic_vegetation(job) }));
+    let freeze = jobs.freeze;
+    state.task = Some(AsyncComputeTaskPool::get().spawn(async move { freeze(job).map(VegetationOutput::Build) }));
     state.attempted_revision = Some((state.generation, state.revision));
     status.phase = DynamicVegetationPhase::Building;
     status.detail = "正在后台冻结Mesh植被密度与地表来源；不会裁剪作者实例".to_owned();
@@ -280,16 +213,37 @@ pub(in crate::scenes::dynamic_scene) fn start_dynamic_vegetation_build(
 /// 非阻塞采用当前修订共享源与Blade根；Mesh由后续空间常驻系统逐块精确生成。
 pub(in crate::scenes::dynamic_scene) fn install_dynamic_vegetation(
     mut commands: Commands,
+    image_events: Option<Res<Messages<AssetEvent<Image>>>>,
     terrain_cache: InstanceRes<DynamicTerrainHeightCache>, // 新GLB候选存在时保持完整植被根隐藏。
     mut blade_profile_banks: ResMut<GpuBladeProfileBanks>, // 新候选独占绘制槽，旧完整根继续持有自己的槽。
     mut state: InstanceResMut<DynamicVegetationState>,
     mut status: InstanceResMut<DynamicVegetationStatus>,
 ) {
+    if image_events.as_deref().is_some_and(|events| super::density::invalidated(&mut state, events))
+        && !(super::density::refreshing(&state) && super::density::refresh_blades(&mut state))
+    {
+        state.request_rebuild();
+        status.phase = DynamicVegetationPhase::Waiting;
+        status.detail = "植被密度已换代，正在重新捕获完整修订".into();
+    }
+    // 最后一片可能与同一帧的 Image 原位写入重叠。至少跨过一次 PostUpdate 再取回后台完成值。
+    if state.pending.as_mut().and_then(|pending| pending.capture.as_mut())
+        .is_some_and(|capture| std::mem::take(&mut capture.submitted))
+    {
+        return;
+    }
     let completed = state.task.as_mut().and_then(check_ready);
     if let Some(result) = completed {
         state.task = None;
         match result {
-            Ok(build) if state.current(build.generation, build.revision) => {
+            Ok(VegetationOutput::Density { generation, revision, frozen })
+                if state.current(generation, revision) =>
+            {
+                if let Err(error) = super::density::adopt(&mut state, generation, revision, frozen) {
+                    fail_current_revision(&mut commands, &mut state, &mut status, error);
+                }
+            }
+            Ok(VegetationOutput::Build(build)) if state.current(build.generation, build.revision) => {
                 let created = state
                     .pending
                     .as_ref()
@@ -384,7 +338,8 @@ fn commit_staged_vegetation(
     if let Some(old_root) = state.active_root.replace(candidate.root) {
         commands.entity(old_root).try_despawn();
     }
-    state.mesh_source = Some(source); // 可见根与CPU散布源在同一提交函数中换代。
+    state.mesh_source = Some(source);
+    if let Some(pending) = state.pending.as_mut() { pending.density_events = None; } // 可见根与CPU散布源在同一提交函数中换代。
     state.resident_mesh_chunks.clear(); // 旧块随旧父根回收，新源从当前视野重新常驻。
     state.queued_mesh_chunks.clear();
     state.desired_mesh_chunks.clear();
@@ -393,6 +348,7 @@ fn commit_staged_vegetation(
     state.residency_clearance_revision = None; // 新植被源必须重新读取当前建筑净空身份。
     state.residency_ground_revision = None; // Clipmap内容身份由当前已采用地表重新取得。
     state.mesh_chunk_height_waits.clear(); // 旧密度或场景的缺页等待不能阻止新源。
+    state.blade_maps_derived = false;
     state.blade_clearance_applied_revision = Some((0, None)); // 新根原始密度尚未消费后续作者发布。
     state.collision_focus_cell = None; // 新修订不能复用旧玩家网格身份而漏建首批碰撞。
     state.collision_frame = None;

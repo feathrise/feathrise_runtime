@@ -20,6 +20,11 @@ pub(super) fn fail_current_revision(
     state.candidate_mesh_source = None;
     state.queued_mesh_chunks.clear(); // 失败修订不再继续提交空间块，上一完整根仍保持可见。
     state.desired_mesh_chunks.clear(); // 作者修复或资产事件创建新修订后再从当前相机重算。
+    if let Some(pending) = state.pending.as_mut() {
+        // 失败后保留强句柄接收资产修复事件，释放半份图及其准备席位。
+        pending.capture = None;
+        pending.density_events = None;
+    }
     state.task = None;
     state.dirty = false;
     state.attempted_revision = Some((state.generation, state.revision));

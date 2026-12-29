@@ -14,3 +14,4 @@ pub use types::{DynamicVegetationPhase, ScenePlacementRuntimePhase};
 pub mod pages;
 pub mod volume;
 pub mod layered;
+pub mod vegetation;

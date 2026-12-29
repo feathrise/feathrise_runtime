@@ -38,6 +38,7 @@ feathrise_terrain = { workspace = true } # GLB地形捕获后共享后台栅格�
 [dev-dependencies]
 feathrise_scene_content_facade = { workspace = true } # 真实资产回归使用正式目录装配。
 feathrise_scene_terrain = { workspace = true }
+feathrise_scene_vegetation = { workspace = true }
 feathrise_scene_placement = { workspace = true } # 独立系统回归显式装配真实实现。
 feathrise_mesh = { workspace = true } # 测试复用真实显示构造器，正式代码由宿主安装。
 wesl = { version = "=0.6.0", features = ["naga-ext"] } # 现有生产着色器回归使用与 Bevy 相同的条件编译。

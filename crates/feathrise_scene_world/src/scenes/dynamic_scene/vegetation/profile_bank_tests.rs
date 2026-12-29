@@ -132,7 +132,7 @@ fn install(
             world_min: [0.; 2],
             world_max: [10.; 2],
         };
-        state.task = Some(AsyncComputeTaskPool::get().spawn(async move { Ok(build) }));
+        state.task = Some(AsyncComputeTaskPool::get().spawn(async move { Ok(VegetationOutput::Build(build)) }));
         state.pending = Some(pending);
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

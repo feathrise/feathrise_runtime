@@ -1,0 +1,14 @@
+# 场景植被后台生成与视野分块计算，GPU 窗口仍由通用植被后端绘制。
+[package]
+description = "Vegetation density, clearance and mesh chunk planning for resident scenes"
+name = "feathrise_scene_vegetation"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/feathrise/feathrise_runtime"
+
+[dependencies]
+bevy = { workspace = true }
+feathrise_environment = { workspace = true, features = ["mesh"] }
+feathrise_scene_content = { workspace = true }
+feathrise_scene_model = { workspace = true }

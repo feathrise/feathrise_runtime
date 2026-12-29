@@ -77,6 +77,28 @@ fn fixture() -> App {
     app
 }
 
+#[test]
+fn child_and_terrain_schedules_share_the_three_vegetation_systems_once() {
+    use super::super::vegetation;
+    // 真实调度在下方的原型专项中会被裁剪。这里核对两种完整实例调度，避免漏接或双重安装。
+    let mut app = App::new();
+    feathrise_scene_vegetation::install(&mut app);
+    type Jobs = feathrise_scene_model::vegetation::VegetationJobs<VegetationMeshPrototypeRegistry>;
+    assert!(app.world().contains_resource::<Jobs>());
+    let systems = [
+        IntoSystem::into_system(vegetation::start_dynamic_vegetation_build).system_type(),
+        IntoSystem::into_system(vegetation::drive_dynamic_blade_clearance).system_type(),
+        IntoSystem::into_system(vegetation::drive_dynamic_mesh_residency).system_type(),
+    ];
+    for mut schedule in [schedules::advance(None), schedules::advance_terrain()] {
+        schedule.initialize(app.world_mut()).unwrap();
+        for id in systems {
+            let count = schedule.systems().unwrap().filter(|(_, system)| system.system_type() == id).count();
+            assert_eq!(count, 1, "每个实例调度必须恰好保留一份植被系统");
+        }
+    }
+}
+
 /// 从正式独立网格调度中保留加载步骤；若生产漏接该步骤，不能靠测试手动补注册蒙混通过。
 fn profile_schedule(world: &mut World) -> Schedule {
     let keep = IntoSystem::into_system(mesh_profiles::drive_dynamic_mesh_profiles).system_type();

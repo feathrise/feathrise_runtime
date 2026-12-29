@@ -380,8 +380,8 @@ impl DynamicClipmapGroundSurface {
 }
 
 impl super::ground::ClipmapGroundSnapshot {
-    /// 下游CPU笔刷回归用真实需求队列冷启动，再从缓存正式采用同一来源的有限作者页。
-    #[cfg(feature = "runtime_test_support")]
+    /// 植被驻留和下游CPU笔刷回归通过真实需求队列补齐同一来源的作者页。
+    #[cfg(any(test, feature = "runtime_test_support"))]
     pub(in crate::scenes::dynamic_scene) fn with_cold_test_authority(
         mut self,
     ) -> (Self, impl FnOnce() -> Self) {

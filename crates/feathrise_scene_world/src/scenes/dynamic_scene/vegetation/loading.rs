@@ -72,27 +72,25 @@ pub(in crate::scenes::dynamic_scene) fn observe_dynamic_vegetation_assets(
         definition_events.read().for_each(drop);
     }
     if let Some(pending) = state.pending.as_ref() {
-        changed |= image_events.read().any(|event| {
+        let mut disk_blade_changed = false;
+        for event in image_events.read() {
+            if changed {
+                continue; // 一次完整换代覆盖本批全部图片，仍消费后续通知。
+            }
             let id = event_asset_id(event);
-            let mesh_density_changed = pending.layers.iter().any(|layer| {
-                layer.definition.kind == SceneVegetationKind::Mesh && layer.density.id() == id
-            }); // Mesh密度变化需要重新执行后台确定性散布。
-            let blade_density_changed = pending.layers.iter().any(|layer| {
-                layer.definition.kind == SceneVegetationKind::Blade && layer.density.id() == id
-            }); // Blade窗口继续持有同一Image句柄，Modified只需RenderAsset上传。
-            let blade_base_color_changed = pending.blade_profile_banks.iter().any(|bank| {
-                bank.blade_base_color
-                    .as_ref()
-                    .is_some_and(|texture| texture.id() == id)
-            }); // 数据预设图集 Modified 由 RenderAssets 原位更新，Removed 则进入正式失败/恢复事务。
-            let tracked = mesh_density_changed || blade_density_changed || blade_base_color_changed; // 内存高度以缓存generation观察，不依赖Image消息乱序。
-            tracked
-                && image_event_requests_rebuild(
-                    event,                // 保留Removed和失败恢复语义。
-                    mesh_density_changed, // 只有CPU依赖的Mesh密度Modified才重建整根。
-                    failed,               // 当前失败状态允许资源修复重新尝试。
-                )
-        });
+            // 只认原图。净空派生图不是作者源，F12 草稿像素由 publish_density 发布。
+            changed = pending.layers.iter().any(|layer| {
+                if layer.density.id() != id {
+                    return false;
+                }
+                let mesh = layer.definition.kind == SceneVegetationKind::Mesh;
+                disk_blade_changed |= !mesh && !layer.in_memory_density && matches!(event, AssetEvent::Modified { .. });
+                image_event_requests_rebuild(event, mesh, failed)
+            }) || (image_event_requests_rebuild(event, false, failed)
+                && pending.blade_profile_banks.iter().any(|bank| {
+                    bank.blade_base_color.as_ref().is_some_and(|texture| texture.id() == id)
+                }));
+        }
         changed |= mesh_events.read().any(|event| {
             let id = event_asset_id(event);
             let tracked = pending.layers.iter().any(|layer| {
@@ -103,6 +101,9 @@ pub(in crate::scenes::dynamic_scene) fn observe_dynamic_vegetation_assets(
             }); // 仅当前场景实际引用的 Blade LOD 参与事件判定。
             tracked && blade_mesh_event_requests_rebuild(event, meshes.get(id), failed) // 合法 Modified 由 RenderAsset 原位更新。
         });
+        if disk_blade_changed && !changed {
+            changed = failed || !super::density::refresh_blades(&mut state);
+        }
     } else {
         image_events.read().for_each(drop);
         mesh_events.read().for_each(drop);

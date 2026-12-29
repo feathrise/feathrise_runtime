@@ -1,18 +1,8 @@
 //! F12完整植被草稿快照：Blade窗口与Mesh分块共同消费同批内存密度。
 
 use bevy::prelude::*; // 内存图片强句柄与共享资源。
-use feathrise_scene_content::{SceneId, SceneVegetationAsset}; // 草稿与正式定义复用同一协议。
-use std::collections::BTreeMap; // 稳定层ID绑定同一批完成的密度句柄。
-use std::collections::BTreeSet; // 后台准备顺带记录非零Mesh层，帧线程不扫描整张R8。
-
-#[derive(Clone)]
-pub struct DynamicBladeDraftSnapshot {
-    pub source_revision: u64, // 作者编译修订；用于追踪完整快照来源，不阻塞F12关闭。
-    pub sources: BTreeMap<String, std::sync::Arc<[u8]>>, // 后台冻结的原始密度供建筑净空共享，帧线程不复制整图。
-    pub definition: SceneVegetationAsset, // 包含当前草稿全部Blade与Mesh正式输出，包括合法空列表。
-    pub densities: BTreeMap<String, Handle<Image>>, // 全部图片登记完成后才发布。
-    pub nonzero_layers: BTreeSet<String>, // 同一worker批次扫描所得，不参与磁盘协议。
-}
+use feathrise_scene_content::SceneId;
+pub use feathrise_scene_model::vegetation::DynamicBladeDraftSnapshot;
 
 #[derive(Resource, Default, Clone)]
 pub struct DynamicBladeDraft {

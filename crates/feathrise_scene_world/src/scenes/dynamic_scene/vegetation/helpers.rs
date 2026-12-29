@@ -93,14 +93,14 @@ pub(super) fn blade_mesh_event_requests_rebuild(
     }
 }
 
-/// 判断Image事件是否真的需要重建动态植被根；Blade基础密度修改由RenderAsset原位上传即可。
+/// 磁盘 Blade 密度由观察系统单独复用原捕获；这里处理整根失效与失败恢复。
 pub(super) fn image_event_requests_rebuild(
-    event: &AssetEvent<Image>, // 当前已经确认属于高度或某一正式密度句柄的事件。
-    cpu_dependent: bool,       // 高度与Mesh密度需要重新生成CPU实例；纯Blade密度不需要。
+    event: &AssetEvent<Image>,
+    cpu_dependent: bool,       // Mesh 密度影响空间散布，需要重新生成 CPU 实例。
     failed: bool,              // 失败修订允许新增或依赖完成事件触发恢复。
 ) -> bool {
     match event {
-        AssetEvent::Modified { .. } => cpu_dependent, // Blade Shader直接从同一Image句柄读取新基础Mip，无需销毁十二个窗口。
+        AssetEvent::Modified { .. } => cpu_dependent,
         AssetEvent::Removed { .. } => true,           // 句柄内容消失后必须进入正式失败/恢复事务。
         AssetEvent::Added { .. } | AssetEvent::LoadedWithDependencies { .. } => failed, // 只为失败后的修复重试。
         AssetEvent::Unused { .. } => false, // 引用计数诊断不代表像素内容发生变化。
@@ -345,7 +345,8 @@ pub(super) fn load_pending_assets(
             })
             .filter_map(|layer| layer.definition.runtime_profile.clone())
             .collect()
-    }); // 草稿非零身份已在worker扫描完成；磁盘初载仍沿用一次基础级检查。
+    }); // 草稿已有同代非零证据；磁盘层待捕获完成后由后台冻结。
+    let capture = (draft_snapshot.is_none() && !layers.is_empty()).then(Default::default);
     Ok(DynamicVegetationPending {
         scene_id: vegetation.scene_id.clone(),
         manifest,
@@ -357,7 +358,8 @@ pub(super) fn load_pending_assets(
         blade_profile_banks, // 与上述会话 bank ID 使用同一确定性数组。
         generation,
         revision,
-        mesh_profiles_scanned: draft_snapshot.is_some(),
+        capture,
+        density_events: None,
         required_mesh_profiles,
         mesh_profiles_requested: false,
     })
@@ -528,26 +530,12 @@ pub(super) fn prepare_blade_mesh_handles(
     Ok(Some(missing_uv.len())) // Some 表示全部唯一网格均已完整准备。
 }
 
-/// 取得R8基础Mip副本；后台作业不再持有或访问主世界Image资产。
-pub(super) fn copy_r8_base(
-    image: &Image,
+/// 只借用已校验的基础级。磁盘层按游标读取，不能把低级 Mip 带入空间散布。
+pub(super) fn r8_base<'a>(
+    image: &'a Image,
     resolution: [u32; 2],
     label: &str,
-) -> Result<Vec<u8>, String> {
-    let expected = validate_r8_base(image, resolution, label)?;
-    let data = image
-        .data
-        .as_ref()
-        .expect("数值纹理CPU像素已由校验确认存在");
-    Ok(data[..expected].to_vec())
-}
-
-/// 只核对GPU Blade层的基础级格式，不为无需CPU散布的层复制整张密度图。
-pub(super) fn validate_r8_base(
-    image: &Image,
-    resolution: [u32; 2],
-    label: &str,
-) -> Result<usize, String> {
+) -> Result<&'a [u8], String> {
     let descriptor = &image.texture_descriptor;
     if descriptor.format != TextureFormat::R8Unorm
         || descriptor.size.width != resolution[0]
@@ -564,7 +552,7 @@ pub(super) fn validate_r8_base(
     if data.len() < expected {
         return Err(format!("{label}基础Mip字节不足"));
     }
-    Ok(expected)
+    Ok(&data[..expected])
 }
 
 #[cfg(test)]
@@ -574,6 +562,21 @@ mod tests {
     use bevy::mesh::PrimitiveTopology; // 单三角形足以覆盖 position、normal 与 UV0 布局。
 
     use super::*;
+
+    #[test]
+    fn density_source_borrows_only_the_declared_base_mip() {
+        let mut image = Image::default();
+        image.texture_descriptor.format = TextureFormat::R8Unorm;
+        image.texture_descriptor.size.width = 2;
+        image.texture_descriptor.size.height = 2;
+        image.texture_descriptor.mip_level_count = 2;
+        image.data = Some(vec![0, 0, 0, 0, 255]);
+        let base = r8_base(&image, [2; 2], "植被").unwrap();
+        assert_eq!(base, &[0; 4], "低级 Mip 的非零值不应触发原型加载");
+        assert_eq!(base.as_ptr(), image.data.as_ref().unwrap().as_ptr());
+        image.data.as_mut().unwrap().truncate(3);
+        assert!(r8_base(&image, [2; 2], "植被").is_err());
+    }
 
     #[test] // 分页场景不应继承GLB整图内存上限。
     fn maximum_clipmap_empty_vegetation_passes_without_dense_height_memory() {
@@ -648,7 +651,8 @@ mod tests {
             blade_profile_banks: vec![],       // 仅验证密度加载门。
             generation: 1,                     // 场景代次。
             revision: 1,                       // 植被修订。
-            mesh_profiles_scanned: true,       // 无Mesh依赖。
+            capture: None,                    // 内存草稿无需捕获磁盘密度。
+            density_events: None,
             required_mesh_profiles: default(), // 空原型集合。
             mesh_profiles_requested: false,    // 本测试不驱动请求系统。
         };

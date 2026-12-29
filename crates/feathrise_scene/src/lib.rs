@@ -139,6 +139,7 @@ impl Plugin for GameScenePlugin {
         feathrise_scene_placement::collision::install(app);
         feathrise_scene_queries::install_ground_solver(app);
         feathrise_scene_terrain::install(app);
+        feathrise_scene_vegetation::install(app);
         registration::install_context(app);
         character_animation::AnimationControllerPlugin::install(app);
         // 传送图、摆放和热重载共用本 App 的资产目录。宿主已安装目录时保留原句柄与修订。

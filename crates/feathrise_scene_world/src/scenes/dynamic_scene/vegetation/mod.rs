@@ -5,7 +5,11 @@
 
 mod clipmap; // 已采用分页高度轻量同步。
 pub(super) use clipmap::sync_dynamic_blade_clipmap; // 场景调度在建根后发布同代高度。
-mod build; // 当前修订CPU源冻结与单空间块精确后台散布。
+mod build; // 只向单块后台计算交接权威地表，任务版本仍归实例所有。
+type VegetationJobs = feathrise_scene_model::vegetation::VegetationJobs<
+    feathrise_environment::vegetation::VegetationMeshPrototypeRegistry,
+>;
+mod density; // 磁盘数值纹理按固定字节捕获，草稿继续共享原始快照。
 mod draft; // F12未保存Blade定义与内存密度的完整快照。
 pub use draft::{DynamicBladeDraft, DynamicBladeDraftSnapshot}; // 编辑器只发布完整输入，不操作运行时窗口。
 mod clearance; // Blade建筑净空从原始R8后台派生临时单Mip图片。

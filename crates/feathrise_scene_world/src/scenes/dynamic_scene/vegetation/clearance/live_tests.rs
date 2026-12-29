@@ -1,5 +1,6 @@
 //! 真实草窗密度交接：连续刷印沿用根实体，建筑净空变化也不能恢复旧缓存草地。
-use super::super::resources::{DynamicVegetationBuild, DynamicVegetationGroundSource};
+use std::sync::Arc;
+use super::super::resources::{DynamicBladeLayerBuild, DynamicVegetationBuild, DynamicVegetationGroundSource};
 use super::*;
 use feathrise_scene_content::{
     ActiveDynamicScene, SceneId, SceneVegetationAsset, ResolvedVegetationPresetCatalog,
@@ -39,6 +40,7 @@ fn snapshot(value: u8) -> super::super::DynamicBladeDraftSnapshot {
 
 fn fixture() -> (App, Entity, Vec<Entity>) {
     let mut app = App::new();
+    feathrise_scene_vegetation::install(&mut app);
     app.add_plugins(MinimalPlugins)
         .init_resource::<Assets<Image>>()
         .init_resource::<BuildingVegetationClearanceState>();
@@ -169,6 +171,182 @@ fn density_refresh_keeps_all_four_window_entities_and_uses_latest_author_after_c
             assert_eq!(binding, &GpuBladeDensityMap::new(image.clone()));
             assert_eq!(app.world().get::<ChildOf>(*window).unwrap().parent(), root);
         }
+    }
+}
+
+/// 已采用的磁盘草窗一旦换成净空派生图，就不能再依赖原图的原位 GPU 上传来恢复像素。
+#[test]
+fn disk_blade_reload_restores_latest_pixels_after_clearance_moves() {
+    use super::super::{
+        DynamicBladeDraft, install_dynamic_vegetation, observe_dynamic_vegetation_assets,
+        prepare_dynamic_vegetation_definition, start_dynamic_vegetation_build,
+    };
+    use crate::scenes::dynamic_scene::{
+        mesh_profiles::{DynamicMeshProfileCache, DynamicMeshProfileRequests, DynamicMeshProfileState},
+        terrain_derived::DynamicTerrainHeightCache,
+    };
+    use feathrise_environment::vegetation::{VegetationMeshPrototypeRegistry, blade::GpuBladeProfileBanks};
+    use feathrise_scene_content::{
+        BuildingFootprintRect, BuildingWorldQuad, SceneContentHandles, SceneContentRegistry,
+        SceneManifestAsset, VegetationPresetRegistry,
+    };
+
+    let mut app = App::new();
+    feathrise_scene_vegetation::install(&mut app);
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+        .init_asset::<Image>()
+        .init_asset::<Mesh>()
+        .init_asset::<SceneManifestAsset>()
+        .init_asset::<SceneVegetationAsset>()
+        .init_resource::<DynamicTerrainHeightCache>()
+        .init_resource::<DynamicMeshProfileRequests>()
+        .init_resource::<DynamicMeshProfileState>()
+        .init_resource::<DynamicMeshProfileCache>()
+        .init_resource::<VegetationMeshPrototypeRegistry>()
+        .init_resource::<GpuBladeProfileBanks>()
+        .init_resource::<DynamicBladeDraft>()
+        .init_resource::<DynamicVegetationState>()
+        .init_resource::<DynamicVegetationStatus>()
+        .init_resource::<BuildingVegetationClearanceState>();
+    let catalog: VegetationPresetCatalogAsset =
+        serde_json::from_str(crate::test_fixtures::VEGETATION_CATALOG_JSON).unwrap();
+    let mut definition = snapshot(0).definition;
+    let map = definition.scene_id.clone();
+    definition.layers[0].resolution = [4; 2];
+    let manifest: SceneManifestAsset = serde_json::from_value(serde_json::json!({
+        "schema_version": 2, "id": map, "display_name": "磁盘草层热更", "runtime_scene": "data_driven",
+        "world_min": [0, 0], "world_max": [3, 3], "default_spawn": [1, 0, 1],
+        "terrain": {"kind":"voxel", "glb_path":"", "resolution":[2, 2], "base_height":0, "height_scale":16}
+    })).unwrap();
+    let server = app.world().resource::<AssetServer>();
+    let manifest = server.add(manifest);
+    let vegetation = server.add(definition);
+    let mesh = server.add(Mesh::from(Cuboid::default()));
+    let source = server.add(Image::new(
+        Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        TextureDimension::D2, vec![37; 16], TextureFormat::R8Unorm, RenderAssetUsages::all(),
+    ));
+    let density = source.clone();
+    // 只替换夹具的外部文件句柄。AssetServer 就绪门、磁盘密度捕获及四窗采用均走正式调度。
+    let fixture_assets = move |mut state: ResMut<DynamicVegetationState>| {
+        let Some(pending) = state.pending.as_mut() else { return };
+        let layer = &mut pending.layers[0];
+        assert!(!layer.in_memory_density);
+        if layer.density != density {
+            layer.density = density.clone();
+            layer.blade_meshes.as_mut().unwrap().fill(mesh.clone());
+        }
+    };
+    app.insert_resource(VegetationPresetRegistry {
+        catalog: default(), revision: 1,
+        resolved: ResolvedVegetationPresetCatalog::build(&catalog).unwrap(), last_error: None,
+    })
+    .insert_resource(ActiveDynamicScene { scene_id: Some(map.clone()) })
+    .insert_resource(SceneContentRegistry {
+        revision: 1,
+        scenes: [(map.clone(), SceneContentHandles {
+            manifest, vegetation: Some(vegetation), portals: default(), placements: default(),
+            characters_path: None, surface: None, water: None, boundaries: None,
+        })].into(),
+        ..default()
+    })
+    .add_systems(Update, (
+        observe_dynamic_vegetation_assets, prepare_dynamic_vegetation_definition, fixture_assets,
+        start_dynamic_vegetation_build, install_dynamic_vegetation, drive_dynamic_blade_clearance,
+    ).chain());
+    let blocker = BuildingWorldQuad::from_local_rect(
+        BuildingFootprintRect { center: [0.; 2], half_extents: [0.1; 2] },
+        [1., 0., 1.], 0., [1.; 3],
+    );
+    app.world_mut().resource_mut::<BuildingVegetationClearanceState>()
+        .set_formal(map.clone(), 1, 1, Arc::from([blocker]));
+    let wait = |app: &mut App, revision| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.update();
+            let state = app.world().resource::<DynamicVegetationState>();
+            let status = app.world().resource::<DynamicVegetationStatus>();
+            assert!(status.phase != DynamicVegetationPhase::Failed && Instant::now() < deadline, "{}", status.detail);
+            if state.blade_clearance_applied_revision == Some((revision, None))
+                && !state.background_busy() && state.pending.as_ref().is_some_and(|p| p.capture.is_none())
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+    };
+    wait(&mut app, 1);
+    let root = app.world().resource::<DynamicVegetationState>().active_root.unwrap();
+    let mut query = app.world_mut().query_filtered::<(Entity, &ChildOf), With<DynamicBladeWindow>>();
+    let windows = query.iter(app.world()).filter(|(_, parent)| parent.parent() == root)
+        .map(|(entity, _)| entity).collect::<Vec<_>>();
+    assert_eq!(windows.len(), 4);
+    let pixels = |app: &mut App| {
+        assert_eq!(app.world().resource::<DynamicVegetationState>().active_root, Some(root));
+        let binding = app.world().get::<GpuBladeDensityMap>(windows[0]).unwrap().clone();
+        for &window in &windows {
+            assert_eq!(app.world().get::<ChildOf>(window).unwrap().parent(), root);
+            assert_eq!(app.world().get::<GpuBladeDensityMap>(window), Some(&binding));
+        }
+        let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+        let ids = images.ids().collect::<Vec<_>>();
+        let bound = ids.into_iter().filter_map(|id| images.get_strong_handle(id))
+            .find(|handle| GpuBladeDensityMap::new(handle.clone()) == binding).unwrap();
+        images.get(&bound).unwrap().data.clone().unwrap()
+    };
+    let mut masked = vec![37; 16];
+    masked[5] = 0;
+    assert_eq!(pixels(&mut app), masked);
+
+    // 修改原 AssetId，等 PostUpdate 发出 Modified 后再移开遮挡，不能恢复到旧的 37。
+    app.world_mut().resource_mut::<Assets<Image>>().get_mut(&source).unwrap().data.as_mut().unwrap().fill(211);
+    app.update();
+    app.world_mut().resource_mut::<BuildingVegetationClearanceState>()
+        .set_formal(map, 2, 1, Arc::from([]));
+    wait(&mut app, 2);
+    assert_eq!(pixels(&mut app), vec![211; 16]);
+
+    // 建筑保持不动时也要发布新密度。第一份加载未完成就再次换图，只允许最后的像素留下。
+    for value in [0, 83] {
+        app.world_mut().resource_mut::<Assets<Image>>().get_mut(&source).unwrap().data.as_mut().unwrap().fill(value);
+        app.update(); // PostUpdate 刷出同句柄变化
+        app.update(); // 正式观察后开始本轮任务
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update();
+        if pixels(&mut app) == [83; 16] && !app.world().resource::<DynamicVegetationState>().background_busy() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "未采用最后一次磁盘密度");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn incompatible_density_never_changes_the_four_adopted_windows() {
+    let (mut app, root, windows) = fixture();
+    wait_for(&mut app, 1);
+    let binding = app.world().get::<GpuBladeDensityMap>(windows[0]).unwrap().clone();
+    let mut invalid = snapshot(255);
+    // 像素数量本身合法，但与活动草窗尺寸不一致。整批失败须保留上一个完整修订。
+    let layer = &mut invalid.definition.layers[0];
+    layer.resolution = [2, 2];
+    invalid.sources.insert(layer.id.clone(), Arc::from([255; 4]));
+    app.world_mut().resource_mut::<super::super::DynamicBladeDraft>().publish_density(invalid);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.world().resource::<DynamicVegetationStatus>().phase != DynamicVegetationPhase::Failed {
+        assert!(Instant::now() < deadline);
+        app.update();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let status = app.world().resource::<DynamicVegetationStatus>();
+    assert!(status.detail.contains("Blade密度尺寸与当前草窗不一致"), "{}", status.detail);
+    assert_eq!(status.applied_density_revision, Some(1));
+    for window in windows {
+        assert_eq!(app.world().get::<ChildOf>(window).unwrap().parent(), root);
+        assert_eq!(app.world().get::<GpuBladeDensityMap>(window).unwrap(), &binding);
+        assert_eq!(app.world().get::<GpuBladeSourceRevision>(window).unwrap().0, 1);
     }
 }
 
