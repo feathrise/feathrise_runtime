@@ -79,6 +79,198 @@ fn adopt_height(app: &mut App) {
         .adopt(holes);
 }
 
+fn streamed_collision_app() -> (App, SceneId, Entity) {
+    use super::super::{layered_collision, resources::DynamicSceneRuntimeStatus, volume_stream};
+    use bevy::asset::io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}};
+    use feathrise_scene_content::{
+        SceneCollisionLodStatus, SceneContentHandles, SceneContentRegistry, SceneManifestAsset,
+        SparseHeightManifest, SparseHeightSessionCrater, SparseHeightSpec, sparse_height_manifest_asset_path,
+    };
+    use feathrise_scene_core::{residency::TerrainCollisionRegion, state::ScenePhase};
+
+    let id = SceneId::parse("MAP-volume-collision").unwrap();
+    let path = sparse_height_manifest_asset_path(&id);
+    let spec = SparseHeightSpec::new([-32.; 2], [32.; 2], 1., -8., 16.).unwrap();
+    let height = SparseHeightManifest::empty(id.clone(), spec).unwrap();
+    let files = Dir::default();
+    files.insert_asset(std::path::Path::new(&path), serde_json::to_vec(&height).unwrap());
+    let mut app = App::new();
+    app.register_asset_source(AssetSourceId::Default, AssetSourceBuilder::new(move || {
+        Box::new(MemoryAssetReader { root: files.clone() })
+    }))
+    .add_plugins((
+        MinimalPlugins, TransformPlugin, bevy::state::app::StatesPlugin,
+        bevy::asset::AssetPlugin { watch_for_changes_override: Some(false), ..default() },
+        feathrise_scene_content_facade::SceneContentPlugin,
+    ))
+    .insert_state(ScenePhase::Active)
+    .init_asset::<Mesh>()
+    .init_resource::<Assets<StandardMaterial>>()
+    .init_resource::<DynamicSceneRuntimeState>()
+    .init_resource::<DynamicSceneRuntimeStatus>()
+    .init_resource::<SparseHeightSessionCrater>()
+    .init_resource::<SceneCollisionLodStatus>()
+    .init_resource::<TerrainCollisionRegion>()
+    .init_resource::<layered_collision::LayeredCollisionRuntime>()
+    .init_resource::<TerrainVolumePreviewRequest>()
+    .init_resource::<TerrainTopologyRuntime>()
+    .init_resource::<StaticTerrainRaytracingSources>()
+    .add_systems(Update, (
+        collect_terrain_topology.in_set(TerrainTopologySystems::Collect),
+        layered_collision::drive_layered_collision.in_set(TerrainTopologySystems::Collision),
+        publish_terrain_topology.in_set(TerrainTopologySystems::Publish),
+    ).chain());
+    feathrise_scene_terrain::install(&mut app);
+    volume_stream::install(&mut app);
+    crate::shared::placement_data::terrain_topology_test_support::install_stream_collision(&mut app);
+    // 仅为体积任务提供小型读入结果。跨出 8 米窗口后返回空网格，上传、两种碰撞和撤销走原系统。
+    app.world_mut().resource_mut::<volume_stream::Jobs>().start = |pool, _, input, _| {
+        pool.spawn(async move {
+            let meshes = if input.center[0] == 0 {
+                vec![Plane3d::default().mesh().size(4., 4.).build()]
+            } else {
+                Vec::new()
+            };
+            Ok(feathrise_scene_model::volume::VolumeBuilt { record: input.record, meshes, fields: default() })
+        })
+    };
+    app.update(); // 先由正式目录插件建立注册表，再装入本图清单。
+    let world = app.world_mut();
+    let map: SceneManifestAsset = serde_json::from_value(serde_json::json!({
+        "schema_version":feathrise_scene_content::SCENE_SCHEMA_VERSION, "id":id,
+        "display_name":"体积碰撞联验", "runtime_scene":"data_driven",
+        "world_min":[-32,-32], "world_max":[32,32], "default_spawn":[6,0,0],
+        "terrain":{"kind":"sparse_clipmap", "glb_path":"", "height_path":path,
+            "resolution":[65,65], "base_height":-8, "height_scale":16,
+            "collision_lods":[{"max_distance_meters":16,"spacing_multiplier":1}]}
+    })).unwrap();
+    let manifest = world.resource_mut::<Assets<SceneManifestAsset>>().add(map);
+    world.resource_mut::<SceneContentRegistry>().scenes.insert(id.clone(), SceneContentHandles {
+        manifest, placements: default(), portals: default(), characters_path: None,
+        surface: None, vegetation: None, water: None, boundaries: None,
+    });
+    world.resource_mut::<ActiveDynamicScene>().select(id.clone());
+    let root = world.spawn(Transform::IDENTITY).id();
+    world.insert_resource(DynamicSceneRuntimeState {
+        active_scene_id: Some(id.clone()), root: Some(root), sparse_height_path: Some(path), ..default()
+    });
+    let observer = world.spawn((crate::SceneRuntimeObserver, Transform::from_xyz(6., 0., 0.))).id();
+    (app, id, observer)
+}
+
+#[test]
+fn volume_stream_layered_collision_handoff_survives_cancellation_and_removal() {
+    use super::super::layered_collision::LayeredCollisionRuntime;
+    use super::super::volume_stream::{TerrainVolumeStreamControl, TerrainVolumeStreamStatus};
+    use feathrise_scene_core::residency::TerrainCollisionRegion;
+    use std::time::{Duration, Instant};
+
+    fn wait(app: &mut App, mut done: impl FnMut(&World) -> bool) {
+        let mut shapes = app.world_mut().query::<(&Collider, &GlobalTransform)>();
+        let started_ready = app.world().resource::<DynamicSceneRuntimeState>().collision_ready;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.update();
+            let world = app.world();
+            let topology = world.resource::<TerrainTopologyRuntime>();
+            let request = world.resource::<TerrainVolumePreviewRequest>();
+            let open = !topology.applied.is_empty();
+            let stream = world.resource::<TerrainVolumeStreamStatus>();
+            assert!(Instant::now() < deadline, "{} / {}", stream.detail,
+                world.resource::<feathrise_scene_content::SceneCollisionLodStatus>().detail);
+            let ready = world.resource::<DynamicSceneRuntimeState>().collision_ready;
+            assert!(ready || !started_ready, "切换期间不得撤回上一版地面");
+            if ready {
+                // 每帧查真实形状，洞内只能命中原高度面或下方 2 米的洞底，洞外始终有承托。
+                for (x, expected) in [(0.25, if open { 10. } else { 8. }), (3.25, 8.)] {
+                    let point = Vec3::new(x, 8., 0.625);
+                    let mut hits = shapes.iter(world).filter_map(|(shape, global)| {
+                        let ray = avian3d::parry::query::Ray::new(point - global.translation(), Vec3::NEG_Y);
+                        shape.shape().cast_local_ray(&ray, 16., false)
+                    });
+                    assert!((hits.next().expect("缺少承托") - expected).abs() < 0.001);
+                    assert!(hits.next().is_none(), "新旧碰撞不能同时承托");
+                }
+                assert_eq!(topology.surfaces.len(), usize::from(open));
+                assert_eq!(world.resource::<StaticTerrainRaytracingSources>().meshes().count(), usize::from(open));
+                assert_eq!(request.adopted_root().is_some_and(|r| request.is_adopted(r, false)), open);
+                if let Some(target) = &request.target {
+                    let visibility = if open { Visibility::Inherited } else { Visibility::Hidden };
+                    assert_eq!(world.get::<Visibility>(target.entity), Some(&visibility));
+                    assert_eq!(physical_collider(world, target.entity).is_some(), open);
+                    if open {
+                        assert_eq!(topology.applied.as_ref(), &[target.world_cutout]);
+                        assert_eq!(topology.surfaces[0].ray(Vec3::new(0.25, 8., 0.625), Vec3::NEG_Y, 16.), Some(10.));
+                    }
+                }
+                if done(world) { break; }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let (mut app, id, observer) = streamed_collision_app();
+    let busy = |w: &World| w.resource::<LayeredCollisionRuntime>().background_busy(w.resource());
+    let fields = |w: &World, root| Arc::downgrade(&w.get::<crate::VolumeSurfaceFields>(root).unwrap().0);
+    wait(&mut app, |w| !busy(w));
+    let revision = app.world().resource::<TerrainCollisionRegion>().revision;
+    let record = serde_json::from_value(serde_json::json!({
+        "id":"volume", "asset_path":"scenes/volume/volume_sculpt/v-test.glb",
+        "translation":[0,-2,0], "yaw_degrees":0, "scale":[1,1,1],
+        "terrain_patch":{"sculpted_volume":true, "streamed_volume":true, "volume_cell_size":0.25,
+            "cutouts":[{"min":[-2,-2],"max":[2,2]}]}
+    })).unwrap();
+    app.world_mut().resource_mut::<TerrainVolumeStreamControl>().draft = Some((id, record));
+    // 从空闲到收到开洞请求，确认后台任务确实占槽。观察者未移动，过期结果不得推进碰撞区修订。
+    wait(&mut app, |w| !w.resource::<TerrainTopologyRuntime>().desired.is_empty());
+    assert!(busy(app.world()));
+    assert!(app.world().resource::<TerrainTopologyRuntime>().applied.is_empty());
+    let request = app.world().resource::<TerrainVolumePreviewRequest>();
+    assert!(request.adopted_root().is_none());
+    let cancelled = request.target.as_ref().unwrap().entity;
+    let cancelled_fields = fields(app.world(), cancelled);
+    app.world_mut().resource_mut::<TerrainVolumeStreamControl>().editing = true;
+    wait(&mut app, |w| {
+        let topology = w.resource::<TerrainTopologyRuntime>();
+        assert_eq!(w.resource::<TerrainCollisionRegion>().revision, revision);
+        assert!(topology.applied.is_empty());
+        assert!(w.resource::<TerrainVolumePreviewRequest>().adopted_root().is_none());
+        topology.desired.is_empty() && !busy(w)
+            && w.get_entity(cancelled).is_err() && cancelled_fields.upgrade().is_none()
+    });
+    app.world_mut().resource_mut::<TerrainVolumeStreamControl>().editing = false;
+    let move_window = |app: &mut App, x, removal| {
+        app.world_mut().get_mut::<Transform>(observer).unwrap().translation.x = x;
+        let mut pending = false;
+        wait(app, |w| {
+            let topology = w.resource::<TerrainTopologyRuntime>();
+            if topology.desired != topology.applied {
+                assert_eq!(topology.desired.is_empty(), removal);
+                assert_ne!(topology.applied.is_empty(), removal);
+                pending = true;
+            }
+            let request = w.resource::<TerrainVolumePreviewRequest>();
+            // 草稿没有正式摆放修订，须等本根回执与流送任务一起结清。
+            request.target.as_ref().is_some_and(|t| request.is_adopted(t.entity, removal))
+                && !w.resource::<TerrainVolumeStreamControl>().native_busy
+                && w.resource::<TerrainVolumeStreamStatus>().ready
+        });
+        assert!(pending, "开洞和移除都须经过实际碰撞准备期");
+        app.world().resource::<TerrainVolumePreviewRequest>().adopted_root().unwrap()
+    };
+    let first = move_window(&mut app, 6., false);
+    assert_ne!(first, cancelled);
+    let first_fields = fields(app.world(), first);
+    // 空网格借用原根作隐藏移除令牌，重新进入窗口并采用新根后，旧实体和字段才应退役。
+    assert_eq!(move_window(&mut app, 9., true), first);
+    assert!(first_fields.upgrade().is_some());
+    let replacement = move_window(&mut app, 6., false);
+    assert_ne!(replacement, first);
+    wait(&mut app, |w| {
+        assert!(w.resource::<TerrainVolumePreviewRequest>().is_adopted(replacement, false));
+        !busy(w) && w.get_entity(first).is_err() && first_fields.upgrade().is_none()
+    });
+}
+
 #[test]
 fn volume_stream_formal_save_keeps_resident_root_and_rebases_formal_generation() {
     use crate::shared::placement_data::terrain_topology_test_support::closing_candidate;

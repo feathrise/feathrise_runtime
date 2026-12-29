@@ -567,5 +567,6 @@ mod tests {
 fn material_type_paths_keep_scene_names() {
     use bevy::reflect::TypePath;
     assert_eq!(ClipmapHeightExtension::type_path(), "feathrise_scene::scenes::dynamic_scene::clipmap::material::ClipmapHeightExtension");
+    #[cfg(any(feature = "test_panel", feature = "author_view"))] // 仅在启用辅助网格材质时校验其旧反射路径。
     assert_eq!(ClipmapGridExtension::type_path(), "feathrise_scene::scenes::dynamic_scene::clipmap::material::ClipmapGridExtension");
 }

@@ -1,11 +1,8 @@
 //! 三维网格吸附的真实BVH适配回归，覆盖坡面、分离双层、边界与完整快照等待。
 use super::*;
 use crate::scenes::dynamic_scene::terrain_topology::TerrainMeshQuery;
+use crate::shared::placement_data::StaticTerrainShape;
 use avian3d::prelude::Collider;
-
-// 【回归设计】生产包装在碰撞域中保持私有；直接编译同一源文件，测试真实Custom接口而非仿制包装。
-#[path = "../../../shared/placement_data/terrain_collision/static_shape.rs"]
-mod production_static_shape;
 
 fn slope_surface(slope: f32, upper_layer: bool, matrix: Mat4) -> ClipmapGroundSnapshot {
     let mut snapshot = super::tests::snapshot();
@@ -132,7 +129,7 @@ fn continuous_surface_snap_uses_the_real_custom_static_terrain_wrapper() {
     ];
     let mesh = TriMesh::new(vertices, vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]]).unwrap();
     let collider = Collider::from(SharedShape::new(
-        production_static_shape::StaticTerrainShape::new(mesh),
+        StaticTerrainShape::new(mesh),
     ));
     assert!(collider.shape().as_trimesh().is_none()); // 真正生产包装不会暴露as_trimesh。
     assert!(collider.shape().as_composite_shape().is_some()); // 查询必须通过这里得到真实三角BVH。
@@ -172,7 +169,7 @@ fn surface_ray_preserves_winding_for_wrapped_meshes_from_both_sides() {
                 vec![[0, 2, 1], [0, 3, 2]]
             };
             let collider = if wrapped {
-                Collider::from(SharedShape::new(production_static_shape::StaticTerrainShape::new(
+                Collider::from(SharedShape::new(StaticTerrainShape::new(
                     TriMesh::new(vertices, indices).unwrap(),
                 )))
             } else {
@@ -206,7 +203,7 @@ fn wrapped_ceiling_backface_cannot_authorize_ground_support() {
         ],
         vec![[0, 2, 1], [0, 3, 2]],
     ).unwrap();
-    let collider = Collider::from(SharedShape::new(production_static_shape::StaticTerrainShape::new(mesh)));
+    let collider = Collider::from(SharedShape::new(StaticTerrainShape::new(mesh)));
     let matrix = Mat4::from_translation(Vec3::new(22.0, -4.0, 12.0));
     let mut snapshot = super::tests::snapshot();
     snapshot.terrain_meshes = Arc::from([TerrainMeshQuery::new(collider, matrix).unwrap()]);

@@ -8,6 +8,19 @@ pub(crate) fn install_mesh_upload(app: &mut App) {
     super::terrain_mesh_upload::install(app);
 }
 
+/// 联验从流送网格开始，沿用正式上传、碰撞捕获与代理安装顺序。
+pub(crate) fn install_stream_collision(app: &mut App) {
+    install_mesh_upload(app);
+    install_proxy_observers(app);
+    app.init_resource::<ScenePlacementRuntimeState>()
+        .init_resource::<ScenePlacementRuntimeStatus>()
+        .add_systems(
+            Update,
+            super::terrain_collision::drive_terrain_collision
+                .before(crate::TerrainTopologySystems::Collect),
+        );
+}
+
 pub(crate) fn install_proxy_observers(app: &mut App) {
     use super::terrain_collision::*;
     feathrise_scene_placement::collision::install(app);

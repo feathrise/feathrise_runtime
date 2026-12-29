@@ -77,7 +77,7 @@ pub use clipmap::{
 pub(crate) use clipmap::test_ground_snapshot; // 水下集成回归复用正式坡面夹具，不扩大生产接口。
 
 /// 高度材质插件同时注册贴地覆盖。离屏材质与网格测试只需要一套没有活动地图的真实查询资源。
-#[cfg(test)]
+#[cfg(all(test, any(feature = "test_panel", feature = "author_view")))]
 pub(crate) fn init_clipmap_overlay_fixture(app: &mut App) {
     app.init_resource::<feathrise_scene_content::ActiveDynamicScene>()
         .init_resource::<DynamicClipmapGroundSurface>()
