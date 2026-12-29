@@ -2,7 +2,8 @@
 
 use feathrise_scene_core::residency::InstanceQuery; // 实例实体查询只借用当前来源域。
 use feathrise_scene_core::residency::{InstanceRes, InstanceResMut}; // 每个子场景借用独立状态，父图保留原资源。
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
+use feathrise_scene_model::water::{WaterJobs, WaterPreparation};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -35,14 +36,13 @@ use crate::scenes::dynamic_scene::clipmap::{
 };
 use crate::scenes::dynamic_scene::sparse_runtime::SparseClipmapRuntime;
 use crate::shared::large_scene::{
-    BuiltWaterSurface, DynamicWaterCpuInteraction, DynamicWaterMaterial, DynamicWaterSurface,
+    PreparedWaterSurface, DynamicWaterCpuInteraction, DynamicWaterMaterial, DynamicWaterSurface,
     PaintedWaterPurpose, PaintedWaterSurface, PaintedWaterSurfaceSpawn, StagedWaterSurface,
     WaterGpuUploadQueue, WaterGpuUploadReceipts, WaterGpuUploadTicket, WaterSurfaceDescriptor,
     WaterSurfaceKind, create_water_surface_material, spawn_staged_water_surface,
     spawn_staged_water_warmup, stage_water_surface_chunk,
 };
 
-use super::super::build::build_dynamic_spline_water_network;
 use super::super::resources::{
     DynamicClipmapWaterDraft, DynamicWaterPhase, DynamicWaterState, DynamicWaterStatus,
 };
@@ -52,17 +52,10 @@ type PrepareResult = (PrepareIdentity, Result<PreparedBatch, String>);
 
 struct PreparedBatch {
     layers: Vec<PreparedLayer>,
-    spline_builds: Vec<BuiltWaterSurface>,
+    spline_builds: Vec<PreparedWaterSurface>,
     river_count: usize,
     rapid_segment_count: usize,
     waterfall_count: usize,
-}
-
-struct FrozenLayer {
-    layer: SceneWaterLayer,
-    descriptor: WaterSurfaceDescriptor,
-    pixels: Arc<[u8]>,
-    draft_image: Option<Handle<Image>>,
 }
 
 struct PreparedLayer {
@@ -84,7 +77,7 @@ struct PendingBatch {
     registered: Vec<PendingLayer>,
     static_batch: Option<StaticBatch>,
     image_cursor: usize,
-    spline_remaining: VecDeque<BuiltWaterSurface>,
+    spline_remaining: VecDeque<PreparedWaterSurface>,
     spline_staged: Vec<StagedWaterSurface>,
     spline_warmup_entities: Vec<Entity>,
     spline_ticket: Option<WaterGpuUploadTicket>,
@@ -124,7 +117,9 @@ impl ClipmapWaterRuntime {
         self.task.as_ref().is_none_or(|task| task.is_finished())
     }
 
-    pub(super) fn installed_generation(&self) -> u64 { self.installed_generation }
+    pub(super) fn installed_generation(&self, scene: &SceneId) -> u64 {
+        if self.installed_scene_id.as_ref() == Some(scene) { self.installed_generation } else { 0 }
+    }
 }
 
 /// 标记由Clipmap水域事务安装的世界坐标Ribbon，F12草稿预览不得把它当成GLB旧批次隐藏。
@@ -146,7 +141,7 @@ pub struct ClipmapWaterSurface {
     mask: Arc<[u8]>,
     volume: bool, // 外表面和三维派生水面互斥授权，防止同一洞内接触被处理两次。
     participation: Arc<AtomicBool>, // 洞内副本与已冻结的互动足迹共享同一单体参与门。
-    published: Option<Arc<AtomicBool>>, // 静水候选可逐帧建实体，渲染和CPU仍在同一整批边沿生效。
+    pub(super) published: Option<Arc<AtomicBool>>, // 静水候选可逐帧建实体，渲染和CPU仍在同一整批边沿生效。
 }
 
 impl ClipmapWaterSurface {
@@ -260,6 +255,13 @@ impl ClipmapWaterSurface {
         let min = self.world_min + min_texel.as_vec2() / grid_extent * size;
         let max = self.world_min + max_texel.as_vec2() / grid_extent * size;
         (min, max)
+    }
+}
+
+#[cfg(test)]
+impl ClipmapWaterRuntime {
+    pub(super) fn installed_for_test(scene: SceneId, generation: u64) -> Self {
+        Self { installed_scene_id: Some(scene), installed_generation: generation, ..default() }
     }
 }
 
@@ -484,6 +486,7 @@ pub(crate) struct ClipmapWaterRuntimeParams<'w, 's> {
 
 pub(crate) fn drive_clipmap_water(
     mut commands: Commands,
+    jobs: Res<WaterJobs>,
     time: Res<Time>,
     params: ClipmapWaterRuntimeParams,
 ) {
@@ -1065,12 +1068,9 @@ pub(crate) fn drive_clipmap_water(
         return;
     }
 
-    let (definition, draft_sources, draft_images) = if let Some(snapshot) = draft.for_scene(scene_id) {
-        (
-            snapshot.definition.clone(),
-            Some(&snapshot.sources),
-            Some(&snapshot.masks),
-        )
+    let author = draft.for_scene(scene_id);
+    let definition = if let Some(snapshot) = author {
+        snapshot.definition.clone()
     } else {
         let Some(water_handle) = handles.water.as_ref() else {
             remove_installed(
@@ -1094,140 +1094,28 @@ pub(crate) fn drive_clipmap_water(
             status.detail = format!("正在加载场景{scene_id}的水域JSON");
             return;
         };
-        (water.clone(), None, None)
+        water.clone()
     };
-    let validation = validate_clipmap_water_input(&definition, scene_id, draft_sources.is_some());
+    let validation = validate_clipmap_water_input(&definition, scene_id, author.is_some());
     if let Err(error) = validation {
         fail(&mut state, &mut status, &mut runtime, error);
         return;
     }
 
-    let paths = definition
-        .layers
-        .iter()
-        .filter(|layer| state.still_water.enabled(&layer.id))
-        .map(|layer| (layer.id.clone(), layer.mask_source_path.clone()))
-        .collect::<BTreeMap<_, _>>();
-    if draft_sources.is_none() && state.mask_paths != paths {
-        state.mask_handles = paths
-            .iter()
-            .map(|(id, path)| {
-                (
-                    id.clone(),
-                    asset_server.load::<SceneWaterMaskAsset>(path.clone()),
-                )
-            })
-            .collect();
-        state.mask_asset_ids = state.mask_handles.values().map(Handle::id).collect();
-        state.mask_paths = paths;
-    }
-
-    let mut frozen = Vec::with_capacity(definition.layers.len());
-    for layer in &definition.layers {
-        if !state.still_water.enabled(&layer.id) { continue; }
-        let descriptor = if layer.preset_id.is_empty() {
-            WaterSurfaceDescriptor::from_layer(layer)
-        } else {
-            let Some(presets) = presets.as_deref().filter(|presets| presets.revision > 0) else {
-                status.phase = DynamicWaterPhase::Loading;
-                status.detail = format!("正在等待静水体{}引用的水体预设目录", layer.label);
-                return;
-            };
-            let Some(preset) = presets.resolve(&layer.preset_id) else {
-                fail(
-                    &mut state,
-                    &mut status,
-                    &mut runtime,
-                    format!("静水体{}引用不存在的水体预设{}", layer.id, layer.preset_id),
-                );
-                return;
-            };
-            let Some(texture_handles) = presets.image_handles(&preset.id) else {
-                fail(
-                    &mut state,
-                    &mut status,
-                    &mut runtime,
-                    format!("水体预设{}缺少微法线句柄快照", preset.id),
-                );
-                return;
-            };
-            for handle in texture_handles.iter().flatten() {
-                if matches!(asset_server.load_state(handle.id()), LoadState::Failed(_)) {
-                    fail(
-                        &mut state,
-                        &mut status,
-                        &mut runtime,
-                        format!("水体预设{}的微法线加载失败", preset.id),
-                    );
-                    return;
-                }
-                if !asset_server.is_loaded_with_dependencies(handle.id()) {
-                    status.phase = DynamicWaterPhase::Loading;
-                    status.detail = format!("正在加载水体预设{}的微法线", preset.label);
-                    return;
-                }
-            }
-            WaterSurfaceDescriptor::from_layer_with_preset(layer, preset, texture_handles.clone())
-        };
-        let (pixels, draft_image) =
-            if let (Some(sources), Some(images)) = (draft_sources, draft_images) {
-                let Some(pixels) = sources.get(&layer.id) else {
-                    fail(
-                        &mut state,
-                        &mut status,
-                        &mut runtime,
-                        format!("Clipmap静水草稿层{}缺少R8快照", layer.id),
-                    );
-                    return;
-                };
-                let Some(image) = images.get(&layer.id) else {
-                    fail(
-                        &mut state,
-                        &mut status,
-                        &mut runtime,
-                        format!("Clipmap静水草稿层{}缺少GPU图片", layer.id),
-                    );
-                    return;
-                };
-                (Arc::clone(pixels), Some(image.clone()))
-            } else {
-                let Some(handle) = state.mask_handles.get(&layer.id) else {
-                    return;
-                };
-                if matches!(asset_server.load_state(handle.id()), LoadState::Failed(_)) {
-                    fail(
-                        &mut state,
-                        &mut status,
-                        &mut runtime,
-                        format!("Clipmap静水层{}的R8作者源加载失败", layer.id),
-                    );
-                    return;
-                }
-                let Some(mask) = masks.get(handle) else {
-                    status.phase = DynamicWaterPhase::Loading;
-                    status.detail = format!("正在加载Clipmap静水层{}的R8作者源", layer.label);
-                    return;
-                };
-                (mask.shared_pixels(), None)
-            };
-        let expected = (layer.resolution[0] as usize).checked_mul(layer.resolution[1] as usize);
-        if expected != Some(pixels.len()) {
-            fail(
-                &mut state,
-                &mut status,
-                &mut runtime,
-                format!("Clipmap静水层{}的R8尺寸与JSON不一致", layer.id),
-            );
+    let frozen = match state.prepare_layers(
+        &jobs, &definition, &asset_server, &masks, presets.as_deref(), author, true,
+    ) {
+        Ok(inputs) => inputs,
+        Err(WaterPreparation::Loading(detail)) => {
+            status.phase = DynamicWaterPhase::Loading;
+            status.detail = detail;
             return;
         }
-        frozen.push(FrozenLayer {
-            layer: layer.clone(),
-            descriptor,
-            pixels,
-            draft_image,
-        });
-    }
-
+        Err(WaterPreparation::Failed(error)) => {
+            fail(&mut state, &mut status, &mut runtime, error);
+            return;
+        }
+    };
     let rivers = definition
         .rivers
         .into_iter()
@@ -1252,6 +1140,7 @@ pub(crate) fn drive_clipmap_water(
         .sum();
     let waterfall_count = waterfalls.len();
     runtime.attempted = Some(identity.clone());
+    let splines = jobs.splines;
     runtime.task = Some(AsyncComputeTaskPool::get().spawn(async move {
         let layers = frozen
             .into_iter()
@@ -1266,7 +1155,7 @@ pub(crate) fn drive_clipmap_water(
                 }
             })
             .collect();
-        let result = build_dynamic_spline_water_network(rivers, waterfalls).map(|spline_builds| {
+        let result = splines(rivers, waterfalls).map(|spline_builds| {
             PreparedBatch {
                 layers,
                 spline_builds,
@@ -1574,7 +1463,7 @@ mod tests {
 
     #[test]
     fn discarding_stale_spline_candidate_releases_warmup_and_assets() {
-        let build = build_dynamic_spline_water_network(
+        let build = feathrise_scene_water::build_dynamic_spline_water_network(
             vec![river(vec![
                 spline_point("point-a", [0.0, 2.0, 0.0]),
                 spline_point("point-b", [8.0, 1.0, 8.0]),

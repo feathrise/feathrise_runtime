@@ -8,12 +8,13 @@ use feathrise_scene_content::{
     SceneWaterRiver, SceneWaterSegmentKind, SceneWaterSplinePoint, SceneWaterfall,
 }; // 公共作者类型是河流、急流与瀑布的唯一数据来源。
 
-use super::constants::RIBBON_STYLE_SENTINEL; // 样条UV1与水面着色器约定相同的样式哨兵。
-use super::footprint::RibbonWaterFootprint; // 斜河互动足迹逐顶点复用实际渲染三角剖分。
-use super::painted::{
-    BuiltWaterSurface, PaintedWaterMeshData, WaterSurfaceDescriptor, WaterSurfaceKind,
-    legacy_macro_waves, legacy_micro_normals,
-}; // 带状完成值复用湖面相同的统一安装数据结构。
+use super::painted::{BuiltWaterSurface, PaintedWaterMeshData};
+use feathrise_scene_model::water::{
+    PLAYER_RIPPLE_TROUGH_DARKENING, WaterSurfaceDescriptor, WaterSurfaceKind, legacy_macro_waves,
+    legacy_micro_normals,
+};
+
+const RIBBON_STYLE_SENTINEL: f32 = 16.0; // 样条UV1.y的高位哨兵，必须与WGSL一致。
 
 /// 旧预算常量保留API兼容与回归阈值，不再限制作者内容数量。
 pub const MAX_RIVER_RIBBON_SECTIONS: usize = 2_048;
@@ -33,6 +34,8 @@ const STYLE_RAPID: f32 = 1.0; // 哨兵后的一增强急流波幅、频率和�
 const STYLE_WATERFALL: f32 = 2.0; // 哨兵后的二切换为沿幕布法向位移的瀑布分支。
 
 mod budget; // 整资产保存预检复用正式单体builder，并保持主网格模块低于维护行数上限。
+mod footprint;
+pub use footprint::build_ribbon_footprint;
 mod validation; // 公开构建入口的控制点与PBR参数失败关闭规则独立维护。
 
 pub use budget::validate_spline_water_build_budget; // 编辑器保存共享正式几何可构建性校验。
@@ -73,7 +76,7 @@ pub fn build_river_water_surface(river: &SceneWaterRiver) -> Result<BuiltWaterSu
             base_color_srgba: river.base_color_srgba, // 复用当前河流作者PBR颜色。
             perceptual_roughness: river.perceptual_roughness, // 复用当前河流作者PBR粗糙度。
             reflectance: 0.5,              // 样条水暂沿用稳定非金属反射基准。
-            trough_darkening: super::constants::PLAYER_RIPPLE_TROUGH_DARKENING,
+            trough_darkening: PLAYER_RIPPLE_TROUGH_DARKENING,
             shore_wave_attenuation: 1.0,
             macro_waves: legacy_macro_waves(), // 河流的相位仍由流速分支推进。
             micro_normals: legacy_micro_normals(),
@@ -115,7 +118,7 @@ pub fn build_waterfall_water_surface(
             base_color_srgba: waterfall.base_color_srgba, // 复用当前瀑布作者PBR颜色。
             perceptual_roughness: waterfall.perceptual_roughness, // 复用当前瀑布作者PBR粗糙度。
             reflectance: 0.5,
-            trough_darkening: super::constants::PLAYER_RIPPLE_TROUGH_DARKENING,
+            trough_darkening: PLAYER_RIPPLE_TROUGH_DARKENING,
             shore_wave_attenuation: 1.0,
             macro_waves: legacy_macro_waves(),
             micro_normals: legacy_micro_normals(),
@@ -133,9 +136,9 @@ pub fn build_waterfall_water_surface(
 /// 按两米目标间距采样Catmull-Rom中心线，并在预算采用前构建连续局部标架。
 fn sample_path(
     points: &[SceneWaterSplinePoint], // 经过公共资产校验或独立调用传入的作者控制点。
-    _legacy_max_sections: usize,    // 旧API参数仅兼容；路径按实际长度完整采样。
-    waterfall: bool,                // true时忽略outgoing并强制瀑布材质样式。
-    owner: &str,                    // 稳定诊断前缀。
+    _legacy_max_sections: usize,      // 旧API参数仅兼容；路径按实际长度完整采样。
+    waterfall: bool,                  // true时忽略outgoing并强制瀑布材质样式。
+    owner: &str,                      // 稳定诊断前缀。
 ) -> Result<Vec<SampledSection>, String> {
     validate_points(points, owner)?; // 公共纯入口不能依赖调用方一定先执行完整资产校验。
     let mut segment_steps = Vec::with_capacity(points.len() - 1); // 先规划全部段步数，超预算时不分配大顶点数组。
@@ -167,9 +170,9 @@ fn sample_path(
 /// 生成一个尚未计算局部标架和累计米的样条截面。
 fn raw_section(
     points: &[SceneWaterSplinePoint], // 完整作者路径用于读取相邻Catmull-Rom控制点。
-    segment_index: usize,           // 当前采样所属的上游控制点下标。
-    interpolation: f32,             // 当前段内零到一参数。
-    waterfall: bool,                // true时强制UV样式为瀑布。
+    segment_index: usize,             // 当前采样所属的上游控制点下标。
+    interpolation: f32,               // 当前段内零到一参数。
+    waterfall: bool,                  // true时强制UV样式为瀑布。
 ) -> SampledSection {
     let first_index = segment_index.saturating_sub(1); // 首段重复首点形成稳定端点切线。
     let second_index = segment_index; // 当前段起点。
@@ -305,8 +308,8 @@ fn build_ribbon_mesh(
         .iter()
         .map(|section| section.width)
         .fold(0.0_f32, f32::max); // 全路径使用同一横向格数，保证纵向索引连续。
-    let lateral_cells = ((maximum_width / LATERAL_SAMPLE_METERS).ceil() as usize)
-        .max(MIN_LATERAL_CELLS); // 宽河仍保留相同米制精度，按实际宽度完整细分。
+    let lateral_cells =
+        ((maximum_width / LATERAL_SAMPLE_METERS).ceil() as usize).max(MIN_LATERAL_CELLS); // 宽河仍保留相同米制精度，按实际宽度完整细分。
     let vertex_width = lateral_cells + 1; // 每截面顶点数比横向单元多一。
     let vertex_count = sections
         .len()
@@ -396,16 +399,13 @@ fn build_ribbon_mesh(
     let ribbon_footprint = if let Some(footprint_vertices) = footprint_vertices {
         let footprint_depths =
             footprint_depths.ok_or_else(|| "带状水面互动深度完成值缺失".to_owned())?; // 两个互动数组必须原子发布。
-        Some(
-            RibbonWaterFootprint::from_ribbon_vertices(
-                footprint_vertices, // 与Mesh位置逐顶点相同的静止河面。
-                footprint_depths,   // 与Mesh纵向截面逐项相同的作者深度。
-                vertex_width,       // 与上方实际索引构建完全相同的横向行宽。
-            )?
-            .with_wave_sections(
-                footprint_waves.ok_or_else(|| "带状水面波形截面完成值缺失".to_owned())?,
-            )?,
-        ) // 静止几何和波形截面必须共同成功。
+        let waves = footprint_waves.ok_or_else(|| "带状水面波形截面完成值缺失".to_owned())?;
+        Some(build_ribbon_footprint(
+            footprint_vertices,
+            footprint_depths,
+            vertex_width,
+            Some(waves),
+        )?)
     } else {
         None // 瀑布不建立任何玩家互动足迹。
     };

@@ -1,5 +1,6 @@
 //! 正式水运行时SystemParam回归：当前画布借根作者值，停放对象/容器以及Ready信用严格隔离。
 use super::*;
+use std::collections::BTreeMap;
 use crate::scenes::dynamic_scene::instances::{
     SubsceneInstance, SubsceneRuntime, TerrainObjectAuthoringTarget, TerrainObjectInstance,
 };
@@ -121,6 +122,7 @@ fn clipmap_water_empty_scene_polls_pending_without_marking_mesh_assets_changed()
         spline_staged: Vec::new(), spline_warmup_entities: vec![warmup], spline_ticket: Some(ticket),
         spline_triangle_count: 0, river_count: 0, rapid_segment_count: 0, waterfall_count: 0,
     });
+    feathrise_scene_water::install(&mut app);
     app.add_systems(Update, drive_clipmap_water);
     let before = app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed();
     for _ in 0..3 {

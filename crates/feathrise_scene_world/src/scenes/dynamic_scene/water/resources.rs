@@ -1,24 +1,17 @@
 //! 动态场景绘制水域的阶段、诊断和有界后台任务状态。
 
 use std::collections::{BTreeMap, VecDeque}; // 水域句柄确定排序，GPU候选逐帧弹出一张完成Mesh。
-use std::sync::Arc; // Clipmap作者草稿共享R8，不在主线程复制4096²画布。
+pub use feathrise_scene_model::water::DynamicClipmapWaterDraftSnapshot;
+use feathrise_scene_model::water::{DynamicWaterTaskResult, FrozenWaterLayer, WaterJobs, WaterPreparation, WaterSources};
 
 use bevy::prelude::*; // Entity、Handle、Mesh与Resource。
 use bevy::tasks::Task; // 同一场景最多一个全水域建网格任务。
-use feathrise_scene_content::{SceneId, SceneWaterAsset, SceneWaterMaskAsset}; // R8作者资产和稳定场景身份进入任务状态。
+use feathrise_scene_content::{SceneId, SceneWaterAsset, SceneWaterMaskAsset, WaterPresetRegistry}; // R8作者资产和稳定场景身份进入任务状态。
 use super::still_water::{StillWaterDisplay, StillWaterRuntime};
 
 use crate::shared::large_scene::{
-    BuiltWaterSurface, PaintedWaterSurfaceSpawn, StagedWaterSurface, WaterGpuUploadTicket,
+    PreparedWaterSurface, PaintedWaterSurfaceSpawn, StagedWaterSurface, WaterGpuUploadTicket,
 }; // 与正式大场景共享后台完成值、不可见GPU候选和正式资产所有权。
-
-/// 后台任务返回场景、输入代次和全部层的原子结果。
-pub(super) type DynamicWaterTaskResult = (
-    SceneId,                                  // 场景身份阻止切换场景后的迟到结果进入新场景。
-    u64, // 输入代次覆盖水JSON、全部遮罩、清单参数与内存高度内容。
-    u64, // GLB派生地形代次防止水面采用旧高度快照。
-    Result<Vec<BuiltWaterSurface>, String>, // 静水、河流或瀑布任一失败时整批拒绝采用。
-);
 
 /// 动态场景水域运行时阶段。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,15 +52,6 @@ pub struct DynamicWaterStatus {
     pub triangle_count: usize,
     /// 具体等待项、成功预算或失败原因。
     pub detail: String,
-}
-
-/// F12完整Clipmap水网快照；定义、CPU R8和全部GPU图片只能整批发布。
-#[derive(Clone)]
-pub struct DynamicClipmapWaterDraftSnapshot {
-    pub source_revision: u64,
-    pub definition: SceneWaterAsset,
-    pub sources: BTreeMap<String, Arc<[u8]>>,
-    pub masks: BTreeMap<String, Handle<Image>>,
 }
 
 /// 编辑器关闭后仍由正式Clipmap水运行时消费最后一份同图草稿，直到切换场景或草稿卸载。
@@ -177,7 +161,7 @@ pub(super) struct PendingDynamicWaterBatch {
     pub(super) scene_id: SceneId,
     pub(super) generation: u64,
     pub(super) terrain_generation: u64,
-    pub(super) remaining: VecDeque<BuiltWaterSurface>,
+    pub(super) remaining: VecDeque<PreparedWaterSurface>,
     pub(super) staged: Vec<StagedWaterSurface>,
     pub(super) warmup_entities: Vec<Entity>,
     pub(super) triangle_count: usize,
@@ -224,6 +208,29 @@ pub(crate) struct DynamicWaterState {
 
 /// 宿主只把并发席位归还给真正结清后台工作的实例。
 impl DynamicWaterState {
+    /// 同一套准备逻辑只借当前实例的监听表和参与开关，不持有世界引用。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_layers(
+        &mut self,
+        jobs: &WaterJobs,
+        water: &SceneWaterAsset,
+        asset_server: &AssetServer,
+        masks: &Assets<SceneWaterMaskAsset>,
+        presets: Option<&WaterPresetRegistry>,
+        draft: Option<&DynamicClipmapWaterDraftSnapshot>,
+        clipmap: bool,
+    ) -> Result<Vec<FrozenWaterLayer>, WaterPreparation> {
+        let still_water = &self.still_water;
+        (jobs.prepare)(WaterSources {
+            layers: &water.layers,
+            enabled: &|id| still_water.enabled(id),
+            asset_server, masks, presets, draft, clipmap,
+            mask_handles: &mut self.mask_handles,
+            mask_paths: &mut self.mask_paths,
+            mask_asset_ids: &mut self.mask_asset_ids,
+        })
+    }
+
     pub(in crate::scenes::dynamic_scene) fn background_busy(&self) -> bool {
         self.task.is_some()
     }

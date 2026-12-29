@@ -5,7 +5,7 @@ use bevy::prelude::{Vec2, Vec3}; // 水平候选与变形后三维位置。
 impl PaintedWaterFootprint {
     // 规则网格可常数次重建实际命中三角。
     /// 候选定义在静止网格重心坐标中，三个GPU变形顶点插值同时恢复真实水平偏移与高度。
-    pub(in super::super) fn sample_displaced_position(
+    pub fn sample_displaced_position(
         &self,                                // 当前完整足迹。
         point: Vec2,                          // 静止水面候选XZ。
         water_level: f32,                     // 与渲染网格相同的局部静止高度。

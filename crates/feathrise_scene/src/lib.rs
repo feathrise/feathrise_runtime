@@ -29,9 +29,15 @@ pub use feathrise_scene_world::runtime_test_support;
 pub use feathrise_scene_world::{
     TerrainBackfacesPreview, TerrainGridPreview, TerrainGridTarget, TerrainShadingPreview,
 };
+pub use feathrise_scene_water::{
+    BuiltWaterSurface, PaintedWaterMeshData, PaintedWaterTerrainInput, WaterSurfaceMeshData,
+    MAX_RIVER_RIBBON_SECTIONS, MAX_SCENE_SPLINE_WATER_TRIANGLES, MAX_WATERFALL_RIBBON_SECTIONS,
+    build_painted_water_mesh, build_painted_water_mesh_with_depth, build_river_water_surface,
+    build_waterfall_water_surface, chunk_water_surfaces, validate_spline_water_build_budget,
+};
 pub use feathrise_scene_world::{
     ATTRIBUTE_AUTHORING_WIRE, AuthoringVersion, BuildingVegetationClearanceAuthoringIdentity,
-    BuildingVegetationClearanceSnapshot, BuildingVegetationClearanceState, BuiltWaterSurface,
+    BuildingVegetationClearanceSnapshot, BuildingVegetationClearanceState,
     BuiltinVisualPrepared, CLIPMAP_VEGETATION_OVERLAY_LAYER, CinematicMotionMaterialOwner,
     ClipmapBrushOverlayEvidence, ClipmapGroundHit, ClipmapGroundPublishSet, ClipmapGroundSnapshot,
     ClipmapOverlaySet, ClipmapRaytracingAnchor, ClipmapRaytracingInstanceRoute,
@@ -50,12 +56,11 @@ pub use feathrise_scene_world::{
     DynamicTerrainHeightPhase, DynamicTerrainHeightStatus, DynamicVegetationPhase,
     DynamicVegetationStatus, DynamicWaterMaterial, DynamicWaterPhase, DynamicWaterRebuildRequest,
     DynamicWaterStatus, HotReloadableScene, LayeredCollisionDiagnosticsSystemSet,
-    MAX_RIVER_RIBBON_SECTIONS, MAX_SCENE_SPLINE_WATER_TRIANGLES,
-    MAX_TERRAIN_GPU_UPLOAD_BYTES_PER_FRAME, MAX_WATERFALL_RIBBON_SECTIONS,
+    MAX_TERRAIN_GPU_UPLOAD_BYTES_PER_FRAME,
     MAX_WATER_GPU_UPLOAD_BYTES_PER_FRAME, MeshChunkLodPreview, MeshLodAuthoringState,
     MeshLodAuxiliary, MeshLodInspection, MeshLodInspectionRequest, MeshLodInspectionSample,
-    MeshLodRuntimeStatus, PaintedWaterMeshData, PaintedWaterPurpose, PaintedWaterSurface,
-    PaintedWaterSurfaceSpawn, PaintedWaterTerrainInput, PlacementPendingInstance,
+    MeshLodRuntimeStatus, PaintedWaterPurpose, PaintedWaterSurface,
+    PaintedWaterSurfaceSpawn, PlacementPendingInstance,
     ResidentEntityIndex, ResidentScenePreparation, ResidentScenes, SceneApplicationHooks,
     SceneApplicationSet, SceneApplicationStartupStatus, SceneCollisionParticipant,
     SceneDirectMeshAdvance, SceneDirectMeshBuilder, SceneMotionAction, SceneMotionCommand,
@@ -77,11 +82,10 @@ pub use feathrise_scene_world::{
     TerrainWaterDrafts, TerrainWaterRebuildRequest, VegetationInteractionSource,
     VolumeDisplayBuild, VolumeSurfaceFields, WaterGpuUploadQueue, WaterGpuUploadReceipts,
     WaterGpuUploadTicket, WaterInteractionSource, WaterSurfaceDescriptor, WaterSurfaceKind,
-    WaterSurfaceMeshData, active_scene_motion_clips, advance_water_surface_material,
-    arm_resident_scene_transition, author_view, build_painted_water_mesh,
-    build_painted_water_mesh_with_depth, build_river_water_surface,
-    build_waterfall_water_surface, building_placement_collision, builtin_placement_visual_ready,
-    chunk_water_surfaces, clipmap_brush_overlay_evidence, close_resident_scene, components,
+    active_scene_motion_clips, advance_water_surface_material,
+    arm_resident_scene_transition, author_view,
+    building_placement_collision, builtin_placement_visual_ready,
+    clipmap_brush_overlay_evidence, close_resident_scene, components,
     create_water_surface_material, direct_primitive_requires_skinning, gpu_grass_content,
     mark_resident_document_open, prepare_resident_scene,
     register_resident_scene_root, retire_water_cpu, sample_placement_clip,
@@ -90,7 +94,7 @@ pub use feathrise_scene_world::{
     set_builtin_placement_collision_enabled_world, spawn_painted_water_surface,
     spawn_staged_water_surface, spawn_staged_water_warmup, spawn_water_surface,
     stage_water_surface_assets, stage_water_surface_chunk, terrain_placement_collision,
-    validate_layered_collision_settings, validate_spline_water_build_budget, volume_lod_signature,
+    validate_layered_collision_settings, volume_lod_signature,
     watch_scene_application_asset,
 };
 
@@ -140,6 +144,7 @@ impl Plugin for GameScenePlugin {
         feathrise_scene_queries::install_ground_solver(app);
         feathrise_scene_terrain::install(app);
         feathrise_scene_vegetation::install(app);
+        feathrise_scene_water::install(app);
         registration::install_context(app);
         character_animation::AnimationControllerPlugin::install(app);
         // 传送图、摆放和热重载共用本 App 的资产目录。宿主已安装目录时保留原句柄与修订。

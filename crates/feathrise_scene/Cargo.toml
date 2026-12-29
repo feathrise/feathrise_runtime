@@ -17,6 +17,7 @@ runtime_test_support = ["feathrise_scene_world/runtime_test_support"]
 feathrise_terrain = { workspace = true }
 feathrise_scene_terrain = { workspace = true }
 feathrise_scene_vegetation = { workspace = true }
+feathrise_scene_water = { workspace = true }
 feathrise_scene_queries = { workspace = true }
 feathrise_scene_placement = { workspace = true } # 上层一次装配批次规划和碰撞准备。
 bevy = { workspace = true }

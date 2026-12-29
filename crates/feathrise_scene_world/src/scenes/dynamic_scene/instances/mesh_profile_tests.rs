@@ -78,23 +78,30 @@ fn fixture() -> App {
 }
 
 #[test]
-fn child_and_terrain_schedules_share_the_three_vegetation_systems_once() {
-    use super::super::vegetation;
+fn child_and_terrain_schedules_use_shared_surface_systems_once() {
+    use super::super::{vegetation, water};
     // 真实调度在下方的原型专项中会被裁剪。这里核对两种完整实例调度，避免漏接或双重安装。
     let mut app = App::new();
     feathrise_scene_vegetation::install(&mut app);
     type Jobs = feathrise_scene_model::vegetation::VegetationJobs<VegetationMeshPrototypeRegistry>;
     assert!(app.world().contains_resource::<Jobs>());
+    feathrise_scene_water::install(&mut app);
+    assert!(app.world().contains_resource::<feathrise_scene_model::water::WaterJobs>());
     let systems = [
         IntoSystem::into_system(vegetation::start_dynamic_vegetation_build).system_type(),
         IntoSystem::into_system(vegetation::drive_dynamic_blade_clearance).system_type(),
         IntoSystem::into_system(vegetation::drive_dynamic_mesh_residency).system_type(),
+        IntoSystem::into_system(water::prepare_dynamic_water).system_type(),
+        IntoSystem::into_system(water::install_dynamic_water).system_type(),
+        IntoSystem::into_system(water::drive_clipmap_water).system_type(),
+        IntoSystem::into_system(water::follow_clipmap_water).system_type(),
+        IntoSystem::into_system(water::commit_dynamic_water_for_terrain).system_type(),
     ];
     for mut schedule in [schedules::advance(None), schedules::advance_terrain()] {
         schedule.initialize(app.world_mut()).unwrap();
         for id in systems {
             let count = schedule.systems().unwrap().filter(|(_, system)| system.system_type() == id).count();
-            assert_eq!(count, 1, "每个实例调度必须恰好保留一份植被系统");
+            assert_eq!(count, 1, "每个实例调度必须恰好保留一份对应的植被或水面系统");
         }
     }
 }

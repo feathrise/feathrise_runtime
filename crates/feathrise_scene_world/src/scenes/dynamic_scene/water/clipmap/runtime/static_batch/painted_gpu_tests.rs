@@ -10,10 +10,11 @@ use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use feathrise_scene_content::{SceneId, SceneWaterLayer};
 use feathrise_scene_core::residency::SceneResidencyRuntimeSet;
 
+use feathrise_scene_water::{BuiltWaterSurface, PaintedWaterMeshData, chunk_water_surfaces};
 use crate::shared::large_scene::{
-    BuiltWaterSurface, DynamicWaterMaterial, LargeSceneWaterPlugin, PaintedWaterMeshData,
+    DynamicWaterMaterial, LargeSceneWaterPlugin,
     PaintedWaterPurpose, PaintedWaterSurfaceSpawn, WaterRenderChunk, WaterSurfaceDescriptor,
-    chunk_water_surfaces, spawn_staged_water_surface, stage_water_surface_assets,
+    spawn_staged_water_surface, stage_water_surface_assets,
     stage_water_surface_chunk,
 };
 
@@ -97,6 +98,12 @@ fn pixels(app: &mut App, target: &Handle<Image>) -> Vec<u8> {
     let (send, receive) = std::sync::mpsc::channel();
     app.world_mut().spawn(Readback::texture(target.clone())).observe(
         move |event: On<ReadbackComplete>, mut commands: Commands| {
+            // 相机接管前的默认灰底与水面管线就绪前的黑底都是整张单色。
+            // 同一读回只略过清屏帧，第一张非单色图仍须通过面积、颜色和缺块检查。
+            assert_eq!(event.data.len(), (IMAGE_SIDE * IMAGE_SIDE * 4) as usize);
+            if event.data.chunks_exact(4).all(|p| p[..3] == event.data[..3]) {
+                return;
+            }
             let _ = send.send(event.data.clone());
             commands.entity(event.entity).try_despawn();
         },
@@ -105,10 +112,9 @@ fn pixels(app: &mut App, target: &Handle<Image>) -> Vec<u8> {
     loop {
         app.update();
         if let Ok(bytes) = receive.try_recv() {
-            assert_eq!(bytes.len(), (IMAGE_SIDE * IMAGE_SIDE * 4) as usize);
             return bytes;
         }
-        assert!(start.elapsed().as_secs() < 15, "独立静水GPU图像回读超时");
+        assert!(start.elapsed().as_secs() < 15, "独立静水 GPU 未在期限内读到非单色画面");
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
 }
@@ -152,7 +158,6 @@ fn independent_painted_water_gpu_chunks_match_whole_mesh_pixels() {
         assert_eq!(app.world().get::<MeshMaterial3d<DynamicWaterMaterial>>(child).unwrap().0, chunked.material);
     }
     app.world_mut().entity_mut(chunked.entity).insert(Visibility::Hidden);
-    gpu_frames(&mut app, 90);
     let whole_pixels = pixels(&mut app, &target);
     save_pixels("independent-water-whole.png", &whole_pixels);
     assert!(coverage(&whole_pixels) > 20_000, "整网格必须绘制实际圆形水域，不能黑图对黑图通过");

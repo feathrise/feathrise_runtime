@@ -4,26 +4,16 @@
 //! 克隆以及完成Mesh到统一水面实体的组装集中在这里，避免准备和安装系统继续膨胀。
 
 use bevy::prelude::{Assets, ChildOf, Commands, DespawnOnExit, Entity, Mesh, Transform};
-use feathrise_scene_content::{SceneId, SceneWaterAsset, SceneWaterRiver, SceneWaterfall}; // 冻结完整样条作者值供后台任务独占。
+use feathrise_scene_content::SceneId;
 use feathrise_scene_core::state::ScenePhase; // 新安装水面统一随动态场景场景退出回收。
 
 use crate::shared::large_scene::{
-    BuiltWaterSurface, DynamicWaterMaterial, PaintedWaterPurpose, StagedWaterSurface,
+    PreparedWaterSurface, DynamicWaterMaterial, PaintedWaterPurpose, StagedWaterSurface,
     spawn_staged_water_surface, stage_water_surface_chunk,
 }; // 湖、河、急流和瀑布共用唯一正式安装入口。
 
 use super::resources::InstalledDynamicWaterLayer; // 整批安装结果继续由动态场景状态拥有资产句柄。
 use super::still_water::{StillWaterDisplay, StillWaterRuntime};
-
-/// 从当前已验证水域资产冻结三维河流与瀑布作者值，后台闭包不借用主世界Assets。
-pub(super) fn freeze_spline_water_network(
-    water: &SceneWaterAsset, // 与R8层、清单和GLB派生高度属于同一准备代次的水域资产。
-) -> (Vec<SceneWaterRiver>, Vec<SceneWaterfall>) {
-    (
-        water.rivers.clone(),     // 控制点和材质小型作者值完整移交single-flight任务。
-        water.waterfalls.clone(), // 端点身份虽不参与建网格，仍与同代次完整资产一起冻结。
-    )
-}
 
 /// 每帧只把一张后台完成Mesh登记为不可见资产候选。
 pub(super) fn stage_dynamic_water_surface(
@@ -31,7 +21,7 @@ pub(super) fn stage_dynamic_water_surface(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<DynamicWaterMaterial>,
     staged: &mut Vec<StagedWaterSurface>,
-    build: BuiltWaterSurface,
+    build: PreparedWaterSurface,
     elapsed_seconds: f32,
 ) -> usize {
     stage_water_surface_chunk(commands, meshes, materials, staged, build, elapsed_seconds)

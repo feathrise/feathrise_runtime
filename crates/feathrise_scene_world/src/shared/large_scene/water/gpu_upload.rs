@@ -22,8 +22,7 @@ use bevy::{
 use super::painted::StagedWaterSurface;
 use std::sync::Arc;
 
-/// 单上传块的逐帧工作额度；完整水体可以包含任意数量的块。
-pub const MAX_WATER_GPU_UPLOAD_BYTES_PER_FRAME: usize = 8 * 1024 * 1024;
+pub use feathrise_scene_model::water::MAX_WATER_GPU_UPLOAD_BYTES_PER_FRAME;
 /// Geometry Clipmap组合Mesh已经由作者编译器限制到该上限。
 pub const MAX_TERRAIN_GPU_UPLOAD_BYTES_PER_FRAME: usize = 16 * 1024 * 1024;
 const REQUIRED_READY_FRAMES: u8 = 2; // 排除Modified资产恰好处在替换边沿的单帧旧准备证据。
@@ -155,6 +154,21 @@ pub struct WaterGpuUploadReceipts {
 }
 
 impl WaterGpuUploadReceipts {
+    /// 仅测试。首批正常采用，此后只对真实提交的票据在下一帧返回指定回执。
+    #[cfg(test)]
+    pub(crate) fn replacement_receipts_for_test(app: &mut App, succeed: bool) {
+        install_water_gpu_upload_monitor(app);
+        app.add_systems(First, move |queue: Res<WaterGpuUploadQueue>, mut receipts: ResMut<Self>| {
+            receipts.render_monitor_available = queue.next_ticket != 0;
+            let tickets = queue.requests.iter().map(|request| request.ticket).collect();
+            if succeed {
+                receipts.ready = tickets;
+            } else {
+                receipts.failed = tickets;
+            }
+        });
+    }
+
     pub fn is_ready(&self, ticket: WaterGpuUploadTicket) -> bool {
         !self.render_monitor_available || self.ready.contains(&ticket)
     }

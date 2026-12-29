@@ -1,10 +1,13 @@
 //! 洞内水面单任务构建、单块登记、完整GPU采用和分帧回收。
 use super::*;
+use super::super::super::resources::{DynamicWaterPhase, DynamicWaterStatus};
 use crate::shared::large_scene::{WaterGpuUploadQueue, WaterGpuUploadReceipts, WaterGpuUploadTicket};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 #[derive(Default)]
 struct Batch {
+    published: Arc<AtomicBool>, // 体积批次单独发布，候选和退役批次均不得参与交互。
     root: Option<Entity>,
     owners: Vec<(Entity, Handle<ClipmapWaterMaterial>)>,
     pieces: VecDeque<(Entity, Handle<Mesh>)>,
@@ -45,6 +48,7 @@ fn reset(mut state: InstanceResMut<State>, mut uploads: ResMut<WaterGpuUploadQue
     if let Some(ticket) = state.pending.as_ref().and_then(|p| p.ticket) {
         uploads.retire(ticket);
     }
+    state.installed.published.store(false, Ordering::Release);
     let old = std::mem::take(&mut *state);
     AsyncComputeTaskPool::get()
         .spawn(async move { drop(old) })
@@ -52,6 +56,7 @@ fn reset(mut state: InstanceResMut<State>, mut uploads: ResMut<WaterGpuUploadQue
 }
 
 fn retire_batch(commands: &mut Commands, state: &mut State, batch: Batch) {
+    batch.published.store(false, Ordering::Release);
     if let Some(root) = batch.root {
         commands.entity(root).insert(Visibility::Hidden);
     }
@@ -62,6 +67,20 @@ fn retire_batch(commands: &mut Commands, state: &mut State, batch: Batch) {
     }
     state.retired.push_back(batch);
 }
+/// 原生静水以体积网格为最后一道采用门，失败也必须结束该代次的公开等待。
+fn fail(
+    state: &mut State,
+    identity: Identity,
+    waiting: Option<&mut DynamicWaterStatus>,
+    detail: impl Into<String>,
+) {
+    state.failed = Some(identity);
+    if let Some(status) = waiting {
+        status.phase = DynamicWaterPhase::Failed;
+        status.detail = detail.into();
+    }
+}
+
 fn discard_pending(commands: &mut Commands, state: &mut State, uploads: &mut WaterGpuUploadQueue) {
     let Some(pending) = state.pending.take() else {
         return;
@@ -137,7 +156,7 @@ fn drive(
     mut uploads: ResMut<WaterGpuUploadQueue>,
     receipts: Res<WaterGpuUploadReceipts>,
     water: Option<InstanceRes<super::super::super::resources::DynamicWaterState>>,
-    mut water_status: Option<InstanceResMut<super::super::super::resources::DynamicWaterStatus>>,
+    water_status: Option<InstanceResMut<DynamicWaterStatus>>,
     clipmap_water: Option<InstanceRes<super::super::runtime::ClipmapWaterRuntime>>,
     work: Option<Res<crate::scenes::dynamic_scene::voxel_objects::VoxelWorkBudget>>,
 ) {
@@ -172,7 +191,26 @@ fn drive(
         discard_pending(&mut commands, &mut state, &mut uploads);
         return;
     };
+    // 仅原生体素以静水正式代次为准。新水网接手后旧源仍可见，但不再收取它的候选。
+    let native_generation = clipmap_water.as_deref()
+        .filter(|_| ground.is_density_surface())
+        .map(|runtime| runtime.installed_generation(&ground.scene_id));
+    let status = water_status.filter(|_| native_generation.is_some());
+    let superseded = status.as_deref().is_some_and(|status| {
+        Some(status.desired_generation) != native_generation
+            || status.desired_generation != 0 && status.scene_id.as_ref() != Some(&ground.scene_id)
+            // 无静水层时可以先于地表提交，没有后续高度绑定，旧体积仍须按当前窗口退役。
+            || status.desired_generation != status.applied_generation
+                && status.height_binding_revision != ground.revision
+    });
+    let mut waiting = status.filter(|status| {
+        status.desired_generation != status.applied_generation
+            && (status.phase == DynamicWaterPhase::Building
+                || status.phase == DynamicWaterPhase::Failed
+                    && state.failed.as_ref().is_some_and(|old| old.water_generation == status.desired_generation))
+    });
     let mut identity = Identity {
+        water_generation: native_generation.unwrap_or(0),
         ground: ground.content_revision_words(),
         participation_revision: controls.map_or(0, |controls| controls.participation_revision),
         window: if ground.is_density_surface() {
@@ -208,14 +246,14 @@ fn drive(
     if state
         .pending
         .as_ref()
-        .is_some_and(|p| p.identity != identity)
+        .is_some_and(|p| superseded || p.identity != identity)
     {
         discard_pending(&mut commands, &mut state, &mut uploads);
     }
     if let Some(result) = state.task.as_mut().and_then(check_ready) {
         let built = state.building.take().expect("构建任务带有完整身份");
         state.task = None;
-        if built != identity {
+        if superseded || built != identity {
             state.retirement = Some(AsyncComputeTaskPool::get().spawn(async move { drop(result) }));
         } else {
             match result {
@@ -241,10 +279,13 @@ fn drive(
                 }
                 Err(error) => {
                     warn!("三维静水未采用：{error}");
-                    state.failed = Some(built);
+                    fail(&mut state, built, waiting.as_deref_mut(), error);
                 }
             }
         }
+    }
+    if superseded {
+        return;
     }
     if let Some(pending) = state.pending.as_mut() {
         if !pending.remaining.is_empty()
@@ -256,7 +297,7 @@ fn drive(
             let Ok((_, source_surface, source_mat, Some(source_interaction))) =
                 layers.get(source_entity)
             else {
-                state.failed = Some(identity.clone());
+                fail(&mut state, identity, waiting.as_deref_mut(), "体积静水缺少来源层或交互数据");
                 discard_pending(&mut commands, &mut state, &mut uploads);
                 return;
             };
@@ -264,7 +305,7 @@ fn drive(
                 index
             } else {
                 let Some(source_material) = materials.get(&source_mat.0).cloned() else {
-                    state.failed = Some(identity.clone());
+                    fail(&mut state, identity, waiting.as_deref_mut(), "体积静水来源材质不可用");
                     discard_pending(&mut commands, &mut state, &mut uploads);
                     return;
                 };
@@ -272,7 +313,9 @@ fn drive(
                     base: source_material.base,
                     extension: source_material.extension.for_volume(),
                 });
-                let surface = source_surface.clone().volume_copy();
+                // 作者层比体积网格先换代。保留共享的逐层开关，足迹改随所属体积批次生效。
+                let mut surface = source_surface.clone().volume_copy();
+                surface.published = Some(pending.batch.published.clone());
                 let interaction = source_interaction.derived_for_surface(&surface, ground);
                 let owner = commands
                     .spawn((
@@ -356,7 +399,7 @@ fn drive(
             );
         }
         if pending.ticket.is_some_and(|t| receipts.has_failed(t)) {
-            state.failed = Some(identity);
+            fail(&mut state, identity, waiting.as_deref_mut(), "体积静水 GPU 上传或管线预热失败");
             discard_pending(&mut commands, &mut state, &mut uploads);
             return;
         }
@@ -384,14 +427,11 @@ fn drive(
         }
         let old = std::mem::replace(&mut state.installed, pending.batch);
         retire_batch(&mut commands, &mut state, old);
+        state.installed.published.store(true, Ordering::Release);
         state.active = Some(identity.clone());
-        if ground.is_density_surface()
-            && let Some(status) = water_status.as_mut()
-            // 逐层停用先撤销旧水面，仍由新正式水网采用后的体积结果确认完整代次。
-            && clipmap_water.as_deref().is_some_and(|runtime| runtime.installed_generation() == status.desired_generation)
-        {
+        if let Some(mut status) = waiting {
             status.applied_generation = status.desired_generation;
-            status.phase = super::super::super::resources::DynamicWaterPhase::Ready;
+            status.phase = DynamicWaterPhase::Ready;
             status.detail = "原生静水真实水深、分块网格与透明PBR已共同采用".into();
         }
     }
@@ -444,6 +484,10 @@ mod tests {
     };
 
     fn fixture() -> (App, Entity) {
+        fixture_with(|_| {})
+    }
+
+    fn fixture_with(configure: impl FnOnce(&mut App)) -> (App, Entity) {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .init_asset::<Mesh>()
@@ -452,6 +496,7 @@ mod tests {
             .init_resource::<WaterGpuUploadReceipts>()
             .init_instance_resource::<State>()
             .init_instance_resource::<DynamicClipmapGroundSurface>();
+        configure(&mut app);
         app.finish();
         app.cleanup();
         let scope = app.world_mut().spawn_empty().id();
@@ -463,6 +508,54 @@ mod tests {
         world.resource_mut::<SceneRuntimeScope>().instance = Some(scope);
         world.run_system_once(drive).unwrap();
         *world.resource_mut::<SceneRuntimeScope>() = SceneRuntimeScope::default();
+    }
+
+    #[test]
+    fn volume_water_empty_batch_without_snapshot_retires_old_root_when_window_returns() {
+        use crate::scenes::dynamic_scene::water::{
+            clipmap::runtime::{ClipmapWaterRuntime, test_clipmap_water_surface},
+            resources::{DynamicWaterPhase, DynamicWaterStatus},
+        };
+
+        let (mut app, scope) = fixture_with(|app| {
+            app.init_instance_resource::<ClipmapWaterRuntime>()
+                .init_instance_resource::<DynamicWaterStatus>();
+        });
+        let world = app.world_mut();
+        let scene = test_clipmap_water_surface().scene_id;
+        let old = world.spawn(Visibility::Inherited).id();
+        world.resource_mut::<InstanceResourceTable<State>>()
+            .values.get_mut(&scope).unwrap().installed.root = Some(old);
+        // 新水网没有静水层，可以在缺地表时提交。后续 follow 也不会再绑定高度。
+        *world.resource_mut::<InstanceResourceTable<ClipmapWaterRuntime>>()
+            .values.get_mut(&scope).unwrap() = ClipmapWaterRuntime::installed_for_test(scene.clone(), 2);
+        *world.resource_mut::<InstanceResourceTable<DynamicWaterStatus>>()
+            .values.get_mut(&scope).unwrap() = DynamicWaterStatus {
+            phase: DynamicWaterPhase::Ready,
+            scene_id: Some(scene.clone()),
+            desired_generation: 2,
+            applied_generation: 2,
+            ..default()
+        };
+        drive_scope(world, scope);
+        let ground = ClipmapGroundSnapshot::from_density_mesh(
+            scene, scope, 7, [1; 32], None, Vec3::ZERO, Vec3::splat(64.),
+            1., &[Vec3::splat(32.)], 32.,
+        ).unwrap();
+        world.resource_mut::<InstanceResourceTable<DynamicClipmapGroundSurface>>()
+            .values.get_mut(&scope).unwrap().snapshot = Some(ground);
+        drive_scope(world, scope);
+        assert!(world.resource::<InstanceResourceTable<State>>().values[&scope].task.is_some(),
+            "已提交的空水网不能永久等待不存在的静水高度绑定");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while world.get_entity(old).is_ok() {
+            drive_scope(world, scope);
+            assert!(std::time::Instant::now() < deadline, "旧体积根应由原有退役队列清空");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let status = &world.resource::<InstanceResourceTable<DynamicWaterStatus>>().values[&scope];
+        assert_eq!(status.phase, DynamicWaterPhase::Ready);
+        assert_eq!((status.applied_generation, status.height_binding_revision), (2, [0; 3]));
     }
 
     #[test]
@@ -492,6 +585,190 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(app.world().get_resource_ref::<Assets<Mesh>>().unwrap().last_changed(), before);
+    }
+
+    #[test]
+    fn volume_water_failed_receipt_only_ends_matching_build_and_keeps_installed_root() {
+        use crate::scenes::dynamic_scene::water::{
+            clipmap::runtime::{ClipmapWaterRuntime, test_clipmap_water_surface},
+            resources::{DynamicWaterPhase, DynamicWaterStatus},
+        };
+        use feathrise_scene_core::residency::SceneInstanceOwner;
+
+        // 第 2 代静水已发布，体积网格等待真实票据。若第 3 代已接手，迟到成功和失败都不能改写它。
+        use DynamicWaterPhase::{Building, Failed};
+        for (desired, ready, phase) in [
+            (3, true, Building), (3, false, Building), (3, true, Failed), (2, false, Building),
+            (2, true, Building), (2, true, Failed),
+        ] {
+            let (mut app, scope) = fixture_with(|app| {
+                WaterGpuUploadReceipts::replacement_receipts_for_test(app, ready);
+                app.init_instance_resource::<ClipmapWaterRuntime>()
+                    .init_instance_resource::<DynamicWaterStatus>();
+            });
+            let world = app.world_mut();
+            let mut surface = test_clipmap_water_surface();
+            let ground = ClipmapGroundSnapshot::from_density_mesh(
+                surface.scene_id.clone(), scope, 7, [1; 32], None, Vec3::ZERO, Vec3::splat(64.),
+                1., &[Vec3::splat(32.)], 32.,
+            ).unwrap();
+            surface.height_revision = ground.revision;
+            *world.resource_mut::<InstanceResourceTable<ClipmapWaterRuntime>>()
+                .values.get_mut(&scope).unwrap() =
+                ClipmapWaterRuntime::installed_for_test(surface.scene_id.clone(), 2);
+            *world.resource_mut::<InstanceResourceTable<DynamicWaterStatus>>()
+                .values.get_mut(&scope).unwrap() = DynamicWaterStatus {
+                phase,
+                scene_id: Some(surface.scene_id.clone()),
+                desired_generation: desired,
+                applied_generation: 1,
+                height_binding_revision: ground.revision,
+                detail: if desired == 3 && phase == Failed { "新代次遮罩加载失败" } else { "等待当前体积静水" }.into(),
+                ..default()
+            };
+            let material = MeshMaterial3d::<ClipmapWaterMaterial>::default();
+            let layer = world.spawn((SceneInstanceOwner(scope), surface.clone(), material.clone())).id();
+            let identity = Identity {
+                water_generation: 2,
+                ground: ground.content_revision_words(),
+                window: ground.revision,
+                participation_revision: 0,
+                layers: vec![(layer, material.0.id(), surface.mask_identity(), layer_key(&surface))],
+            };
+            world.resource_mut::<InstanceResourceTable<DynamicClipmapGroundSurface>>()
+                .values.get_mut(&scope).unwrap().snapshot = Some(ground);
+            let old = world.spawn(Visibility::Inherited).id();
+            let candidate = world.spawn(Visibility::Hidden).id();
+            let mesh = world.resource_mut::<Assets<Mesh>>().add(Cuboid::default());
+            let piece = world.spawn(Mesh3d(mesh.clone())).id();
+            let ticket = world.resource_mut::<WaterGpuUploadQueue>().submit_assets(
+                vec![mesh.id()], vec![material.0.id().untyped()], vec![piece],
+            );
+            let mut states = world.resource_mut::<InstanceResourceTable<State>>();
+            let state = states.values.get_mut(&scope).unwrap();
+            state.installed.root = Some(old);
+            state.active = Some(Identity { layers: Vec::new(), ..identity.clone() });
+            if phase == Failed {
+                // 上一驻留窗口上传失败后，同一水网的新窗口仍须按完整回执恢复。
+                let mut previous = identity.clone();
+                previous.window[2] -= 1;
+                state.failed = Some(previous);
+            }
+            state.pending = Some(Pending {
+                identity,
+                batch: Batch {
+                    root: Some(candidate),
+                    pieces: VecDeque::from([(piece, mesh)]),
+                    ..default()
+                },
+                remaining: default(),
+                sources: default(),
+                ticket: Some(ticket),
+            });
+            app.update();
+            let receipts = app.world().resource::<WaterGpuUploadReceipts>();
+            assert_eq!(receipts.is_ready(ticket), ready);
+            assert_eq!(receipts.has_failed(ticket), !ready);
+            drive_scope(app.world_mut(), scope);
+            let world = app.world();
+            let state = &world.resource::<InstanceResourceTable<State>>().values[&scope];
+            assert!(state.pending.is_none());
+            let status = &world.resource::<InstanceResourceTable<DynamicWaterStatus>>().values[&scope];
+            if ready && desired == 2 {
+                assert_eq!(state.installed.root, Some(candidate));
+                assert_eq!(world.get::<Visibility>(candidate), Some(&Visibility::Inherited));
+                assert_eq!(world.get::<Visibility>(old), Some(&Visibility::Hidden));
+                assert_eq!(status.phase, DynamicWaterPhase::Ready);
+                assert_eq!(status.applied_generation, desired);
+                continue;
+            }
+            assert_eq!(state.installed.root, Some(old));
+            assert_eq!(world.get::<Visibility>(old), Some(&Visibility::Inherited));
+            assert_eq!(world.get::<Visibility>(candidate), Some(&Visibility::Hidden));
+            assert_eq!((status.applied_generation, status.desired_generation), (1, desired));
+            if desired == 2 {
+                assert!(state.failed.is_some());
+                assert_eq!(status.phase, DynamicWaterPhase::Failed);
+                assert!(status.detail.contains("GPU"), "{}", status.detail);
+            } else {
+                assert_eq!(status.phase, phase);
+                assert_eq!(status.detail, if phase == Failed { "新代次遮罩加载失败" } else { "等待当前体积静水" });
+            }
+        }
+    }
+
+    #[test]
+    fn volume_water_interaction_changes_only_on_adoption_and_retirement() {
+        use crate::scenes::{test_clipmap_water_material, test_clipmap_water_surface};
+        use feathrise_scene_core::residency::SceneInstanceOwner;
+
+        for ready in [false, true] {
+            let (mut app, scope) = fixture_with(|app| {
+                WaterGpuUploadReceipts::replacement_receipts_for_test(app, ready);
+            });
+            let ground = ClipmapGroundSnapshot::stacked_for_test();
+            let world = app.world_mut();
+            world.resource_mut::<InstanceResourceTable<DynamicClipmapGroundSurface>>()
+                .values.get_mut(&scope).unwrap().snapshot = Some(ground.clone());
+            let material = world.resource_mut::<Assets<ClipmapWaterMaterial>>().add(test_clipmap_water_material());
+            let spawn_layer = |world: &mut World| {
+                let mut layer = test_clipmap_water_surface();
+                layer.scene_id = ground.scene_id.clone();
+                layer.height_revision = ground.revision;
+                layer.world_max = Vec2::splat(4.);
+                layer.water_level = 5.;
+                let published = Arc::new(AtomicBool::new(true));
+                layer.published = Some(published.clone());
+                let interaction = DynamicWaterSurface::from_clipmap(&layer, &ground, Vec2::X, 0.);
+                world.spawn((SceneInstanceOwner(scope), layer.clone(), MeshMaterial3d(material.clone()), interaction));
+                (layer, published)
+            };
+            let (source, published) = spawn_layer(world);
+            // 首批无渲染监视器，下一批必须等正式票据回执，两个阶段均经过同一构建和登记系统。
+            let advance = |world: &mut World, first: bool| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    drive_scope(world, scope);
+                    let state = &world.resource::<InstanceResourceTable<State>>().values[&scope];
+                    if first && let Some((owner, _)) = state.installed.owners.first() {
+                        return *owner;
+                    }
+                    if !first && let Some(pending) = &state.pending && pending.ticket.is_some() {
+                        return pending.batch.owners[0].0;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "体积水面未完成分块登记");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            };
+            let old = advance(world, true);
+            let old_surface = world.get::<ClipmapWaterSurface>(old).unwrap().clone();
+            let depth = |layer: &ClipmapWaterSurface| layer.surface_depth_at(&ground, Vec2::ONE);
+            assert_eq!(depth(&old_surface), Some(3.));
+            source.set_participating(false);
+            assert_eq!(depth(&old_surface), None);
+            source.set_participating(true);
+            app.update();
+
+            // 作者层先退役。新体积批次仍在预热，旧交互应独占同一点，不能随作者层消失。
+            published.store(false, Ordering::Release);
+            let _ = spawn_layer(app.world_mut());
+            let next = advance(app.world_mut(), false);
+            let next_surface = app.world().get::<ClipmapWaterSurface>(next).unwrap().clone();
+            assert_eq!(depth(&old_surface), Some(3.));
+            assert_eq!(depth(&next_surface), None);
+            app.update();
+            let world = app.world_mut();
+            drive_scope(world, scope);
+            let mut owners = world.query_filtered::<Entity, With<DynamicWaterCpuInteraction>>();
+            assert_eq!(owners.single(world).unwrap(), if ready { next } else { old });
+            assert_eq!(depth(&old_surface), (!ready).then_some(3.));
+            assert_eq!(depth(&next_surface), ready.then_some(3.));
+
+            world.resource_mut::<SceneRuntimeScope>().instance = Some(scope);
+            world.run_system_once(reset).unwrap();
+            assert_eq!(depth(&old_surface), None);
+            assert_eq!(depth(&next_surface), None);
+        }
     }
 
     #[test]

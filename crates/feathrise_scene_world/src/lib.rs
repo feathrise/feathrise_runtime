@@ -125,16 +125,13 @@ pub use shared::large_scene::TerrainShadingPreview; // 仅开发构建暴露F12�
 #[cfg(any(feature = "test_panel", feature = "author_view"))]
 pub use shared::large_scene::terrain_backfaces::TerrainBackfacesPreview; // 全部父/子实例和玩法视图共用的地形显示意图。
 pub use shared::large_scene::{
-    BuiltWaterSurface, DynamicWaterMaterial, MAX_SCENE_SPLINE_WATER_TRIANGLES,
-    MAX_RIVER_RIBBON_SECTIONS, MAX_TERRAIN_GPU_UPLOAD_BYTES_PER_FRAME,
-    MAX_WATER_GPU_UPLOAD_BYTES_PER_FRAME, MAX_WATERFALL_RIBBON_SECTIONS, PaintedWaterMeshData,
-    PaintedWaterPurpose, PaintedWaterSurface, PaintedWaterSurfaceSpawn, PaintedWaterTerrainInput,
+    DynamicWaterMaterial, MAX_TERRAIN_GPU_UPLOAD_BYTES_PER_FRAME, MAX_WATER_GPU_UPLOAD_BYTES_PER_FRAME,
+    PaintedWaterPurpose, PaintedWaterSurface, PaintedWaterSurfaceSpawn, PreparedWaterSurface,
     StagedWaterSurface, WaterGpuUploadQueue, WaterGpuUploadReceipts, WaterGpuUploadTicket,
-    WaterSurfaceDescriptor, WaterSurfaceKind, WaterSurfaceMeshData, advance_water_surface_material,
-    build_painted_water_mesh, build_painted_water_mesh_with_depth, build_river_water_surface,
-    build_waterfall_water_surface, create_water_surface_material, spawn_painted_water_surface,
-    spawn_staged_water_surface, spawn_staged_water_warmup, spawn_water_surface,
-    retire_water_cpu, stage_water_surface_assets, stage_water_surface_chunk, chunk_water_surfaces, validate_spline_water_build_budget,
+    WaterSurfaceDescriptor, WaterSurfaceKind, advance_water_surface_material,
+    create_water_surface_material, spawn_painted_water_surface, spawn_staged_water_surface,
+    spawn_staged_water_warmup, spawn_water_surface, retire_water_cpu, stage_water_surface_assets,
+    stage_water_surface_chunk,
 }; // 编辑器与动态场景共用湖、河、急流和瀑布的正式GPU水面实现，不复制预览Shader。
 // 场景只读取网格契约。真正的几何转换由装配入口按整份请求提供。
 pub use feathrise_mesh_core::{ATTRIBUTE_AUTHORING_WIRE, direct_primitive_requires_skinning};

@@ -163,7 +163,7 @@ mod tests {
         for piece in pieces {
             assert!(
                 piece.mesh.estimated_gpu_bytes()
-                    < super::super::super::gpu_upload::MAX_WATER_GPU_UPLOAD_BYTES_PER_FRAME
+                    < feathrise_scene_model::water::MAX_WATER_GPU_UPLOAD_BYTES_PER_FRAME
             );
             for (p, n) in piece.mesh.positions.iter().zip(&piece.mesh.normals) {
                 assert_eq!(*n, originals[&p.map(f32::to_bits)]); // 比较原顶点法线，切块不能重算法线。

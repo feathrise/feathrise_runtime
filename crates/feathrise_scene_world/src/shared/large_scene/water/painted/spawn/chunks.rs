@@ -6,9 +6,10 @@ pub fn stage_water_surface_chunk(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<DynamicWaterMaterial>,
     staged: &mut Vec<StagedWaterSurface>,
-    build: super::super::BuiltWaterSurface,
+    build: impl Into<super::super::PreparedWaterSurface>,
     elapsed_seconds: f32,
 ) -> usize {
+    let build = build.into();
     let piece = stage_water_surface_assets(
         meshes,
         materials,
@@ -91,7 +92,7 @@ mod tests {
             flow_speed: 1.,
             outgoing: default(),
         };
-        let build = crate::shared::large_scene::build_river_water_surface(&SceneWaterRiver {
+        let build = feathrise_scene_water::build_river_water_surface(&SceneWaterRiver {
             id: "chunked".into(),
             label: "分块长河".into(),
             points: vec![point("a", 0.), point("b", 20_000.)],
@@ -101,7 +102,7 @@ mod tests {
             perceptual_roughness: 0.06,
         })
         .unwrap();
-        let pieces = crate::shared::large_scene::chunk_water_surfaces(vec![build]).unwrap();
+        let pieces = feathrise_scene_water::chunk_water_surfaces(vec![build]).unwrap();
         let count = pieces.len();
         assert!(count > 1);
         let mut app = App::new();

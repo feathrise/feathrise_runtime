@@ -1,12 +1,10 @@
 //! 绘制水面候选资产登记、GPU预热承接与真实互动实体生成入口。
 
-use bevy::asset::RenderAssetUsages; // 上传完成后只保留RenderWorld副本，避免主世界重复驻留大型连续数组。
+use feathrise_scene_model::water::PreparedWaterMesh;
 use bevy::camera::primitives::Aabb; // 后台缓存的局部包围盒随候选移交到正式水面实体。
 use bevy::camera::visibility::NoFrustumCulling; // GPU波峰可能越过静止平面AABB。
 use bevy::light::NotShadowCaster; // 透明水不投射整片阴影，但接收方向光阴影以正确遮挡天体直射高光。
-use bevy::mesh::Indices; // 后台完成值使用U32三角索引。
 use bevy::prelude::*; // Commands、Mesh、StandardMaterial与变换组件。
-use bevy::render::render_resource::PrimitiveTopology; // 水面使用三角列表。
 use feathrise_scene_core::view::CameraRaycastIgnore; // 相机防穿墙射线忽略无碰撞水面。
 use feathrise_scene_content::{SceneId, SceneWaterLayer}; // 作者材质参数与稳定水面身份。
 
@@ -18,7 +16,7 @@ use super::super::material::{
     update_dynamic_water_material,
 }; // 复用正式水面的MaterialExtension及候选批次时间重置。
 use super::{
-    PaintedWaterMeshData, PaintedWaterPurpose, PaintedWaterSurface, WaterSurfaceDescriptor,
+    PaintedWaterPurpose, PaintedWaterSurface, WaterSurfaceDescriptor,
 }; // 候选登记与真实实体生成复用父模块稳定公开数据契约。
 mod chunks;
 pub use chunks::stage_water_surface_chunk;
@@ -193,37 +191,10 @@ pub fn stage_water_surface_assets(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<DynamicWaterMaterial>,
     descriptor: WaterSurfaceDescriptor,
-    data: PaintedWaterMeshData,
+    data: impl Into<PreparedWaterMesh>,
     elapsed_seconds: f32,
 ) -> StagedWaterSurface {
-    let triangle_count = data.triangle_count();
-    let PaintedWaterMeshData {
-        local_aabb, // 连续顶点移入Mesh前保留小型范围完成值。
-        positions,
-        normals,
-        tangents,
-        uvs,
-        uvs_b,
-        colors,
-        indices,
-        footprint,
-        ribbon_footprint,
-    } = data;
-    let mut mesh = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::RENDER_WORLD, // 上传后释放主世界大数组；候选强句柄继续拥有RenderAsset身份。
-    );
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-    if let Some(tangents) = tangents {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tangents); // 样条网格把局部流向显式送入主/预/Deferred顶点路径。
-    }
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
-    if let Some(uvs_b) = uvs_b {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, uvs_b); // UV1逐顶点携带局部流速与高位样条身份加水体样式。
-    }
-    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-    mesh.insert_indices(Indices::U32(indices));
+    let PreparedWaterMesh { mesh, local_aabb, footprint, ribbon_footprint, triangle_count, .. } = data.into();
     let mesh = meshes.add(mesh);
     let material = materials.add(create_water_surface_material(&descriptor, elapsed_seconds)); // 正式水面与独立样品预览共用唯一PBR/波浪构造入口。
     let interaction_footprint = if !descriptor.interaction_enabled {
@@ -337,7 +308,7 @@ pub fn spawn_water_surface(
     scene_id: SceneId,
     descriptor: &WaterSurfaceDescriptor,
     purpose: PaintedWaterPurpose,
-    data: PaintedWaterMeshData,
+    data: impl Into<PreparedWaterMesh>,
     elapsed_seconds: f32,
 ) -> PaintedWaterSurfaceSpawn {
     let staged =
@@ -354,7 +325,7 @@ pub fn spawn_painted_water_surface(
     scene_id: SceneId,                                // 当前场景稳定身份。
     layer: &SceneWaterLayer,                        // 既有水平静水作者层。
     purpose: PaintedWaterPurpose,                 // 正式运行时或F12作者预览用途。
-    data: PaintedWaterMeshData,                   // 后台完成的R8静水连续数组。
+    data: impl Into<PreparedWaterMesh>,                   // 后台完成的R8静水连续数组。
     elapsed_seconds: f32,                         // 当前GPU绝对时间基线。
 ) -> PaintedWaterSurfaceSpawn {
     let descriptor = WaterSurfaceDescriptor::from_layer(layer); // 旧静水资产转换为统一描述。

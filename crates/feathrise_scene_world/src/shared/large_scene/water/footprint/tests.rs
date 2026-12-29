@@ -5,7 +5,7 @@ use bevy::prelude::Vec3; // 样条足迹拆分后测试显式导入三维顶点�
 
 #[test]
 fn ribbon_contact_uses_every_actual_lateral_mesh_triangle() {
-    let footprint = RibbonWaterFootprint::from_ribbon_vertices(
+    let footprint = feathrise_scene_water::build_ribbon_footprint(
         vec![
             Vec3::new(0.0, 0.0, 0.0), // 上游第一侧顶点。
             Vec3::new(0.0, 0.0, 1.0), // 上游中间横向顶点。
@@ -16,6 +16,7 @@ fn ribbon_contact_uses_every_actual_lateral_mesh_triangle() {
         ],
         vec![2.0, 4.0], // 上下游截面使用可辨别的作者深度。
         3,              // 每个截面两个真实横向格。
+        None,
     )
     .expect("合法横向细分带状足迹必须完成构建");
     let sample = footprint

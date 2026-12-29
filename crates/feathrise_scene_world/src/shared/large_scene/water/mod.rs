@@ -20,7 +20,6 @@ pub(crate) use retirement::retire_water_cpu_in_world;
 pub(crate) use retirement::install as install_water_retirement;
 mod rain_mask; // 真实GPU水面高度图阻止雨丝继续穿过湖泊和河流。
 mod reflection; // 当前视图色深副本驱动透明水面的角色、建筑和植被反射。
-mod ribbon; // 完整三维河流、急流与瀑布幕布纯构建器。
 mod ripple; // 无 ECS 系统参数的纯波纹采样与玩家接触状态计算。
 mod shaders; // 内置水面WGSL固定句柄和注册入口。
 mod splash; // P3固定容量近景离水水滴，真实足迹与积水核心授权。
@@ -38,18 +37,12 @@ pub use gpu_upload::{
 }; // 两个采用方共享同一每帧上传额度和不可伪造的RenderApp回执。
 pub use material::DynamicWaterMaterial; // F12编辑器登记实际动态水材质资产时使用稳定公开类型。
 pub use painted::{
-    BuiltWaterSurface, PaintedWaterMeshData, PaintedWaterPurpose, PaintedWaterSurface,
-    PaintedWaterSurfaceSpawn, PaintedWaterTerrainInput, StagedWaterSurface, WaterSurfaceDescriptor,
-    WaterSurfaceKind, WaterSurfaceMeshData, advance_water_surface_material,
-    build_painted_water_mesh, build_painted_water_mesh_with_depth, create_water_surface_material,
-    spawn_painted_water_surface, spawn_staged_water_surface, spawn_staged_water_warmup,
-    spawn_water_surface, stage_water_surface_assets, stage_water_surface_chunk, chunk_water_surfaces,
-}; // 数据驱动运行时与F12预览共用同一建网格、描述和GPU水材质安装入口。
-pub use ribbon::{
-    MAX_SCENE_SPLINE_WATER_TRIANGLES, MAX_RIVER_RIBBON_SECTIONS, MAX_WATERFALL_RIBBON_SECTIONS,
-    build_river_water_surface, build_waterfall_water_surface, validate_spline_water_build_budget,
+    PaintedWaterPurpose, PaintedWaterSurface, PaintedWaterSurfaceSpawn, PreparedWaterSurface,
+    StagedWaterSurface, WaterSurfaceDescriptor, WaterSurfaceKind, advance_water_surface_material,
+    create_water_surface_material, spawn_painted_water_surface, spawn_staged_water_surface,
+    spawn_staged_water_warmup, spawn_water_surface, stage_water_surface_assets, stage_water_surface_chunk,
 };
-pub(crate) use types::DynamicWaterUniform; // Clipmap雨水高度材质复用相同640字节GPU ABI。 // 动态场景single-flight通过公开纯函数构建固定预算三维水网络。
+pub(crate) use types::DynamicWaterUniform; // Clipmap雨水高度材质复用相同640字节GPU ABI。
 
 /// 正式大场景水面插件注册动态水材质与玩家波源同步系统。
 pub(crate) struct LargeSceneWaterPlugin; // 场景聚合入口全局注册一次，支持所有已登记水面白名单的场景。

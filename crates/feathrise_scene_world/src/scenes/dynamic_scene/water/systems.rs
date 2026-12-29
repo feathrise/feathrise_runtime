@@ -1,25 +1,23 @@
 //! 动态场景绘制水域的R8快照、可选真实河床输入冻结、single-flight构建和原子采用系统。
 
 use feathrise_scene_core::residency::{InstanceRes, InstanceResMut}; // 每个子场景借用独立状态，父图保留原资源。
+#[cfg(test)]
 use std::collections::BTreeMap; // JSON层ID与R8作者源路径保持确定顺序。
 
 #[cfg(test)]
 use std::sync::Arc; // 纯构建回归创建最小共享量化高度测试输入。
 
 #[cfg(test)]
-use crate::shared::large_scene::build_painted_water_mesh;
-use crate::shared::large_scene::PaintedWaterTerrainInput;
+use feathrise_scene_water::{build_painted_water_mesh, PaintedWaterTerrainInput};
+use feathrise_scene_model::water::{WaterJobs, WaterPreparation};
 use bevy::asset::LoadState; // JSON与R8作者源异步加载状态。
 use bevy::prelude::*; // ECS、Assets和日志。
-use bevy::tasks::AsyncComputeTaskPool; // 遮罩降采样、岸距和索引生成离开帧关键路径。
 use feathrise_scene_content::{
     ActiveDynamicScene, SCENE_SCHEMA_VERSION, SceneManifestAsset, SceneTerrainKind,
     SceneWaterAsset, SceneWaterMaskAsset, WaterPresetRegistry,
 }; // 当前SceneId、目录强句柄、水域作者资产与动态地形清单。 // 安装批次复用正式GPU水材质；纯测试锁定空白新场景的合法结果。
 
-use super::build::{DynamicWaterBuildInput, build_dynamic_water_network};
 use super::resources::{DynamicClipmapWaterDraft, DynamicWaterPhase, DynamicWaterState, DynamicWaterStatus};
-use super::runtime_batch::freeze_spline_water_network; // 三类作者值冻结和分帧GPU采用不继续膨胀系统编排文件。
 use super::still_water::StillWaterSources;
 use crate::scenes::dynamic_scene::terrain_derived::DynamicTerrainHeightCache; // 水域直接O(1)克隆GLB派生CPU高度Arc。
 
@@ -65,10 +63,11 @@ fn fail_preparation(
     error!("{}", status.detail);
 }
 
-/// 冻结清单、完整R8与作者值后提交唯一后台任务；旧地形水另需同代真实河床，独立根水无需高度。
+/// 冻结清单、完整R8与作者值后提交唯一后台任务；独立根水无需高度。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_dynamic_water(
     mut commands: Commands,
+    jobs: Res<WaterJobs>,
     asset_server: Res<AssetServer>,
     active_scene: InstanceRes<ActiveDynamicScene>,
     registry: Option<crate::scenes::dynamic_scene::sources::SceneRuntimeCatalog>,
@@ -296,200 +295,23 @@ pub(crate) fn prepare_dynamic_water(
         );
         return;
     }
-    let (terrain, terrain_generation) = if independent { (None, 0) } else {
-    let Some(terrain_ready) = terrain_cache.target_for(&scene_id) else {
-        status.phase = DynamicWaterPhase::Loading; // 保留上一完整水面并等待GLB派生任务完成。
-        status.detail = format!("正在等待场景{scene_id}从GLB生成内存河床高度");
-        return;
-    };
-    if terrain_ready.spec.resolution != manifest.terrain.resolution
-        || terrain_ready.spec.world_min != manifest.world_min
-        || terrain_ready.spec.world_max != manifest.world_max
-        || terrain_ready.spec.base_height != manifest.terrain.base_height
-        || terrain_ready.spec.height_scale != manifest.terrain.height_scale
-    {
-        fail_preparation(
-            &mut state,
-            &mut status,
-            format!("场景{scene_id}当前GLB派生高度与清单采样规格不一致"),
-        );
-        return;
-    }
-    let expected_height_count = (manifest.terrain.resolution[0] as usize)
-        .checked_mul(manifest.terrain.resolution[1] as usize); // 防止损坏尺寸乘法溢出后误接半张派生高度网格。
-    if expected_height_count != Some(terrain_ready.heights.len()) {
-        fail_preparation(
-            &mut state,
-            &mut status,
-            format!(
-                "场景{scene_id}的内存高度样本数{}与清单分辨率{}×{}不一致",
-                terrain_ready.heights.len(),
-                manifest.terrain.resolution[0],
-                manifest.terrain.resolution[1]
-            ),
-        );
-        return;
-    }
-    let terrain = match PaintedWaterTerrainInput::new(
-        terrain_ready.heights.clone(), // O(1)冻结一份Arc供本批全部层共享。
-        manifest.terrain.resolution,   // 权威内存高度顶点尺寸来自同一清单修订。
-        manifest.world_min,            // 采样端点与水域世界范围完全一致。
-        manifest.world_max,            // 采样端点与水域世界范围完全一致。
-        manifest.terrain.base_height,  // u16零值映射到正式世界Y。
-        manifest.terrain.height_scale, // u16最大值映射到正式米制量程。
+    // 此处只剩 Empty 独立根。SparseClipmap 与 Voxel 走分页驱动，GLB 不支持派生水。
+    let inputs = match state.prepare_layers(
+        &jobs, water, &asset_server, &masks, water_presets.as_deref(), author, false,
     ) {
-        Ok(terrain) => terrain, // 只有完整受检输入才能进入后台水面批次。
-        Err(error) => {
-            fail_preparation(
-                &mut state,
-                &mut status,
-                format!("场景{scene_id}的GLB派生水面输入无效：{error}"),
-            );
-            return;
-        }
-    };
-    (Some(terrain), terrain_ready.generation) // 完成值携带真实GLB派生代次，安装前再次核对。
-    };
-    let paths = if author.is_some() { BTreeMap::new() } else { water
-        .layers
-        .iter()
-        .filter(|layer| state.still_water.enabled(&layer.id))
-        .map(|layer| (layer.id.clone(), layer.mask_source_path.clone()))
-        .collect::<BTreeMap<_, _>>() };
-    if paths != state.mask_paths {
-        state.mask_handles = paths
-            .iter()
-            .map(|(layer_id, path)| {
-                (
-                    layer_id.clone(),
-                    asset_server.load::<SceneWaterMaskAsset>(path.clone()),
-                )
-            })
-            .collect();
-        state.mask_asset_ids = state.mask_handles.values().map(Handle::id).collect();
-        state.mask_paths = paths;
-    }
-    let mut inputs = Vec::with_capacity(water.layers.len());
-    for layer in &water.layers {
-        if !state.still_water.enabled(&layer.id) { continue; }
-        let descriptor = if layer.preset_id.is_empty() {
-            crate::shared::large_scene::WaterSurfaceDescriptor::from_layer(layer)
-        } else {
-            let Some(presets) = water_presets.as_deref().filter(|value| value.revision > 0) else {
-                status.phase = DynamicWaterPhase::Loading;
-                status.detail = format!("正在等待静水体{}引用的全局水体预设目录", layer.label);
-                return;
-            };
-            let Some(preset) = presets.resolve(&layer.preset_id) else {
-                fail_preparation(
-                    &mut state,
-                    &mut status,
-                    format!("静水体{}引用不存在的水体预设{}", layer.id, layer.preset_id),
-                );
-                return;
-            };
-            let Some(handles) = presets.image_handles(&preset.id) else {
-                fail_preparation(
-                    &mut state,
-                    &mut status,
-                    format!("水体预设{}缺少微法线句柄快照", preset.id),
-                );
-                return;
-            };
-            for (index, handle) in handles
-                .iter()
-                .enumerate()
-                .filter_map(|(index, value)| value.as_ref().map(|handle| (index, handle)))
-            {
-                if matches!(asset_server.load_state(handle.id()), LoadState::Failed(_)) {
-                    fail_preparation(
-                        &mut state,
-                        &mut status,
-                        format!("水体预设{}的微法线{}加载失败", preset.id, index + 1),
-                    );
-                    return;
-                }
-                if !asset_server.is_loaded_with_dependencies(handle.id()) {
-                    status.phase = DynamicWaterPhase::Loading;
-                    status.detail =
-                        format!("正在加载水体预设{}的微法线{}", preset.label, index + 1);
-                    return;
-                }
-            }
-            crate::shared::large_scene::WaterSurfaceDescriptor::from_layer_with_preset(
-                layer,
-                preset,
-                handles.clone(),
-            )
-        };
-        let source = if let Some(author) = author {
-            let Some(source) = author.sources.get(&layer.id) else {
-                fail_preparation(&mut state, &mut status, format!("独立静水层{}缺少完整R8作者源", layer.id));
-                return;
-            };
-            source.clone() // 只克隆Arc；在途根草稿不请求尚未保存的正式raw文件。
-        } else {
-        let Some(handle) = state.mask_handles.get(&layer.id) else {
-            fail_preparation(
-                &mut state,
-                &mut status,
-                format!("水域层{}没有R8作者源强句柄", layer.id),
-            );
-            return;
-        };
-        if matches!(asset_server.load_state(handle.id()), LoadState::Failed(_)) {
-            fail_preparation(
-                &mut state,
-                &mut status,
-                format!("水域层{}的R8作者源加载失败", layer.id),
-            );
-            return;
-        }
-        let Some(mask) = masks.get(handle) else {
+        Ok(inputs) => inputs,
+        Err(WaterPreparation::Loading(detail)) => {
             status.phase = DynamicWaterPhase::Loading;
-            status.detail = format!("正在加载水域层{}的R8作者源", layer.label);
-            return;
-        };
-        mask.shared_pixels()
-        };
-        let expected = (layer.resolution[0] as usize).checked_mul(layer.resolution[1] as usize); // 即使正式校验已限尺寸，这里仍拒绝乘法截断。
-        if expected != Some(source.len()) {
-            fail_preparation(
-                &mut state,
-                &mut status,
-                format!(
-                    "水域层{}的R8作者源像素数{}与JSON分辨率{}×{}不一致",
-                    layer.id,
-                    source.len(),
-                    layer.resolution[0],
-                    layer.resolution[1]
-                ),
-            );
+            status.detail = detail;
             return;
         }
-        inputs.push(DynamicWaterBuildInput {
-            layer: layer.clone(),
-            mask: source, // Update只克隆Arc；整张R8不再从Image CPU基础Mip深拷贝。
-            descriptor,
-        });
-    }
-    let generation = state.generation;
-    let task_scene_id = scene_id.clone();
-    let world_min = manifest.world_min; // 后台闭包不借用主世界清单资产。
-    let world_max = manifest.world_max; // 全部水层在同一场景范围内原子构建。
-    let (rivers, waterfalls) = freeze_spline_water_network(water); // 河流与瀑布控制点在同一受检水JSON代次冻结。
-    let water_body_count = inputs.len() + rivers.len() + waterfalls.len(); // 状态同时报告参与的静水、河流和瀑布总数。
-    state.task = Some(AsyncComputeTaskPool::get().spawn(async move {
-        let result = build_dynamic_water_network(
-            inputs,     // 全部R8静水层共享同一份GLB派生高度快照。
-            rivers,     // 三维河流在相同single-flight任务内构建。
-            waterfalls, // 瀑布幕布在相同single-flight任务内构建。
-            world_min,  // 静水层使用同一场景世界最小角。
-            world_max,  // 静水层使用同一场景世界最大角。
-            terrain,    // CPU高度Arc只冻结一次并由全部静水层共享。
-        );
-        (task_scene_id, generation, terrain_generation, result) // 完整身份随纯数据完成值返回主线程。
-    }));
+        Err(WaterPreparation::Failed(error)) => {
+            fail_preparation(&mut state, &mut status, error);
+            return;
+        }
+    };
+    let water_body_count = inputs.len() + water.rivers.len() + water.waterfalls.len();
+    state.task = Some((jobs.start)(manifest, water, inputs, state.generation));
     state.dirty = false;
     status.phase = DynamicWaterPhase::Building;
     status.detail =
@@ -517,6 +339,7 @@ mod tests {
             "resolution": [2, 2], "canvas_bounds": [[-128., -64.], [128., 64.]], "water_level": -3.
         })).unwrap();
         let mut app = App::new();
+        feathrise_scene_water::install(&mut app);
         app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
             .init_resource::<Assets<SceneManifestAsset>>().init_resource::<Assets<SceneWaterAsset>>()
             .init_resource::<Assets<SceneWaterMaskAsset>>().init_resource::<Assets<Mesh>>()
@@ -537,6 +360,93 @@ mod tests {
             sources: BTreeMap::from([("independent".into(), Arc::from([255; 4]))]), masks: default(),
         });
         (app, map, handle)
+    }
+
+    #[test]
+    fn failed_upload_discards_the_replacement_but_keeps_the_installed_water() {
+        check_replacement_ticket(false);
+    }
+
+    #[test]
+    fn late_upload_success_cannot_replace_water_after_a_newer_draft() {
+        check_replacement_ticket(true);
+    }
+
+    /// 首批和替换批均走真实准备、造面、隐藏预热与采用。测试只控制回执和草稿修订。
+    fn check_replacement_ticket(supersede: bool) {
+        use crate::shared::large_scene::WaterGpuUploadReceipts;
+        use std::time::{Duration, Instant};
+
+        let (mut app, map, _) = independent_root_water_fixture();
+        WaterGpuUploadReceipts::replacement_receipts_for_test(&mut app, supersede);
+        app.add_systems(Update, install_dynamic_water.after(prepare_dynamic_water));
+        let wait = |app: &mut App, ready: fn(&DynamicWaterState) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                app.update();
+                if ready(app.world().resource::<DynamicWaterState>()) {
+                    break;
+                }
+                let status = app.world().resource::<DynamicWaterStatus>();
+                assert!(Instant::now() < deadline && status.phase != DynamicWaterPhase::Failed, "{}", status.detail);
+                std::thread::yield_now();
+            }
+        };
+        wait(&mut app, |state| !state.installed.is_empty());
+        let state = app.world().resource::<DynamicWaterState>();
+        let old_root = state.display_root.unwrap();
+        let old_surface = state.installed[0].spawn.entity;
+        let old_generation = app.world().resource::<DynamicWaterStatus>().applied_generation;
+        let publish = |app: &mut App| {
+            let mut draft = app.world_mut().resource_mut::<DynamicClipmapWaterDraft>();
+            let mut replacement = draft.root_for_scene(&map).unwrap().clone();
+            replacement.source_revision += 1;
+            replacement.definition.layers[0].water_level += 1.0;
+            draft.publish_root(replacement);
+        };
+        publish(&mut app);
+
+        let has_ticket = |state: &DynamicWaterState| state.pending.as_ref().is_some_and(|batch| batch.ticket.is_some());
+        wait(&mut app, has_ticket);
+        let pending = app.world().resource::<DynamicWaterState>().pending.as_ref().unwrap();
+        let ticket = pending.ticket.unwrap();
+        let warmup = pending.warmup_entities[0];
+        let generation = pending.generation;
+        assert!(app.world().get_entity(warmup).is_ok());
+        if supersede {
+            // 已提交的隐藏批次在下一帧返回成功，但届时作者水位已再次变化。
+            publish(&mut app);
+        }
+        app.update();
+        let world = app.world();
+        let receipts = world.resource::<WaterGpuUploadReceipts>();
+        let status = world.resource::<DynamicWaterStatus>();
+        if supersede {
+            assert!(receipts.is_ready(ticket));
+            assert_ne!(status.desired_generation, generation);
+        } else {
+            assert!(receipts.has_failed(ticket));
+            assert_eq!(status.phase, DynamicWaterPhase::Failed);
+        }
+        assert_eq!(status.applied_generation, old_generation);
+        assert_ne!(status.desired_generation, old_generation);
+        let state = world.resource::<DynamicWaterState>();
+        assert!(state.pending.is_none() && world.get_entity(warmup).is_err());
+        assert_eq!(state.display_root, Some(old_root));
+        assert_eq!(state.installed[0].spawn.entity, old_surface);
+        assert!(world.get::<DynamicWaterCpuInteraction>(old_surface).is_some());
+
+        if supersede {
+            let latest = status.desired_generation;
+            wait(&mut app, has_ticket);
+            // 旧的上传请求也须撤销，新批次只能消费自己的成功回执。
+            assert!(!app.world().resource::<WaterGpuUploadReceipts>().is_ready(ticket));
+            app.update();
+            let status = app.world().resource::<DynamicWaterStatus>();
+            assert_eq!(status.phase, DynamicWaterPhase::Ready);
+            assert_eq!(status.applied_generation, latest);
+            assert_ne!(app.world().resource::<DynamicWaterState>().display_root, Some(old_root));
+        }
     }
 
     #[test]
