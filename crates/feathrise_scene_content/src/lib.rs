@@ -9,6 +9,21 @@ mod surface_crater;
 mod systems;
 
 pub use feathrise_scene_data::*;
+// 旧入口只转发公共实现。读取共享资产的内部模块可直接依赖数据包。
+pub use feathrise_scene_glb::{
+    read_scene_author_mesh_node, read_scene_placements, rebind_scene_animation_geometry_hash,
+    rebind_scene_native_geometry_hash, replace_scene_author_mesh, replace_scene_author_placements,
+    scene_node_has_valid_author_recipe, verify_scene_author_geometry_preserved,
+    write_scene_placements_glb,
+};
+pub use feathrise_scene_save::{SparseHeightSave, authoring_transaction};
+
+/// 兼容既有模块通配导入，编辑器与游戏使用同一套高度保存事务。
+pub mod sparse_height {
+    pub use feathrise_scene_data::sparse_height::*;
+    pub use feathrise_scene_save::SparseHeightSave;
+}
+
 pub use surface_crater::SceneSurfaceSourceLoader;
 
 use bevy::prelude::*;

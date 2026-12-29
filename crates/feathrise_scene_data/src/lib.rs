@@ -1,4 +1,4 @@
-//! 场景编辑器与运行时共享的资产、资源、作者文件事务及编解码。
+//! 场景编辑器与运行时共享的资产、资源、节点身份及作者保存数据。
 //!
 //! GLB 来源身份由角色、编辑器与场景共同安装。目录加载和热更新由原 SceneContentPlugin 装配。
 //! 迁移的资产与反射组件显式保留原 type_path，已有文件和实例复制仍指向同一类型。
@@ -16,7 +16,7 @@ pub mod embedded_surface_trail; // 原地表即时辅助图按固定行块投影
 pub mod embedded_placement_preview; // 原手柄和数值事务使用稳定placement身份投影到驻留工程。
 pub mod embedded_author_preview; // 原已经发布的高度/建模/水域局部结果跨进程共享纯值合同。
 pub mod authoring_io; // F12与无窗口工具共享作者锁、路径和流式摘要。
-pub mod authoring_transaction; // 原场景跨文件事务下沉，不引入编辑器依赖。
+pub mod authoring_transaction; // 保存项与回执仅描述数据，提交与回滚在 feathrise_scene_save。
 mod boundary_assets; // 场景私有区域边界、正式校验与碰撞线段派生。
 mod building_presets; // 全局建筑预设、占地、正门、地基与植被净空语义。
 mod celestial_lighting; // 全局太阳/月光基础值、场景逐字段覆盖与热加载注册表。
@@ -42,15 +42,12 @@ pub mod two_bone;
 pub mod rig; // 骨架计划、关节限制和工作姿势统一供作者与角色播放使用。
 pub mod stride; // 原地步态的离线接地段和周期距离，动画图准备及编辑器烘焙共用。
 pub mod wearables; // 蒙皮节点的装配、身体遮挡和染色约定。
-mod placement_glb; // Blender 和 Feathrise 共享同一个摆放源。
+mod placement_glb; // 场景动作与摆放文件共用稳定节点身份。
 mod local_light;
-pub use local_light::{LocalLightParameters, RectLightParameters, SceneLocalLight};
+pub use local_light::{LocalLightParameters, RectLightDefinition, RectLightParameters, SceneLocalLight};
 mod local_wind;
 pub use local_wind::{LocalWindZone, MAX_WIND_GRADE, SceneLocalWindZone, wind_grade_speed_mps, wind_grade_strength};
-pub use placement_glb::{read_scene_author_mesh_node, read_scene_placements, rebind_scene_animation_geometry_hash, rebind_scene_native_geometry_hash,
-    scene_node_has_valid_author_recipe,
-    replace_scene_author_mesh, replace_scene_author_placements, verify_scene_author_geometry_preserved,
-    write_scene_placements_glb};
+pub use placement_glb::placement_node_id;
 mod scene_instances; // 完整子场景引用、受检刚体变换和后台实例树展开。
 mod placement_transform; // 显式资产变换范围由编辑器、保存和运行时共同采用。
 mod editable_cuboid; // 参数立方体和旧八点摆放记录的相互转换。

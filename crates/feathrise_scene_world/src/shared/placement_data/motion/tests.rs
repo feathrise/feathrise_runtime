@@ -352,7 +352,7 @@ fn use_motion_clips(world: &mut World, scene: &SceneId, clips: Arc<SceneMotionCl
 #[test]
 fn material_clip_uses_instance_material_and_keeps_static_collision() {
     use bevy::gltf::gltf::binary::Glb;
-    use feathrise_scene_content::{ScenePlacementsAsset, write_scene_placements_glb};
+    use feathrise_scene_content_facade::{ScenePlacementsAsset, write_scene_placements_glb};
     use super::super::components::BuiltinPlacementVisualRoot;
 
     let scene = SceneId::parse("SCENE-motion").unwrap();

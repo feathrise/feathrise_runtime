@@ -1,0 +1,18 @@
+# 跨文件事务与稀疏高度磁盘发布。只读取场景的宿主不依赖此库。
+[package]
+description = "Atomic scene authoring transactions and sparse height publication"
+name = "feathrise_scene_save"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/feathrise/feathrise_runtime"
+
+[dependencies]
+feathrise_scene_data = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+bevy = { workspace = true }
+serde_json = { workspace = true }

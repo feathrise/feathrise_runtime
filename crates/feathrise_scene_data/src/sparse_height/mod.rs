@@ -1,10 +1,10 @@
-//! 新场景稀疏高度作者源：清单、唯一格点归属、按需块 IO 与原子保存。
+//! 新场景稀疏高度作者源：清单、唯一格点归属、按需块 IO 与脏块交接。
 //!
 //! 这里不引用 F12、ECS 或渲染器；同步 IO 接口应由作者后台任务调用。
 
 mod assets; // 正式清单与内容寻址块的资产定义和路径身份。
 mod author; // F12 与未来独立编辑器共用的有限笔刷、页缓存和撤销核心。
-mod document; // 按需加载、纯内存采样和版本受检的脏块保存。
+mod document; // 按需加载、纯内存采样和版本受检的脏块交接。
 mod edit_types; // 局部后台候选和有限页原子采用/回滚，不复制整个作者会话。
 mod live; // F12 未保存局部块通过共享 Arc 快照实时交给场景页与碰撞消费者。
 mod session; // 技能造成的会话级浅坑与F12作者数据完全隔离。
@@ -18,6 +18,10 @@ pub use author::{
     SparseTerrainBrushResult, SparseTerrainHeightChange,
 }; // 纯作者核心不携带 F12、ECS 或渲染状态，可由独立编辑器直接复用。
 pub use document::SparseHeightDocument; // 游戏内与独立编辑器共用的作者会话。
+#[doc(hidden)]
+pub use document::{SparseHeightSaveInput, SparseHeightWriter};
+#[doc(hidden)]
+pub use tile::maximum_tile_file_bytes;
 pub use edit_types::{
     SparseTerrainAppliedEdit, SparseTerrainEditRollback, SparseTerrainPreparedEdit,
 };
@@ -101,6 +105,3 @@ impl SparseHeightManifest {
         format!("{}/height_mips/{level:02}/{:04}_{:04}_{sha256}.r16tile", self.source_folder(), key.x, key.z)
     }
 }
-
-#[cfg(test)] // 跨尺寸、边界归属、持久保存与版本冲突均使用同一公共 API。
-mod tests;

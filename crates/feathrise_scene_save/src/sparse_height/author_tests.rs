@@ -3,8 +3,8 @@
 use std::path::PathBuf; // 每项测试使用独占临时资产根。
 use std::sync::atomic::{AtomicU64, Ordering}; // 并行测试目录不能互相复用。
 
-use super::{SparseTerrainAuthorSession, SparseTerrainBrushInput, SparseTerrainBrushKind}; // 直接验证公共作者接口。
-use crate::{SceneId, SparseHeightDocument, SparseHeightSpec}; // 只用场景内容层创建正式空白清单。
+use super::{SparseHeightSave, SparseTerrainAuthorSession, SparseTerrainBrushInput, SparseTerrainBrushKind}; // 直接验证公共作者接口。
+use feathrise_scene_data::{SceneId, SparseHeightDocument, SparseHeightSpec}; // 只用场景内容层创建正式空白清单。
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0); // 当前测试进程内的唯一目录流水号。
 
@@ -25,7 +25,7 @@ fn scaled_object_brush_keeps_world_radius_and_does_not_write_outside_the_ellipse
 
 #[test]
 fn complete_history_larger_than_one_dab_replays_atomically() {
-    use crate::SparseTerrainHeightChange;
+    use feathrise_scene_data::SparseTerrainHeightChange;
     let (root, scene_id) = isolated_scene();
     let mut author = SparseTerrainAuthorSession::load(&root, &scene_id).unwrap();
     let before = author.spec().flat_height_code();
@@ -53,11 +53,15 @@ fn complete_history_larger_than_one_dab_replays_atomically() {
     assert_eq!(author.sample_grid_encoded(cells_x, cells_z).unwrap(), Some(before));
     author.replay_changes_loaded(&changes, true).unwrap();
 
-    let revision = author.revision;
+    // 失败前冻结只读候选，若错误批次污染了修订，后续采用会因版本不一致而失败。
+    let pending = author
+        .prepare_changes_loaded(std::sync::Arc::new(changes[..1].to_vec()), false)
+        .unwrap();
     let mut invalid = changes.clone();
     invalid.last_mut().unwrap().after = after.wrapping_add(1); // 最后一项错误也必须在任何写入前发现。
     assert!(author.replay_changes_loaded(&invalid, false).is_err());
-    assert_eq!(author.revision, revision);
+    let applied = author.install_prepared_edit(pending).expect("失败批次不得改变作者修订");
+    author.rollback_prepared_edit(applied.rollback).unwrap();
     assert!(
         changes.iter().all(|change| {
             author.sample_grid_encoded(change.x, change.z).unwrap() == Some(after)
@@ -83,7 +87,7 @@ fn complete_history_larger_than_one_dab_replays_atomically() {
 
 #[test]
 fn prepared_local_edit_is_readonly_until_commit_and_rollback_restores_dirty_responsibility() {
-    use crate::SparseTerrainHeightChange;
+    use feathrise_scene_data::SparseTerrainHeightChange;
     use std::sync::Arc;
     let (root, scene_id) = isolated_scene();
     let mut author = SparseTerrainAuthorSession::load(&root, &scene_id).unwrap();
@@ -138,7 +142,7 @@ fn prepared_local_edit_is_readonly_until_commit_and_rollback_restores_dirty_resp
 
 #[test]
 fn prepared_edit_rejects_foreign_session_stale_revision_and_duplicate_points_without_writes() {
-    use crate::SparseTerrainHeightChange;
+    use feathrise_scene_data::SparseTerrainHeightChange;
     use std::sync::Arc;
     let (root, scene_id) = isolated_scene();
     let mut author = SparseTerrainAuthorSession::load(&root, &scene_id).unwrap();
@@ -176,7 +180,7 @@ fn prepared_edit_rejects_foreign_session_stale_revision_and_duplicate_points_wit
 
 #[test]
 fn prepared_edit_and_prefetch_reject_fixed_budgets_without_allocating_pages() {
-    use crate::SparseTerrainHeightChange;
+    use feathrise_scene_data::SparseTerrainHeightChange;
     use std::sync::Arc;
     let (root, scene_id) = isolated_scene();
     let mut author = SparseTerrainAuthorSession::load(&root, &scene_id).unwrap();
@@ -243,7 +247,7 @@ fn external_manifest_change_rejects_old_author_baseline_before_platform_io() {
     let (root, scene_id) = isolated_scene();
     let author = SparseTerrainAuthorSession::load(&root, &scene_id).unwrap();
     author.verify_source_version().unwrap();
-    let path = root.join(crate::sparse_height_manifest_asset_path(&scene_id));
+    let path = root.join(feathrise_scene_data::sparse_height_manifest_asset_path(&scene_id));
     let mut bytes = std::fs::read(&path).unwrap();
     bytes.push(b' ');
     std::fs::write(&path, bytes).unwrap();

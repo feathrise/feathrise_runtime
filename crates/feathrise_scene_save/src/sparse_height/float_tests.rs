@@ -37,7 +37,7 @@ fn clipmap_float_tile_roundtrip_and_bad_bits_obey_the_new_bounded_file_format() 
     }
     let bytes = tile.encode_bytes();
     assert_eq!(bytes.len(), 24 + 257 * 257 * 4);
-    assert_eq!(bytes.len(), super::super::tile::maximum_tile_file_bytes());
+    assert_eq!(bytes.len(), maximum_tile_file_bytes());
     assert!(tile.memory_bytes() >= 257 * 257 * 4);
     assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 3);
     assert_eq!(SparseHeightTile::decode_bytes(&spec, key, &bytes).unwrap(), tile);
@@ -133,7 +133,7 @@ fn clipmap_float_partial_save_reuses_untouched_v2_files_and_builds_mips_from_mix
     let mut original = Vec::new();
     for (key, code) in [(a, 40000_u16), (b, 12345_u16)] {
         let bytes = legacy_bytes(&spec, key, code);
-        let hash = crate::authoring_io::bytes_hash(&bytes);
+        let hash = feathrise_scene_data::authoring_io::bytes_hash(&bytes);
         let path = root.join(manifest.tile_asset_path(key, &hash));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &bytes).unwrap();
@@ -176,7 +176,7 @@ fn clipmap_float_partial_save_reuses_untouched_v2_files_and_builds_mips_from_mix
 fn clipmap_float_session_crater_can_cross_legacy_floor_without_changing_the_author_height() {
     let spec = small_spec();
     let map = test_scene_id();
-    let source = Arc::new(crate::SurfaceCraterResponse::new(bevy::prelude::Vec2::splat(-32.0),
+    let source = Arc::new(feathrise_scene_data::SurfaceCraterResponse::new(bevy::prelude::Vec2::splat(-32.0),
         bevy::prelude::Vec2::splat(32.0), [1; 2], Arc::from([0_u8; 16]),
         Arc::from([255_u8, 0, 0, 0]), vec![1.0]).unwrap());
     let mut session = SparseHeightSessionCrater::default();

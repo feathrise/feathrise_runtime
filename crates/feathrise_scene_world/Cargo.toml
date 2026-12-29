@@ -11,7 +11,7 @@ repository = "https://github.com/feathrise/feathrise_runtime"
 default = []
 author_view = [] # 常驻编辑视口复用原显示管线；不打开F1诊断或碰撞采样。
 test_panel = [] # 仅测试构建启用稀疏碰撞固定窗口计时与F1诊断发布，不给正式包增加逐帧采样。
-runtime_test_support = [] # 下游无窗口交互回归构造已采用地形身份；仅由dev-dependency启用，不放宽生产查询。
+runtime_test_support = ["dep:feathrise_scene_glb"] # 下游无窗口交互回归构造已采用地形身份；仅由dev-dependency启用，不放宽生产查询。
 
 [dependencies]
 feathrise_scene_model = { workspace = true }
@@ -34,6 +34,8 @@ feathrise_atmosphere = { workspace = true }
 feathrise_mesh_core = { workspace = true }
 feathrise_scene_content = { workspace = true } # 只读已装配的资产和资源，目录加载由场景入口安装。
 feathrise_terrain = { workspace = true } # GLB地形捕获后共享后台栅格化、法线和高度单元编码。
+
+feathrise_scene_glb = { workspace = true, optional = true } # 仅供下游碰撞回归生成场景夹具。
 
 [dev-dependencies]
 feathrise_scene_content_facade = { workspace = true } # 真实资产回归使用正式目录装配。

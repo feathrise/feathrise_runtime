@@ -132,7 +132,7 @@ fn seed_assets() -> Dir {
         } else { Vec::new() };
         let path = entry.placements_path();
         let placements = ScenePlacementsAsset { scene_id: id(scene), schema_version: SCENE_SCHEMA_VERSION, placements };
-        let bytes = feathrise_scene_content::write_scene_placements_glb(&placements, &path, None).unwrap();
+        let bytes = feathrise_scene_glb::write_scene_placements_glb(&placements, &path, None).unwrap();
         files.insert_asset(Path::new(&path), bytes);
         catalog.scenes.push(entry);
     }

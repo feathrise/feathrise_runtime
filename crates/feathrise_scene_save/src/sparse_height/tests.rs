@@ -12,7 +12,7 @@ mod float_tests;
 
 #[test]
 fn immutable_object_height_versions_preserve_original_and_reopen_the_same_namespace() {
-    let root = test_asset_root(); let owner = test_scene_id(); let id = crate::TerrainId::parse("terrain-a").unwrap();
+    let root = test_asset_root(); let owner = test_scene_id(); let id = feathrise_scene_data::TerrainId::parse("terrain-a").unwrap();
     let mut original = SparseHeightDocument::create_for_terrain(&root, owner.clone(), Some(id.clone()), test_spec(64.,0.5)).unwrap();
     original.save_dirty().unwrap(); let canonical = original.manifest().asset_path();
     let baseline = std::fs::read(root.join(&canonical)).unwrap();
@@ -67,7 +67,7 @@ fn tiny_clipmap_preserves_boundary_samples_through_save_and_reopen() {
 #[test]
 fn terrain_namespaces_keep_equal_tile_coordinates_and_history_independent() {
     let root = test_asset_root(); let owner = test_scene_id();
-    let a = crate::TerrainId::parse("terrain-a").unwrap(); let b = crate::TerrainId::parse("terrain-b").unwrap();
+    let a = feathrise_scene_data::TerrainId::parse("terrain-a").unwrap(); let b = feathrise_scene_data::TerrainId::parse("terrain-b").unwrap();
     let spec = test_spec(64.0, 0.5);
     for (id, height) in [(&a, 3.0), (&b, -4.0)] {
         let mut document = SparseHeightDocument::create_for_terrain(&root, owner.clone(), Some(id.clone()), spec.clone()).unwrap();
@@ -78,7 +78,7 @@ fn terrain_namespaces_keep_equal_tile_coordinates_and_history_independent() {
         document.load_tile(SparseHeightTileKey { x: 0, z: 0 }).unwrap();
         assert!((document.sample_grid(16, 16).unwrap().unwrap() - height).abs() < 0.01);
         assert_eq!(document.manifest().terrain_id.as_ref(), Some(id));
-        assert_eq!(crate::sparse_height_manifest_terrain_id(&owner, &document.manifest().asset_path()).unwrap().as_ref(), Some(id));
+        assert_eq!(feathrise_scene_data::sparse_height_manifest_terrain_id(&owner, &document.manifest().asset_path()).unwrap().as_ref(), Some(id));
     }
     assert!(!root.join(sparse_height_manifest_asset_path(&owner)).exists());
     std::fs::remove_dir_all(root).unwrap();

@@ -641,10 +641,11 @@ impl SparseTerrainAuthorSession {
         Ok(())
     }
 
-    /// 在 IoTaskPool 中保存脏作者块；文档内部保证块先写、清单最后原子发布。
-    pub fn save_dirty(&mut self) -> Result<usize, String> {
+    /// 与文档共用写端，整笔发布成功才更新作者会话的保存修订。
+    #[doc(hidden)]
+    pub fn save_dirty_with(&mut self, publish: super::SparseHeightWriter) -> Result<usize, String> {
         let dirty = self.document.dirty_tile_count();
-        self.document.save_dirty()?;
+        self.document.save_dirty_with(publish)?;
         self.saved_revision = self.revision; // 磁盘事务完整成功后才清除当前会话脏身份。
         self.trim_clean_tile_cache(); // 刚保存块已可安全纳入固定干净页预算。
         Ok(dirty)
@@ -808,6 +809,3 @@ fn affected_points(
     }
     affected
 }
-
-#[cfg(test)] // 公共作者核心必须能在不启动 F12、ECS 或渲染器时独立完成编辑与重载。
-mod tests;

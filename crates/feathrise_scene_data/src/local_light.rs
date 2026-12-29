@@ -38,7 +38,7 @@ struct PunctualLightDefinition {
 
 /// GLB 节点 extras 和摆放 JSON 使用同一矩形参数，避免两份光度值或换算规则。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct RectLightDefinition {
+pub struct RectLightDefinition {
     color: [f32; 3],
     intensity: f32,
     range: f32,
@@ -115,11 +115,13 @@ impl From<SceneLocalLight> for LightDefinition {
 }
 
 impl SceneLocalLight {
-    pub(crate) fn from_rect_definition(rect: RectLightDefinition) -> Result<Self, String> {
+    /// GLB 节点和作者记录共用矩形灯的有效范围校验。
+    pub fn from_rect_definition(rect: RectLightDefinition) -> Result<Self, String> {
         LightDefinition::Rect(rect).try_into()
     }
 
-    pub(crate) fn rect_definition(self) -> Option<RectLightDefinition> {
+    /// 返回原始作者参数，写入 GLB 时不将矩形灯转换为点光源。
+    pub fn rect_definition(self) -> Option<RectLightDefinition> {
         match self.0 {
             LightDefinition::Rect(rect) => Some(rect),
             _ => None,

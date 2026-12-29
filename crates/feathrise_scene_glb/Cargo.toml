@@ -1,0 +1,17 @@
+[package]
+name = "feathrise_scene_glb"
+description = "Scene placement GLB reading, writing and checked author mesh updates"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/feathrise/feathrise_runtime"
+
+[dependencies]
+bevy = { workspace = true }
+feathrise_scene_data = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+# 保存后的 GLB 用实际显示网格做对照。正式写入只读取共享数据层的受检几何。
+feathrise_mesh = { workspace = true }

@@ -346,6 +346,6 @@ pub(super) fn valid_sha256(value: &str) -> bool {
 }
 
 /// 块读取的硬上限，防止坏资产导致后台任务不受控分配。
-pub(super) const fn maximum_tile_file_bytes() -> usize {
+pub const fn maximum_tile_file_bytes() -> usize {
     MAX_TILE_BYTES
 }
