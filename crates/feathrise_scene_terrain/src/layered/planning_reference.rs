@@ -1,9 +1,8 @@
 //! 冻结 cbb9d932 的完整规划算法，仅测试编译；防止优化与参考同时改变。
 //! 完整世界格径向选级及2:1邻接平衡，不裁圆、不使用任意三角剖分。
-use super::super::types::{CellPlan, ChunkKey, ChunkPlan, Plan}; // 纯计划。
 use bevy::prelude::Vec2; // 玩家中心。
-use feathrise_scene_core::residency::TerrainSupportRows; // 实际覆盖索引。
 use feathrise_scene_content::{SceneCollisionLod, sparse_height::SparseHeightSpec}; // 作者格。
+use feathrise_scene_model::layered::{CellPlan, ChunkKey, ChunkPlan, Plan, TerrainSupportRows};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet}, // 有序发布身份与后台邻接查找分离。
     sync::Arc,
@@ -145,10 +144,10 @@ pub(super) fn plan(
     plan_indexed(spec, lods, center, true) // 运行时与保存预检共用相同的后台优化。
 } // 不增加跨帧缓存或主线程扫描。
 pub(super) fn plan_indexed(
-    spec: &SparseHeightSpec,  // 原始作者格。
+    spec: &SparseHeightSpec,    // 原始作者格。
     lods: &[SceneCollisionLod], // 用户距离和倍率保持不变。
-    center: Vec2,             // 当前后台请求中心。
-    indexed: bool,            // false只用于与优化前的树查询做逐单元等价回归。
+    center: Vec2,               // 当前后台请求中心。
+    indexed: bool,              // false只用于与优化前的树查询做逐单元等价回归。
 ) -> Result<Plan, String> {
     // 所有规模工作仍在后台。
     // 后台纯算法。
@@ -168,7 +167,10 @@ pub(super) fn plan_indexed(
         let count = spec.cells[axis].div_ceil(step) as i64; // 含尾格。
         (
             ((c - radius) / spacing[axis]).floor().max(0.0) as i64,
-            (((c + radius) / spacing[axis]).floor() as i64 + 1).clamp(0, count),
+            // 参考实现独立保留整数裁切，只修正超大有限半径下的右端点溢出。
+            (((c + radius) / spacing[axis]).floor() as i64)
+                .saturating_add(1)
+                .clamp(0, count),
         ) // 左闭右开。
     }); // 后续精确格距离筛选。
     if ranges.iter().any(|(lo, hi)| lo >= hi) {

@@ -2,29 +2,52 @@
 use super::*; // 复用配置构造器及独立冷规划入口。
 use std::sync::Arc; // 仅保留上一个已确认有效的候选快照。
 
-fn assert_same(actual: &Plan, expected: &Plan) {
-    // 不让ChunkPlan摘要相等掩盖真实cells差异。
-    assert_eq!(actual, expected); // 审计块键、摘要和实际覆盖行。
-    for (key, chunk) in &actual.chunks {
-        // 所有单元和接缝必须精确一致。
-        assert_eq!(
-            chunk.cells, expected.chunks[key].cells,
-            "块{key:?}存在过期选级或接缝"
-        ); // 同版真实几何输入。
-    } // 不比较耗时与缓存所有权。
-} // 不读取或改写用户资产。
+#[test]
+fn huge_finite_radius_clips_before_save_and_cold_or_cached_planning() {
+    let spec = SparseHeightSpec::new([0.0; 2], [64.0; 2], 1.0, -80.0, 160.0).unwrap();
+    let lods = [lod(1.0e30, 1)];
+    let center = Vec2::splat(32.0);
+    validate_layered_collision_settings(&spec, &lods).unwrap();
+
+    // 超出 i64 的有限半径应覆盖全部4096格，不能在发布构建中回绕为空窗口。
+    let cold = plan(&spec, &lods, center).unwrap();
+    let rows = &cold.supported_rows.as_ref().unwrap().rows;
+    assert_eq!(rows.len(), 64);
+    assert!((0..64).all(|z| rows[&z] == [0, 64]));
+    let cells: usize = cold
+        .chunks
+        .values()
+        .map(|chunk| chunk.cells.as_ref().unwrap().len())
+        .sum();
+    assert_eq!(cells, 64 * 64);
+    assert_same(&cold, &plan_reference(&spec, &lods, center).unwrap());
+    let (initial, cache) = plan_cached(&spec, &lods, center, None).unwrap();
+    assert_same(&initial, &cold);
+    let (hot, _) = plan_cached(&spec, &lods, center, Some(&cache)).unwrap();
+    assert_same(&hot, &cold);
+
+    // 极远的图外中心仍然没有地面。大图则依真实窗口预算拒绝，不能按半径放宽预算。
+    let outside = Vec2::splat(f32::MAX);
+    let (empty, _) = plan_cached(&spec, &lods, outside, Some(&cache)).unwrap();
+    assert!(empty.chunks.is_empty() && empty.supported_rows.is_none());
+    assert_same(&empty, &plan(&spec, &lods, outside).unwrap());
+    let large = SparseHeightSpec::new([0.0; 2], [8192.0; 2], 1.0, -80.0, 160.0).unwrap();
+    let error = plan(&large, &lods, center).unwrap_err();
+    assert!(error.contains("预算"));
+    assert_eq!(
+        validate_layered_collision_settings(&large, &lods).unwrap_err(),
+        error
+    );
+    assert_eq!(
+        plan_cached(&large, &lods, center, Some(&cache)).unwrap_err(),
+        error
+    );
+}
 
 #[test] // 连续复用不能把临界点误差或过期精细叶逐次积累。
 fn cached_planning_matches_cold_during_turns_edges_and_teleports() {
     // 覆盖正反移动与局部精度撤销。
-    let spec = SparseHeightSpec::new(
-        [-1024.0, -1040.0],
-        [1040.125, 1040.375],
-        0.125,
-        -80.0,
-        160.0,
-    )
-    .unwrap(); // 两轴不同且存在尾格，并实际支持64倍及七层配置。
+    let spec = tail_spec();
     for lods in [
         vec![lod(1.0, 1), lod(4.0, 8)],
         vec![lod(1.0, 1), lod(2.0, 64)],
@@ -34,37 +57,23 @@ fn cached_planning_matches_cold_during_turns_edges_and_teleports() {
     ] {
         // 同倍率薄层和大倍率跳级也保留管理带。
         let mut previous: Option<Arc<PlanCache>> = None; // 新配置从空缓存起步。
-        let mut successful = 0; // 防止因场景不支持倍率而只测试到错误分支。
+        let outside = Vec2::splat(10000.0);
         let centers = (0..24)
             .chain((0..24).rev())
             .map(|i| Vec2::new(i as f32 * 0.125, (i % 5) as f32 * 0.03125))
-            .chain([
-                Vec2::from_array(spec.world_min),
-                Vec2::from_array(spec.world_max),
-                Vec2::new(spec.world_max[0], spec.world_min[1]),
-                Vec2::new(spec.world_min[0], spec.world_max[1]),
-                Vec2::splat(10000.0),
-                Vec2::ZERO,
-            ]); // 小步、掉头、图角、图外及传送返回。
+            .chain(corners(&spec))
+            .chain([outside, Vec2::ZERO]); // 小步、掉头、图角、图外及传送返回。
         for center in centers {
             // 每次使用刚完成的快照，检查真实跨代链。
-            let actual = plan_cached(&spec, &lods, center, previous.as_deref()); // 缓存优化路径。
-            let expected = plan(&spec, &lods, center); // 第一阶段冷算法权威结果。
-            match (actual, expected) {
-                // 合法预算错误也要求一致。
-                (Ok((actual, cache)), Ok(expected)) => {
-                    assert_same(&actual, &expected);
-                    previous = Some(cache);
-                    successful += 1;
-                } // 只有成功结果可成为下一轮基线。
-                (Err(actual), Err(expected)) => assert_eq!(actual, expected), // 坏配置不污染旧缓存。
-                (actual, expected) => panic!(
-                    "冷/热结果不一致，位置{center:?}: hot_ok={}, cold={expected:?}",
-                    actual.is_ok()
-                ), // 明确失败场景。
-            } // 不扩大覆盖或偷偷降精度。
+            let (actual, cache) = plan_cached(&spec, &lods, center, previous.as_ref()).unwrap();
+            assert_same(&actual, &plan(&spec, &lods, center).unwrap());
+            if center == outside {
+                assert!(actual.chunks.is_empty() && actual.supported_rows.is_none());
+            } else {
+                assert_covered(&actual, center);
+            }
+            previous = Some(cache);
         } // 离开精细区后必须能够回收旧细格。
-        assert!(successful >= 48, "配置{lods:?}未真正覆盖连续成功规划"); // 连续移动/掉头必须实际成功，不能把拒绝当等价。
     } // 每种配置独立生命周期。
 } // 不依赖线程池或物理世界。
 
@@ -78,18 +87,19 @@ fn cached_planning_invalidates_identity_and_preserves_errors() {
         vec![lod(3.0, 1), lod(9.0, 8)],
         vec![lod(2.0, 2), lod(8.0, 8)],
         vec![lod(2.0, 1), lod(4.0, 4), lod(8.0, 8)],
+    ] {
+        let (actual, _) = plan_cached(&spec, &changed, Vec2::ZERO, Some(&old)).unwrap();
+        assert_covered(&actual, Vec2::ZERO);
+        assert_same(&actual, &plan(&spec, &changed, Vec2::ZERO).unwrap());
+    }
+    for changed in [
         vec![],
         vec![lod(f32::NAN, 1)],
         vec![lod(8.0, 1), lod(2.0, 4)],
         vec![lod(1000.0, 1)],
     ] {
-        // 增层、改距离倍率及错误预算。
-        let actual = plan_cached(&spec, &changed, Vec2::ZERO, Some(&old)).map(|(plan, _)| plan); // 不替换有效基线。
-        let expected = plan(&spec, &changed, Vec2::ZERO); // 冷配置验证。
-        assert_eq!(actual, expected); // 包括错误文本。
-        if let (Ok(actual), Ok(expected)) = (actual, expected) {
-            assert_same(&actual, &expected);
-        } // 深比较。
+        let error = plan_cached(&spec, &changed, Vec2::ZERO, Some(&old)).unwrap_err();
+        assert_eq!(error, plan(&spec, &changed, Vec2::ZERO).unwrap_err());
     } // 失败后原缓存仍应可复用。
     for changed in [
         SparseHeightSpec::new([-512.0; 2], [512.0; 2], 0.25, -80.0, 160.0).unwrap(),
@@ -102,8 +112,8 @@ fn cached_planning_invalidates_identity_and_preserves_errors() {
     let (actual, _) = plan_cached(&spec, &lods, Vec2::ZERO, Some(&old)).unwrap(); // 错误候选没有修改旧快照。
     assert_same(&actual, &plan(&spec, &lods, Vec2::ZERO).unwrap()); // 完整回到基线。
     assert_eq!(
-        plan_cached(&spec, &lods, Vec2::splat(f32::NAN), Some(&old)).err(),
-        plan(&spec, &lods, Vec2::splat(f32::NAN)).err()
+        plan_cached(&spec, &lods, Vec2::splat(f32::NAN), Some(&old)).unwrap_err(),
+        plan(&spec, &lods, Vec2::splat(f32::NAN)).unwrap_err()
     ); // 非有限中心在命中缓存前拒绝。
 } // 运行时场景/根身份另在布局入口测试。
 
@@ -114,10 +124,10 @@ fn cached_planning_reuses_groups_and_same_position_plan() {
     let lods = [lod(4.0, 1), lod(32.0, 4)]; // 稳定内外区域和真实过渡。
     let (initial, cache) = plan_cached(&spec, &lods, Vec2::ZERO, None).unwrap(); // 完整采用基线。
     take_cache_counts(); // 计数不包含首载。
-    let (same, _) = plan_cached(&spec, &lods, Vec2::ZERO, Some(&cache)).unwrap(); // 高度修订不改变这些纯规划输入。
+    let (same, retained) = plan_cached(&spec, &lods, Vec2::ZERO, Some(&cache)).unwrap();
     let counts = take_cache_counts(); // 重建、复用、整计划次数。
-    assert_eq!(counts[0], 0); // 不重建任何径向组。
-    assert!(counts[1] > 0 && counts[2] == 1); // 全Plan真实短路，不只是恰好相等。
+    assert_eq!(counts, [0, 0, 1]); // 高度修订不需要逐组查询或重建索引。
+    assert!(Arc::ptr_eq(&cache, &retained));
     for (key, chunk) in &same.chunks {
         assert!(Arc::ptr_eq(
             chunk.cells.as_ref().unwrap(),

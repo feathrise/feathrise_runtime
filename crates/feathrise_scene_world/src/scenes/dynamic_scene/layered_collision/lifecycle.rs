@@ -27,9 +27,33 @@ pub(super) fn reject_input(
     error: String,
 ) {
     // 尚未建立需求时，错误不属于上一个有效候选票据。
+    cancel_pending(state);
     fail(state, feedback, status, error); // 同样向界面报告并保留上一地面。
-    state.failed_ticket = None; // 恢复原有效配置后允许继续旧任务或复用旧版，不要求玩家移动才能解锁。
+    state.failed_ticket = None; // 恢复原有效配置后可重新准备或复用旧版，不要求玩家移动才能解锁。
 } // 调用方立即return，不会为无效输入派发任务。
+
+/// 未通过来源检查的帧只撤销候选。CPU 任务与在途 IO 保留原槽，完整地面继续承托。
+pub(super) fn cancel_pending(state: &mut LayeredCollisionRuntime) {
+    // 同时撤销尚在等待退役槽的需求，重复缺源的帧不重复推进票据。
+    if state.desired.take().is_some() {
+        state.ticket = state.ticket.wrapping_add(1);
+        state.request_started = None;
+        state.failed_ticket = None;
+        let candidate = state.layout.take();
+        super::retirement::candidate(state, candidate);
+    }
+    reap_cancelled_task(state);
+}
+
+fn reap_cancelled_task(state: &mut LayeredCollisionRuntime) {
+    if !super::retirement::busy(state)
+        && let Some(result) = state.task.as_mut().and_then(check_ready)
+    {
+        state.task = None;
+        super::retirement::completion(state, result.completion);
+    }
+    super::retirement::poll(state);
+}
 
 pub(super) fn reset(commands: &mut Commands, state: &mut LayeredCollisionRuntime) {
     // 切换场景释放已采用集合，但保留仍在运行的CPU槽。
@@ -39,6 +63,7 @@ pub(super) fn reset(commands: &mut Commands, state: &mut LayeredCollisionRuntime
     super::retirement::candidate(state, candidate); // 与已采用布局各占一个固定槽。
     for (_, resident) in std::mem::take(&mut state.resident) {
         commands.entity(resident.entity).try_despawn();
+        state.retired.stamps.push(resident.stamp);
     } // 旧根可能已销毁。
     let task = state.task.take(); // 不丢弃执行中的计算句柄。
     let leases = std::mem::take(&mut state.leases); // 跨场景未完成IO仍占页槽，回收器只释放实际完成的旧请求。
@@ -87,30 +112,15 @@ pub(crate) fn reap_layered_collision(
 ) {
     // 非动态场景仍回收旧任务槽，避免下一次进图额外并发。
     super::retirement::poll(&mut state); // 离场后也推进固定后台释放槽。
-    if state.scene_id.is_none() && !super::retirement::busy(&state) {
-        if let Some(result) = state.task.as_mut().and_then(check_ready) {
-            // 唯一迟到完成值保留所有权。
-            state.task = None; // 任务真正结束才归还CPU槽。
-            super::retirement::completion(&mut state, result.completion); // 不以is_some隐式在主帧drop大型完成值。
-            super::retirement::poll(&mut state); // 后台立即释放，不要求重新进入场景。
-        } // 未完成仍留在单飞槽。
-    } // 非阻塞且不采用旧完成值。
     if state.scene_id.is_none() {
-        state.leases.retain(|_, lease| {
-            matches!(
-                server.load_state(lease.handle.id()),
-                bevy::asset::LoadState::NotLoaded | bevy::asset::LoadState::Loading
-            )
-        });
+        reap_cancelled_task(&mut state);
+        state.reap_unused_io(&server);
     } // 离场后仅保留真实未结束IO，GLB场景不累积旧页。
 } // 不必等待阻塞应用。
 
 #[cfg(test)] // 切换场景和GLB回退均不得遗留物理资格。
 mod tests {
-    use super::super::{
-        resources::{Lease, Resident, SourceStamp},
-        types::{ChunkKey, ChunkPlan},
-    }; // 构造小型旧集合。
+    use super::super::resources::{ChunkKey, ChunkPlan, Lease, Resident, SourceStamp};
     use super::*; // 正式清理系统。
     use feathrise_scene_content::{SceneId, sparse_height::SparseHeightTileKey}; // 跨场景旧IO身份。
 
@@ -147,7 +157,7 @@ mod tests {
             z: 0,
         }; // 一个旧叶块。
         let mut state = LayeredCollisionRuntime {
-            scene_id: Some(scene_id.clone()),
+            scene_id: Some(scene_id),
             ticket: 9,
             applied_layout: Some(std::sync::Arc::new(super::super::resources::Layout {
                 // 模拟真实旧缓存，验证reset不是只碰巧保留默认None。
@@ -173,16 +183,16 @@ mod tests {
                     key,
                     finer_edges: 0,
                 },
-                stamp: SourceStamp {
+                stamp: std::sync::Arc::new(SourceStamp {
                     sources: Vec::new(),
-                },
+                }),
             },
         ); // 无需真正烘焙形状。
+        let stamp = std::sync::Arc::downgrade(&state.resident[&key].stamp);
         state.leases.insert(
             SparseHeightTileKey { x: 0, z: 0 },
             Lease {
-                scene_id,
-                hash: "old".into(),
+                ticket: state.ticket,
                 handle: Handle::default(),
             },
         ); // 清理不伪装取消IO。
@@ -203,6 +213,12 @@ mod tests {
         assert!(state.applied_layout.is_none() && state.request_started.is_none()); // 切换场景同时撤销已采用布局缓存与旧票据延迟起点。
         assert_eq!(state.ticket, 10); // 迟到CPU结果失去发布权。
         assert_eq!(state.leases.len(), 1); // 真正IO完成后再归还槽位。
+        assert!(stamp.upgrade().is_some()); // 主帧撤销物理实体，逐页签名交同一退役槽。
+        let pool = bevy::tasks::TaskPoolBuilder::new().num_threads(1).build();
+        let mut state = app.world_mut().resource_mut::<LayeredCollisionRuntime>();
+        super::super::retirement::poll_on_pool(&mut state, &pool);
+        bevy::tasks::block_on(state.retire_task.take().unwrap());
+        assert!(stamp.upgrade().is_none()); // 仅测试线程等候真实后台析构。
         let region = app.world().resource::<TerrainCollisionRegion>(); // 下次活动门归还自己的约束。
         assert!(!region.enabled && region.supported_bounds.is_empty()); // 不用旧范围限制GLB角色。
         assert!(region.supported_polygon.is_empty()); // 不让下一场景误用旧几何裁边。

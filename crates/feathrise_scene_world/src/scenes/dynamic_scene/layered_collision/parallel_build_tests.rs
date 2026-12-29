@@ -1,7 +1,7 @@
 //! 有界并行构建与串行权威结果逐项对照；微基准仅测纯CPU，不代表游戏帧时。
 use super::super::{
     build,
-    resources::{Cooked, Layout},
+    resources::{Cooked, Layout, PageBatch},
 }; // 两种执行方式共用相同构造规则。
 use super::{blank_stamps, request}; // 复用正式规格与源身份夹具。
 use bevy::{
@@ -167,14 +167,13 @@ fn parallel_cook_matches_nonflat_shapes_and_keeps_atomic_errors() {
             layout,
             stamps,
             BTreeSet::new(),
-            sources.clone(),
-            BTreeMap::new(),
+            PageBatch { sources: sources.clone(), ..Default::default() },
             &pool,
             workers,
         ))
         .unwrap(); // 正式并行构造。
         assert_cooked_equal(&actual, &expected); // 逐物理顶点与三角面验证。
-        assert!(Arc::ptr_eq(&actual.sources[&key], &source)); // 返回仍保有原源快照身份。
+        assert!(Arc::ptr_eq(&actual.pages.sources[&key], &source)); // 返回仍保有原源快照身份。
         assert!(
             actual
                 .layout
@@ -193,8 +192,7 @@ fn parallel_cook_matches_nonflat_shapes_and_keeps_atomic_errors() {
             layout,
             BTreeMap::new(),
             reusable,
-            BTreeMap::new(),
-            BTreeMap::new(),
+            PageBatch::default(),
             &pool,
             workers,
         ))
@@ -208,8 +206,7 @@ fn parallel_cook_matches_nonflat_shapes_and_keeps_atomic_errors() {
             bad,
             BTreeMap::new(),
             BTreeSet::new(),
-            sources.clone(),
-            BTreeMap::new(),
+            PageBatch { sources: sources.clone(), ..Default::default() },
             &pool,
             workers,
         )); // 缺源身份使整批失败。
@@ -272,8 +269,7 @@ fn parallel_layout_and_cook_microbenchmark() {
                 layout,
                 stamps,
                 reusable,
-                BTreeMap::new(),
-                BTreeMap::new(),
+                PageBatch::default(),
                 &pool,
                 workers,
             ))

@@ -1,6 +1,6 @@
 //! 完整格径向LOD回归：面积、逐位共享边、固定过渡模板及预算，不以调试画线代替几何验收。
-use feathrise_scene_terrain::layered::build_chunk_grid;
-use super::planning::{MAX_CHUNKS, plan}; // 生产入口。
+use feathrise_scene_model::layered::MAX_CHUNKS;
+use feathrise_scene_terrain::layered::{build_chunk_grid, plan};
 use bevy::prelude::Vec2; // 玩家中心。
 use feathrise_scene_content::{SceneCollisionLod, sparse_height::SparseHeightSpec}; // 作者格。
 use std::collections::BTreeMap; // 真实网格边计数。

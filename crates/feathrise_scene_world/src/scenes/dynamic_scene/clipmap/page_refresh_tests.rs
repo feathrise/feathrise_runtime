@@ -228,6 +228,155 @@ fn native_asset_mutation_blocks_a_warming_page_set() {
 }
 
 #[test]
+fn scene_handle_swap_before_page_receipt_rejects_finished_encoding() {
+    check_late_scene_change(LateChange::BeforePages);
+}
+
+#[test]
+fn scene_handle_swap_before_gpu_receipt_rejects_warmed_pages() {
+    check_late_scene_change(LateChange::BeforeGpu);
+}
+
+#[test]
+fn active_scene_change_before_gpu_receipt_rejects_warmed_pages() {
+    check_late_scene_change(LateChange::ActiveScene);
+}
+
+enum LateChange {
+    BeforePages,
+    BeforeGpu,
+    ActiveScene,
+}
+
+fn check_late_scene_change(change: LateChange) {
+    let before_gpu = !matches!(change, LateChange::BeforePages);
+    let switch_scene = matches!(change, LateChange::ActiveScene);
+    let (mut app, _, _) = ready_pages_with_events(true);
+    let world = app.world_mut();
+    let previous = world
+        .resource::<SparseHeightPageRuntime>()
+        .resident_identity
+        .clone()
+        .unwrap();
+    let display = world.resource::<SparseClipmapRuntime>().display.unwrap();
+    let installed = |w: &World| {
+        w.get::<MeshMaterial3d<ClipmapHeightMaterial>>(display)
+            .unwrap()
+            .0
+            .id()
+    };
+    let previous_material = installed(world);
+    let scene = previous.scene_id.clone();
+    let original = world.resource::<SceneContentRegistry>().scenes[&scene]
+        .manifest
+        .clone();
+    let alternate = {
+        let mut assets = world.resource_mut::<Assets<SceneManifestAsset>>();
+        let mut other = assets.get(&original).unwrap().clone();
+        other.terrain.base_height += 1.;
+        assets.add(other)
+    };
+    // 两个总清单都先驻留，排空 Added。换柄时没有资产写入，只有接收点能看见变动。
+    app.update();
+    app.update();
+    sculpt(&mut app, 0);
+    let old_warmup = if before_gpu {
+        wait_for_pages(&mut app, |pages| pages.transaction.is_some());
+        app.update();
+        let pages = app.world().resource::<SparseHeightPageRuntime>();
+        let transaction = pages.transaction.as_ref().unwrap();
+        assert_eq!(transaction.observed_frames, 1); // 无 RenderApp 时下一帧即将采用。
+        Some(transaction.warmup_entity)
+    } else {
+        // 只等后台编码结束，不推进 Update，保留尚未登记图片的完整结果。
+        let task = app
+            .world()
+            .resource::<SparseHeightPageRuntime>()
+            .task
+            .as_ref()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !task.is_finished() {
+            assert!(Instant::now() < deadline, "等待页编码超时");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        None
+    };
+    let before = app.world().resource::<SceneTerrainDisplayLodStatus>().work;
+    let expected = alternate.id();
+    let swap = move |mut registry: ResMut<SceneContentRegistry>, mut active: ResMut<ActiveDynamicScene>| {
+        if switch_scene {
+            // 进入加载状态前先撤下活动图，旧运行时与注册表暂时不变。
+            active.scene_id = None;
+        } else {
+            registry.scenes.get_mut(&scene).unwrap().manifest = alternate.clone();
+        }
+    };
+    let swap = if before_gpu {
+        swap.after(drive_sparse_height_pages)
+            .before(drive_sparse_display_gpu_transaction)
+    } else {
+        swap.after(drive_sparse_clipmap)
+            .before(drive_sparse_height_pages)
+    };
+    app.add_systems(Update, swap.run_if(run_once));
+    app.update();
+    let world = app.world_mut();
+    let pages = world.resource::<SparseHeightPageRuntime>();
+    assert_eq!(pages.resident_identity.as_ref(), Some(&previous));
+    assert_eq!(installed(world), previous_material);
+    assert!(pages.candidate.is_none() && pages.prepared.is_none());
+    assert!(pages.authority_source().is_none());
+    let work = world.resource::<SceneTerrainDisplayLodStatus>().work;
+    assert_eq!(
+        work.page_uploads, before.page_uploads,
+        "分页入口须先拒收，不能靠 GPU 再撤回"
+    );
+    assert_eq!(work.display_adoptions, before.display_adoptions);
+
+    // 下一次高度校验前切回原清单。恢复后旧票不能复活，当前雕刻应重新预热并只采用一次。
+    if switch_scene {
+        let mut active = world.resource_mut::<ActiveDynamicScene>();
+        assert!(active.scene_id.is_none());
+        active.scene_id = Some(previous.scene_id.clone());
+    } else {
+        let mut registry = world.resource_mut::<SceneContentRegistry>();
+        let current = &mut registry
+            .scenes
+            .get_mut(&previous.scene_id)
+            .unwrap()
+            .manifest;
+        assert_eq!(current.id(), expected);
+        *current = original;
+    }
+    wait_for_pages(&mut app, |pages| {
+        pages
+            .transaction
+            .as_ref()
+            .is_some_and(|t| !t.candidate_discarded)
+    });
+    let pages = app.world().resource::<SparseHeightPageRuntime>();
+    let transaction = pages.transaction.as_ref().unwrap();
+    assert_ne!(Some(transaction.warmup_entity), old_warmup);
+    assert!(old_warmup.is_none_or(|entity| app.world().get_entity(entity).is_err()));
+    assert_eq!(transaction.observed_frames, 0);
+    let target = transaction.page_identity.clone();
+    assert_eq!(target.live_revision, Some(7));
+    wait_for_pages(&mut app, |pages| pages.resident_window_is_current());
+    let pages = app.world().resource::<SparseHeightPageRuntime>();
+    assert_eq!(pages.resident_identity.as_ref(), Some(&target));
+    assert_ne!(installed(app.world()), previous_material);
+    assert!(pages.authority_source().is_some());
+    assert_eq!(
+        app.world()
+            .resource::<SceneTerrainDisplayLodStatus>()
+            .work
+            .display_adoptions,
+        before.display_adoptions + 1
+    );
+}
+
+#[test]
 fn unprojected_camera_does_not_move_an_adopted_window_without_a_page_request() {
     let (mut app, camera, _) = ready_pages();
     let display = app

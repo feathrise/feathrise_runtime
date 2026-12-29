@@ -80,10 +80,10 @@ fn adopt_height(app: &mut App) {
 }
 
 fn streamed_collision_app() -> (App, SceneId, Entity) {
-    use super::super::{layered_collision, resources::DynamicSceneRuntimeStatus, volume_stream};
+    use super::super::{clipmap, layered_collision, resources::DynamicSceneRuntimeStatus, sparse_runtime, volume_stream};
     use bevy::asset::io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}};
     use feathrise_scene_content::{
-        SceneCollisionLodStatus, SceneContentHandles, SceneContentRegistry, SceneManifestAsset,
+        SceneCollisionLodStatus, SceneContentHandles, SceneContentRegistry, SceneManifestAsset, SceneTerrainDisplayLodStatus,
         SparseHeightManifest, SparseHeightSessionCrater, SparseHeightSpec, sparse_height_manifest_asset_path,
     };
     use feathrise_scene_core::{residency::TerrainCollisionRegion, state::ScenePhase};
@@ -109,6 +109,9 @@ fn streamed_collision_app() -> (App, SceneId, Entity) {
     .init_resource::<DynamicSceneRuntimeState>()
     .init_resource::<DynamicSceneRuntimeStatus>()
     .init_resource::<SparseHeightSessionCrater>()
+    .init_resource::<SceneTerrainDisplayLodStatus>()
+    .init_resource::<clipmap::SparseHeightPageRuntime>()
+    .init_resource::<sparse_runtime::SparseClipmapRuntime>()
     .init_resource::<SceneCollisionLodStatus>()
     .init_resource::<TerrainCollisionRegion>()
     .init_resource::<layered_collision::LayeredCollisionRuntime>()
@@ -116,11 +119,15 @@ fn streamed_collision_app() -> (App, SceneId, Entity) {
     .init_resource::<TerrainTopologyRuntime>()
     .init_resource::<StaticTerrainRaytracingSources>()
     .add_systems(Update, (
+        sparse_runtime::drive_sparse_clipmap,
         collect_terrain_topology.in_set(TerrainTopologySystems::Collect),
         layered_collision::drive_layered_collision.in_set(TerrainTopologySystems::Collision),
         publish_terrain_topology.in_set(TerrainTopologySystems::Publish),
     ).chain());
     feathrise_scene_terrain::install(&mut app);
+    // 用正式双清单及原生资产通知校验高度。移除显示任务，确保碰撞不依赖网格或 GPU。
+    app.world_mut().remove_resource::<feathrise_scene_model::pages::HeightPageJobs>().unwrap();
+    sparse_runtime::install_manifest_events(&mut app);
     volume_stream::install(&mut app);
     crate::shared::placement_data::terrain_topology_test_support::install_stream_collision(&mut app);
     // 仅为体积任务提供小型读入结果。跨出 8 米窗口后返回空网格，上传、两种碰撞和撤销走原系统。
@@ -212,6 +219,15 @@ fn volume_stream_layered_collision_handoff_survives_cancellation_and_removal() {
     let busy = |w: &World| w.resource::<LayeredCollisionRuntime>().background_busy(w.resource());
     let fields = |w: &World, root| Arc::downgrade(&w.get::<crate::VolumeSurfaceFields>(root).unwrap().0);
     wait(&mut app, |w| !busy(w));
+    // 只读已加载的句柄，确认首份承托来自当前根的受检高度，且尚无显示计划。
+    let world = app.world();
+    let runtime = world.resource::<DynamicSceneRuntimeState>();
+    let path = runtime.sparse_height_path.as_deref().unwrap();
+    let height = world.resource::<AssetServer>()
+        .get_handle::<feathrise_scene_content::SparseHeightManifestAsset>(path.to_owned()).unwrap();
+    let source = world.resource::<super::super::sparse_runtime::SparseClipmapRuntime>();
+    assert!(source.validated_height(&id, runtime.root.unwrap(), path, height.id()));
+    assert!(source.desired.is_none() && source.applied.is_none());
     let revision = app.world().resource::<TerrainCollisionRegion>().revision;
     let record = serde_json::from_value(serde_json::json!({
         "id":"volume", "asset_path":"scenes/volume/volume_sculpt/v-test.glb",

@@ -110,6 +110,18 @@ match app.run() {
 
 运行时插件复用宿主已安装的 Avian 物理和 Hanabi 粒子插件，需要时安装 SDK 的默认组合。自定义物理组合用于场景热重载时，应保留对 `ColliderCachePlugin` 的禁用，避免用旧碰撞形状替代重新加载的模型。此入口的主窗口呈现模式由宿主管理。编辑器管理的预览进程继续使用 `run(project, plugin)`，由它处理启动参数和窗口交接。
 
+#### 直接接入地形子库
+
+使用当前源码的 `GameScenePlugin` 会装配地形规划、分页和体积流送。只需在工具里检查保存配置时，可直接调用 `feathrise_scene::validate_layered_collision_settings`，无需创建 Bevy 应用。原来从 `feathrise_scene_world` 导入该函数的代码请改用上述入口，或直接使用 [`feathrise_scene_terrain::layered::validate_layered_collision_settings`](../crates/feathrise_scene_terrain/src/layered/planning.rs)。完整规划可能随地形规模增长，请在保存任务中执行。
+
+如果宿主自行装配底层任务，可调用 [`feathrise_scene_terrain::install`](../crates/feathrise_scene_terrain/src/lib.rs)。要替换个别回调时，可从下表的默认值开始，保留其余实现。
+
+| 任务类型 | `feathrise_scene_terrain` 中的默认值 | 自行构造时新增的字段 |
+| --- | --- | --- |
+| `LayeredChunkJobs` | `layered::CHUNK_JOBS` | `prepare` |
+| `HeightPageJobs` | `pages::HEIGHT_PAGE_JOBS` | `authored`、`refresh`、`needs_pages` |
+| `VolumeJobs` | `volume::VOLUME_JOBS` | `focus`、`demand` |
+
 #### 独立接入角色动画
 
 使用包含 `feathrise_character` 的 SDK 源码时，独立角色预览工具可以直接依赖角色库，无需装配 `ProjectRuntimePlugin` 或地图插件。工具的 `Cargo.toml` 沿用上文的本地补丁配置，并声明以下依赖。

@@ -14,28 +14,59 @@ fn lod(distance: f32, multiplier: u32) -> SceneCollisionLod {
     } // 保持正式校验。
 } // 无测试旁路。
 
+// 两轴的单元数都是奇数，实际支持至128倍。只扩展规格，仍只枚举半径内的小窗口。
+fn tail_spec() -> SparseHeightSpec {
+    SparseHeightSpec::new(
+        [-1024.0, -1040.0],
+        [1040.125, 1040.375],
+        0.125,
+        -80.0,
+        160.0,
+    )
+    .unwrap()
+}
+
+fn corners(spec: &SparseHeightSpec) -> [Vec2; 4] {
+    let min = Vec2::from_array(spec.world_min);
+    let max = Vec2::from_array(spec.world_max);
+    [min, max, Vec2::new(min.x, max.y), Vec2::new(max.x, min.y)]
+}
+
+fn assert_same(actual: &Plan, expected: &Plan) {
+    assert_eq!(actual, expected); // 比较块键、摘要与行覆盖，再逐格比较真实单元和接缝。
+    for (key, chunk) in &actual.chunks {
+        assert_eq!(
+            chunk.cells, expected.chunks[key].cells,
+            "块{key:?}单元或接缝不同"
+        );
+    }
+}
+
+fn assert_covered(actual: &Plan, center: Vec2) {
+    assert!(!actual.chunks.is_empty(), "图内 {center:?} 应有碰撞块");
+    assert!(
+        actual.supported_rows.as_ref().unwrap().contains(center),
+        "未覆盖请求中心 {center:?}"
+    );
+}
+
 fn assert_reference(spec: &SparseHeightSpec, lods: &[SceneCollisionLod], center: Vec2) {
-    // 每个真实输入分别跑两种查找。
-    let indexed = plan_indexed(spec, lods, center, true); // 正式索引路径。
-    let reference = plan_indexed(spec, lods, center, false); // 原BTreeSet邻接查询。
-    assert_eq!(
-        indexed, reference,
-        "中心 {center:?} 的块身份、签名及实际覆盖不同"
-    ); // 包括错误与预算结果。
-    if let (Ok(indexed), Ok(reference)) = (indexed, reference) {
-        // 不能仅以摘要相同代替数据审计。
-        for (key, actual) in &indexed.chunks {
-            // 每个确定顺序的块。
-            let expected = &reference.chunks[key]; // 已核对键集合。
-            assert_eq!(actual.cells, expected.cells, "块 {key:?} 的单元/接缝不同"); // 深比较完整格及finer_edges。
-        } // 不改变几何模板。
-    } // 超预算仍同样拒绝。
-} // 不测游戏帧时。
+    // 合法输入必须真正命中场景，不能把两个规划器都拒绝配置当作等价。
+    let actual = plan(spec, lods, center).unwrap();
+    assert_covered(&actual, center);
+    assert_same(&actual, &plan_indexed(spec, lods, center, false).unwrap());
+}
+
+fn assert_rejected(spec: &SparseHeightSpec, lods: &[SceneCollisionLod], center: Vec2) {
+    let error = plan(spec, lods, center).unwrap_err();
+    assert_eq!(error, plan_reference(spec, lods, center).unwrap_err());
+    assert_eq!(error, plan_indexed(spec, lods, center, false).unwrap_err());
+}
 
 #[test] // 多相位连续移动、掉头和倍率跳级。
 fn indexed_planning_matches_tree_lookup_during_movement() {
     // 所有量均限制在小型回归窗口。
-    let spec = SparseHeightSpec::new([-128.0; 2], [128.0; 2], 0.125, -128.0, 256.0).unwrap(); // 固定作者坐标。
+    let spec = tail_spec();
     let configurations = [
         // 含同倍率薄带和六层。
         vec![lod(2.0, 1)],                                     // 单层无过渡。
@@ -61,22 +92,19 @@ fn indexed_planning_matches_tree_lookup_during_movement() {
 
 #[test] // 图边尾格、图外与非法输入都使用同一合同。
 fn indexed_planning_matches_clipped_edges_and_budget_failures() {
-    // 窄场景不能因索引生成图外地面。
-    let spec = SparseHeightSpec::new([-13.0, -7.0], [58.3, 69.7], 0.125, -128.0, 256.0).unwrap(); // 合法尺寸至少64米，仍保留非整倍数尾边。
-    for center in [
-        Vec2::new(-13.0, -7.0),
-        Vec2::new(58.3, 69.7),
-        Vec2::new(58.29, -6.99),
-        Vec2::new(-12.99, 69.69),
-        Vec2::splat(9000.0),
-    ] {
-        // 四角及无覆盖。
-        assert_reference(&spec, &[lod(1.0, 1), lod(9.0, 16)], center); // 按真实尾边裁切。
-    } // 索引不扩大边界。
-    assert_reference(&spec, &[], Vec2::ZERO); // 无层失败一致。
-    assert_reference(&spec, &[lod(1.0, 3)], Vec2::ZERO); // 非二次幂失败一致。
+    // 两轴非整倍格距，长轴九页支持16倍。四角取真实端点，不能沿用缩小夹具的旧坐标。
+    let spec = SparseHeightSpec::new([-13.0, -7.0], [258.3, 69.7], 0.125, -128.0, 256.0).unwrap();
+    let lods = [lod(1.0, 1), lod(9.0, 16)];
+    for center in corners(&spec) {
+        assert_reference(&spec, &lods, center);
+    }
+    let outside = Vec2::splat(9000.0);
+    let empty = plan(&spec, &lods, outside).unwrap();
+    assert!(empty.chunks.is_empty() && empty.supported_rows.is_none());
+    assert_same(&empty, &plan_indexed(&spec, &lods, outside, false).unwrap());
+    assert_same(&empty, &plan_reference(&spec, &lods, outside).unwrap());
     let large = SparseHeightSpec::new([-4096.0; 2], [4096.0; 2], 0.125, -128.0, 256.0).unwrap(); // 只分配规格。
-    assert_reference(&large, &[lod(1000.0, 1)], Vec2::ZERO); // 枚举前硬预算一致。
+    assert_rejected(&large, &[lod(1000.0, 1)], Vec2::ZERO); // 枚举前硬预算一致。
 } // 不削减预算规避错误。
 
 #[test] // 按精度range必须与原全树filter同一序列。

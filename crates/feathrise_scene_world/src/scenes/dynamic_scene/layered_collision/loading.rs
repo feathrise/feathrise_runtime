@@ -1,16 +1,134 @@
-//! 布局就绪后的局部源页租约、复用身份与后台烘焙派发。
+//! 源页按窗口与稀疏索引的交集增量接收，采样签名和形状只在后台构造。
 use super::super::resources::DynamicSceneRuntimeStatus;
-use super::{build, driver::LayeredAssets, lifecycle::fail, resources::*}; // 不复制规划或采样逻辑。
-use bevy::{asset::LoadState, tasks::AsyncComputeTaskPool}; // 有界异步IO和CPU构造。
+use super::{build, driver::LayeredAssets, lifecycle::fail, resources::*};
+use bevy::{asset::LoadState, tasks::AsyncComputeTaskPool};
 use feathrise_scene_content::sparse_height::{
-    SparseHeightLiveOverride, SparseHeightSessionCrater,
-}; // 内容寻址源页。
-use feathrise_scene_content::{SceneCollisionLodStatus, SparseHeightManifest}; // 完整来源与诊断。
+    SparseHeightLiveOverride, SparseHeightSessionCrater, SparseHeightTileKey,
+};
+use feathrise_scene_content::{SceneCollisionLodStatus, SparseHeightManifest};
+use feathrise_scene_model::layered::MAX_CHUNKS;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Bound::{Excluded, Unbounded},
     sync::Arc,
-}; // 只浅克隆大型不可变源。 // 错误回显。
-const MAX_LOADING_PAGES: usize = 4; // 本域同时请求的未完成源页上限，避免一次向AssetServer突发512个任务。
+};
+
+const MAX_LOADING_PAGES: usize = 4;
+
+// 仅轮询在途句柄。过期请求占用原槽直到 IO 真正结束，不能用另一地形的同内容页顶替。
+fn receive(
+    state: &mut LayeredCollisionRuntime,
+    assets: &LayeredAssets,
+    manifest: &SparseHeightManifest,
+) -> Result<(), String> {
+    let mut result = Ok(());
+    state.leases.retain(|&key, lease| {
+        let status = assets.server.load_state(lease.handle.id());
+        if matches!(status, LoadState::NotLoaded | LoadState::Loading) {
+            return true;
+        }
+        if lease.ticket != state.ticket {
+            return false;
+        }
+        if matches!(status, LoadState::Failed(_)) {
+            result = Err(format!("碰撞源页({}, {})加载失败", key.x, key.z));
+            return false;
+        }
+        let Some(asset) = assets.tiles.get(&lease.handle) else {
+            return true; // 完整资产进入主世界后才能释放槽。
+        };
+        let checked = manifest
+            .tile_ref(key)
+            .ok_or_else(|| "碰撞源页不在当前清单".to_string())
+            .and_then(|reference| asset.validate_against(manifest, reference));
+        if let Err(error) = checked {
+            result = Err(error);
+        } else {
+            state.pages.sources.insert(key, asset.tile.clone());
+            state
+                .pages
+                .ready
+                .insert(key, (lease.handle.clone(), asset.sha256.clone()));
+        }
+        false
+    });
+    result
+}
+
+// 稀疏清单、浅坑和窗口页都按同一个世界键排序。交替跳过空区间，空白图不扫描整套依赖。
+fn next_source(
+    needed: &BTreeSet<SparseHeightTileKey>,
+    after: Option<SparseHeightTileKey>,
+    manifest: &SparseHeightManifest,
+    craters: Option<&SparseHeightSessionCrater>,
+) -> Option<SparseHeightTileKey> {
+    let start = *needed
+        .range((after.map_or(Unbounded, Excluded), Unbounded))
+        .next()?;
+    let index = manifest.tiles.partition_point(|page| page.key < start);
+    let formal = manifest.tiles.get(index).map(|page| page.key);
+    let crater = craters.and_then(|session| session.tiles().range(start..).next().map(|(&k, _)| k));
+    formal.into_iter().chain(crater).min()
+}
+
+fn gather(
+    state: &mut LayeredCollisionRuntime,
+    assets: &LayeredAssets,
+    manifest: &SparseHeightManifest,
+    live: Option<&SparseHeightLiveOverride>,
+    craters: Option<&SparseHeightSessionCrater>,
+) -> bool {
+    let needed = &state.layout.as_ref().expect("布局存在").tiles;
+    let pages = &mut state.pages;
+    // 每帧最多推进一轮管理块同量级的索引操作，游标跨帧继续，不限制源页总数。
+    for _ in 0..MAX_CHUNKS {
+        let Some(key) = next_source(needed, pages.after, manifest, craters) else {
+            return state
+                .leases
+                .values()
+                .all(|lease| lease.ticket != state.ticket);
+        };
+        if needed.contains(&key) {
+            if let Some(reference) = manifest
+                .tile_ref(key)
+                .filter(|_| live.is_none_or(|l| l.tile(key).is_none()))
+            {
+                let cached = state.applied_pages.ready.get(&key).and_then(|(handle, _)| {
+                    let asset = assets.tiles.get(handle)?;
+                    // 场景、地形、页坐标、摘要和有限尾页形状必须全部匹配。
+                    asset.validate_against(manifest, reference).ok()?;
+                    Some((handle, asset))
+                });
+                if let Some((handle, asset)) = cached {
+                    pages.sources.insert(key, asset.tile.clone());
+                    pages
+                        .ready
+                        .insert(key, (handle.clone(), reference.sha256.clone()));
+                } else {
+                    if state.leases.len() >= MAX_LOADING_PAGES || state.leases.contains_key(&key) {
+                        return false; // 旧票据的同键页还在途，游标停在上一个已处理键。
+                    }
+                    let handle = assets
+                        .server
+                        .load(manifest.tile_asset_path(key, &reference.sha256));
+                    state.leases.insert(
+                        key,
+                        Lease {
+                            ticket: state.ticket,
+                            handle,
+                        },
+                    );
+                }
+            }
+            if let Some(stamps) = craters.and_then(|c| c.tiles().get(&key)) {
+                pages.craters.insert(key, stamps.clone());
+            }
+        }
+        pages.after = Some(key);
+    }
+    false
+}
+
 pub(super) fn load_and_cook(
     jobs: ChunkJobs,
     assets: &LayeredAssets,
@@ -22,162 +140,145 @@ pub(super) fn load_and_cook(
     feedback: &mut SceneCollisionLodStatus,
     status: &mut DynamicSceneRuntimeStatus,
 ) {
-    // 不改变全局请求身份。
     if super::retirement::busy(state) {
         return;
-    } // 独立入口也遵守退役背压，禁止旧缓存未释放就启动下一轮烘焙。
-    let scene_id = desired.scene_id.clone(); // 同一请求的来源ID。
-    let ticket = state.ticket; // 当前唯一票据。
-    let needed = state.layout.as_ref().expect("布局存在").tiles.clone(); // 最多512个小键。
-    state.leases.retain(|key, lease| {
-        needed.contains(key)
-            || matches!(
-                assets.server.load_state(lease.handle.id()),
-                LoadState::NotLoaded | LoadState::Loading
-            )
-    }); // 换需求时未完成IO仍占槽，完成后才释放无关租约。
-    let mut loading = state
-        .leases
-        .values()
-        .filter(|lease| {
-            matches!(
-                assets.server.load_state(lease.handle.id()),
-                LoadState::NotLoaded | LoadState::Loading
-            )
-        })
-        .count(); // 上一需求仍在加载的页也计入背压。
-    let mut sources = BTreeMap::new(); // 全部源只克隆Arc。
-    let mut ready = true; // 请求所有有界页后统一等待，避免逐页串行IO。
-    for key in &needed {
-        // 不扫描整个场景索引。
-        if let Some(tile) = live.and_then(|live| live.tile(*key)) {
-            sources.insert(*key, Arc::clone(tile));
-            continue;
-        } // 显式平地覆盖优先。
-        let Some(reference) = manifest.tile_ref(*key) else {
-            continue;
-        }; // 清单缺席才是真正的隐式平地。
-        if state
-            .leases
-            .get(key)
-            .is_none_or(|lease| lease.scene_id != scene_id || lease.hash != reference.sha256)
-        {
-            if state.leases.get(key).is_some_and(|lease| {
-                matches!(
-                    assets.server.load_state(lease.handle.id()),
-                    LoadState::NotLoaded | LoadState::Loading
-                )
-            }) {
-                ready = false;
-                continue;
-            } // 同键旧内容或旧场景加载实际结束后才换租约，不能伪装取消释放槽位。
-            if loading >= MAX_LOADING_PAGES {
-                ready = false;
-                continue;
-            } // 等待已请求源页，不阻塞主线程或暗中使用平地。
-            state.leases.insert(
-                *key,
-                Lease {
-                    scene_id: scene_id.clone(), // 页坐标跨场景不构成相同资产身份。
-                    hash: reference.sha256.clone(),
-                    handle: assets.server.load(manifest.tile_asset_path(*key, &reference.sha256)),
-                },
-            );
-            loading += 1; // 同帧剩余请求共享四个IO槽；实际缓存命中下帧归还额度。
-        } // 内容寻址强句柄。
-        let lease = state.leases.get(key).expect("页租约已建立"); // 同一循环不会移除。
-        if matches!(
-            assets.server.load_state(lease.handle.id()),
-            LoadState::Failed(_)
-        ) {
-            fail(
-                state,
-                feedback,
-                status,
-                format!("碰撞源页({}, {})加载失败", key.x, key.z),
-            );
-            return;
-        } // 非平地失败不回退零高度。
-        if let Some(asset) = assets.tiles.get(&lease.handle) {
-            // 只接纳已校验且完整的块。
-            if let Err(error) = asset.validate_against(manifest, reference) {
-                fail(state, feedback, status, error);
-                return;
-            } // 摘要和场景均验证。
-            sources.insert(*key, Arc::clone(&asset.tile)); // 与资产世界共享高度数组。
-        } else {
-            ready = false;
-        } // 后续页仍继续提出需求。
-    } // 批次未齐不启动cooking。
-    if !ready {
+    }
+    if let Err(error) = receive(state, assets, manifest) {
+        // 末页失败也必须归还已收齐的页面。仍在途的句柄留在原槽，失败票据不重派。
+        let candidate = state.layout.take();
+        super::retirement::candidate(state, candidate);
+        fail(state, feedback, status, error);
         return;
-    } // 主循环照常运行。
-    let crater_tiles = craters.map_or_else(BTreeMap::new, |session| {
-        needed
-            .iter()
-            .filter_map(|key| {
-                session
-                    .tiles()
-                    .get(key)
-                    .map(|tile| (*key, Arc::clone(tile)))
-            })
-            .collect()
-    }); // 只冻结本窗口破坏。
-    let layout = state.layout.take().expect("完整候选布局"); // 唯一所有权交后台，不深拷贝几何。
-    let mut stamps = BTreeMap::new(); // 每块独立内容身份。
-    let mut reusable = BTreeSet::new(); // 保留未变化形状。
-    for (key, chunk) in &layout.chunks {
-        // 最多512个块，页集合局部有界。
-        let stamp = SourceStamp {
-            sources: chunk
-                .tiles
-                .iter()
-                .map(|tile_key| {
-                    // 正式摘要和覆盖身份共同决定高度。
-                    let live_ptr = live
-                        .and_then(|live| live.tile(*tile_key))
-                        .map_or(0, |tile| Arc::as_ptr(tile) as usize); // 实时块替换必换身份。
-                    let crater_ptr = crater_tiles
-                        .get(tile_key)
-                        .map_or(0, |tile| Arc::as_ptr(tile) as usize); // 只重建实际变化坑块。
-                    let hash = if live_ptr == 0 {
-                        manifest
-                            .tile_ref(*tile_key)
-                            .map_or_else(String::new, |reference| reference.sha256.clone())
-                    } else {
-                        String::new()
-                    }; // 草稿遮盖正式页时保存不导致重复重建。
-                    (*tile_key, hash, live_ptr, crater_ptr) // 不依赖全局修订导致全图烘焙。
-                })
-                .collect(),
-        }; // 源集合完整。
-        if state
-            .resident
-            .get(key)
-            .is_some_and(|old| old.plan == chunk.plan && old.stamp == stamp)
-        {
-            reusable.insert(*key);
-        } // 邻接变化必须重建接缝。
-        stamps.insert(*key, stamp); // 构造任务持有完整签名。
-    } // 内部源循环不采样格点。
+    }
+    if !gather(state, assets, manifest, live, craters) {
+        return;
+    }
+
+    let ticket = state.ticket;
+    let layout = state.layout.take().expect("完整候选布局");
+    let mut pages = std::mem::take(&mut state.pages);
+    let live = live.cloned(); // 持久索引只克隆根，实际覆盖页在后台读取。
+    let previous: BTreeMap<_, _> = layout
+        .chunks
+        .iter()
+        .filter_map(|(&key, chunk)| {
+            let old = state.resident.get(&key)?;
+            (old.plan == chunk.plan).then(|| (key, old.stamp.clone()))
+        })
+        .collect();
+
     state.task = Some(AsyncComputeTaskPool::get().spawn(async move {
-        TaskResult {
+        let complete = |result| TaskResult {
             ticket,
-            request: Arc::clone(&desired), // 形状完成值与布局阶段沿用同一完整需求身份。
-            completion: Completion::Cooked(
-                build::cook_parallel(
-                    jobs,
-                    Arc::clone(&desired), // 所有worker共享同一冻结请求身份。
-                    layout,
-                    stamps,
-                    reusable,
-                    sources,
-                    crater_tiles,
-                    AsyncComputeTaskPool::get(), // 复用既有CPU池，不额外建立线程。
-                    super::parallel::MAX_WORKERS, // 与布局阶段共用并行上限。
-                )
-                .await,
-            ), // await只发生在后台，完整形状集合统一交付。
+            request: desired.clone(),
+            completion: Completion::Cooked(result),
+        };
+        if let Some(live) = live {
+            for &key in &layout.tiles {
+                if let Some(tile) = live.tile(key) {
+                    // 增量拿到的正式页不能和晚到的实时覆盖混作同一来源。坏尾页保留原物理地面。
+                    if tile.key != key || desired.spec.tile_shape(key) != Some(tile.shape) {
+                        return complete(Err("碰撞实时高度页的键或形状与当前地形不一致".into()));
+                    }
+                    if pages.ready.contains_key(&key) {
+                        return complete(Err("碰撞实时覆盖在源页准备期间已变化".into()));
+                    }
+                    pages.sources.insert(key, tile.clone());
+                }
+            }
         }
-    })); // 高度采样和Avian结构全部后台完成。
-} // 完整源到齐后仅派发一个CPU任务。
+        let mut stamps = BTreeMap::new();
+        let mut reusable = BTreeSet::new();
+        for (&key, chunk) in &layout.chunks {
+            // 同版拓扑已确定全部采样键。未出现的键都是隐式平地，无需创建空摘要。
+            let stamp = SourceStamp {
+                sources: chunk
+                    .tiles
+                    .iter()
+                    .filter_map(|k| {
+                        let crater = pages.craters.get(k).map_or(0, |p| Arc::as_ptr(p) as usize);
+                        let (hash, live) = if let Some((_, hash)) = pages.ready.get(k) {
+                            (hash.clone(), 0)
+                        } else if let Some(tile) = pages.sources.get(k) {
+                            (String::new(), Arc::as_ptr(tile) as usize)
+                        } else if crater != 0 {
+                            (String::new(), 0)
+                        } else {
+                            return None;
+                        };
+                        Some((*k, hash, live, crater))
+                    })
+                    .collect(),
+            };
+            if previous.get(&key).is_some_and(|old| **old == stamp) {
+                reusable.insert(key);
+            } else {
+                stamps.insert(key, stamp);
+            }
+        }
+        let cooked = build::cook_parallel(
+            jobs,
+            desired.clone(),
+            layout,
+            stamps,
+            reusable,
+            pages,
+            AsyncComputeTaskPool::get(),
+            super::parallel::MAX_WORKERS,
+        )
+        .await;
+        complete(cooked)
+    }));
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_cursor_skips_gaps_and_continues_beyond_one_metadata_batch() {
+    use feathrise_scene_content::{SceneId, SparseHeightSpec, SparseHeightTileRef};
+
+    let key = |n: u32| SparseHeightTileKey {
+        x: n / 32,
+        z: n % 32,
+    };
+    let spec = SparseHeightSpec::new([0.; 2], [2048., 1024.], 0.125, -8., 16.).unwrap();
+    let mut manifest =
+        SparseHeightManifest::empty(SceneId::parse("MAP-cursor").unwrap(), spec).unwrap();
+    let needed = (0..1800)
+        .filter(|x| x % 3 != 1)
+        .map(key)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(next_source(&needed, None, &manifest, None), None);
+    manifest.tiles = (0..1800)
+        .step_by(2)
+        .map(|x| SparseHeightTileRef {
+            key: key(x),
+            sha256: "a".repeat(64),
+        })
+        .collect();
+    manifest.validate().unwrap();
+    let mut after = None;
+    let mut found = Vec::new();
+    for _ in 0..MAX_CHUNKS {
+        let page = next_source(&needed, after, &manifest, None).unwrap();
+        if needed.contains(&page) {
+            found.push(page);
+        }
+        after = Some(page);
+    }
+    assert!(next_source(&needed, after, &manifest, None).is_some());
+    while let Some(page) = next_source(&needed, after, &manifest, None) {
+        if needed.contains(&page) {
+            found.push(page);
+        }
+        assert!(Some(page) > after);
+        after = Some(page);
+    }
+    let expected: Vec<_> = manifest
+        .tiles
+        .iter()
+        .map(|page| page.key)
+        .filter(|key| needed.contains(key))
+        .collect();
+    assert!(expected.len() > MAX_CHUNKS);
+    assert_eq!(found, expected);
+}

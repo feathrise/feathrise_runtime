@@ -1,11 +1,19 @@
 //! 分层碰撞按完整管理块交接，不在采样或三角化内逐格调用外部服务。
-use bevy::prelude::{Resource, Vec3};
-use feathrise_scene_content::{SceneTerrainCutout, SparseHeightSpec};
+mod plan;
+
+use bevy::prelude::{Resource, Vec2, Vec3};
+use feathrise_scene_content::{SceneCollisionLod, SceneTerrainCutout, SparseHeightSpec};
 use feathrise_scene_content::sparse_height::{SparseCraterTiles, SparseHeightTile, SparseHeightTileKey};
+pub use feathrise_scene_core::residency::TerrainSupportRows;
+pub use plan::*;
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 #[derive(Resource, Clone)]
 pub struct LayeredChunkJobs<Stitches, Shape> {
+    // 每个后台窗口只规划一次。调用方只传同场景、同根、同作者规格下完整采用的布局。
+    pub prepare: fn(
+        &SparseHeightSpec, &[SceneCollisionLod], Vec2, &[SceneTerrainCutout], &Stitches, Option<&Layout>,
+    ) -> Result<LayoutPreparation, String>,
     pub layout: fn(&SparseHeightSpec, ChunkPlan, &[SceneTerrainCutout], &Stitches)
         -> Result<Option<Arc<LayoutChunk>>, String>,
     pub cook: fn(&SparseHeightSpec, &LayoutChunk, &BTreeMap<SparseHeightTileKey, Arc<SparseHeightTile>>,
@@ -62,6 +70,24 @@ pub struct LayoutChunk {
     pub geometry: ChunkGeometry,              // 只在后台填高度和构造Collider。
     pub tiles: BTreeSet<SparseHeightTileKey>, // 仅当前块顶点真正需要的基础页。
 } // 不枚举块范围内没有被采样的整图格点。
+
+/// 已完成的窗口才随物理形状一起采用，并作为下一轮唯一可复用的快照。
+pub struct Layout {
+    pub planning_cache: Option<Arc<PlanCache>>,
+    pub chunks: BTreeMap<ChunkKey, Arc<LayoutChunk>>,
+    pub tiles: BTreeSet<SparseHeightTileKey>,
+    pub supported_polygon: Vec<Vec2>,
+    pub supported_rows: Option<Arc<TerrainSupportRows>>,
+    pub elapsed_ms: f32,
+    pub rebuilt_blocks: usize,
+    pub reused_blocks: usize,
+}
+
+/// 无需并行的精确预算路径返回完整布局。其余窗口还需由后台协调器归并变化块。
+pub struct LayoutPreparation {
+    pub layout: Layout,
+    pub changes: Vec<ChunkPlan>,
+}
 
 pub fn chunk_bounds(spec: &SparseHeightSpec, key: ChunkKey) -> ([u64; 2], [u64; 2]) {
     // 管理盒。

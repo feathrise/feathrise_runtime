@@ -6,6 +6,34 @@ use feathrise_scene_core::residency::{
     SceneSourceFrame, initialize_instance_context,
 };
 
+/// 独立碰撞夹具没有显示任务。用同一来源函数核对投影、资产头和目录，不写通过标记。
+pub(in crate::scenes::dynamic_scene) fn fixture_height_source(
+    scene: &SceneId,
+    owner: Option<&feathrise_scene_content::TerrainId>,
+    root: Entity,
+    path: &str,
+    handle: &Handle<SparseHeightManifestAsset>,
+    (map_id, map): (AssetId<SceneManifestAsset>, &SceneManifestAsset),
+    height: &SparseHeightManifestAsset,
+) -> SparseClipmapRuntime {
+    let mut source = SparseClipmapRuntime {
+        scene_id: Some(scene.clone()),
+        scene_manifest: Some(map_id),
+        root: Some(root),
+        path: Some(path.to_owned()),
+        manifest: Some(handle.clone()),
+        checked_height: Some(handle.id()),
+        ..default()
+    };
+    if !matches!(
+        validate_sparse_manifest(scene, owner, map, height, &mut source),
+        Ok(true)
+    ) {
+        return default();
+    }
+    source
+}
+
 fn fixture() -> App {
     let mut app = App::new();
     app.init_instance_resource::<DynamicSceneRuntimeState>()

@@ -23,6 +23,8 @@ pub(super) fn refine(
         .collect();
     let old = std::mem::take(&mut mesh.triangles);
     let mut triangles = Vec::with_capacity(old.len());
+    // 未处理的普通面也必须占用预算。只看当前输出长度，会漏掉最后一次加密之后的普通面。
+    let mut face_count = old.len();
     let vertex = |p: Vec2, mesh: &mut ChunkGeometry, known: &mut BTreeMap<[u32; 2], u32>| {
         let key = [p.x.to_bits(), p.y.to_bits()];
         if let Some(i) = known.get(&key) {
@@ -84,11 +86,12 @@ pub(super) fn refine(
             continue;
         }
         let center = vertex((points[0] + points[1] + points[2]) / 3.0, mesh, &mut known);
+        face_count += polygon.len() - 1; // 原来的一面替换为沿细分边展开的扇形。
+        if mesh.vertices.len() > 65_536 || face_count > 131_072 {
+            return Err("拼接边物理细分超过既有单块预算".into());
+        }
         for side in 0..polygon.len() {
             triangles.push([center, polygon[side], polygon[(side + 1) % polygon.len()]]);
-        }
-        if mesh.vertices.len() > 65_536 || triangles.len() > 131_072 {
-            return Err("拼接边物理细分超过既有单块预算".into());
         }
     }
     mesh.triangles = triangles;
@@ -123,6 +126,26 @@ mod tests {
             base_grid_points,
         }
     }
+    #[test]
+    fn stitch_budget_reserves_unprocessed_faces_after_the_last_split() {
+        let spec = SparseHeightSpec::new([0.; 2], [64.; 2], 1., 0., 32.).unwrap();
+        let mut stitches = GpuBladeClipmapStitches::default();
+        stitches.edges[0] = Vec4::new(3., 32., 8., 1.);
+        for before in [131_069, 131_070] {
+            // 首面西边补一个折点，由一面变四面。复用不触边的第二面单独构造预算临界值。
+            let mut mesh = rectangle(64);
+            let interior = mesh.triangles[1];
+            mesh.triangles.resize(before, interior);
+            let result = refine(&spec, &mut mesh, &stitches);
+            if before == 131_069 {
+                result.unwrap();
+                assert_eq!(mesh.triangles.len(), 131_072);
+            } else {
+                assert_eq!(result.unwrap_err(), "拼接边物理细分超过既有单块预算");
+            }
+        }
+    }
+
     #[test]
     fn stitch_collision_retains_common_curve_knots_across_different_physics_lods() {
         let spec = SparseHeightSpec::new([0.; 2], [64.; 2], 1., 0., 32.).unwrap();

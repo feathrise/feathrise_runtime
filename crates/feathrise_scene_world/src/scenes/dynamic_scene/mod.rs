@@ -90,7 +90,6 @@ pub use clipmap::{
     SparseClipmapSurfaceMaterial,
 };
 pub use layered_collision::LayeredCollisionDiagnosticsSystemSet; // F1/F5在完整采用和活动门之后读取新方案诊断。
-pub use layered_collision::validate_layered_collision_settings; // 编辑器后台保存复用真实分块预算检查。
 pub use mesh_profiles::{
     DynamicMeshProfileReadiness,
     DynamicMeshProfilePhase, DynamicMeshProfileRequests, DynamicMeshProfileStatus,

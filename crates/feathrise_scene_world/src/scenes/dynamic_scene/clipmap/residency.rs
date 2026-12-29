@@ -885,6 +885,11 @@ pub(crate) fn drive_sparse_height_pages(
         pages.manifest_dirty = true;
         pages.withdraw_request(&mut images);
     }
+    // 目录换柄不产生 AssetEvent。即便高度路径相同，也不能收取旧总清单下的分页结果。
+    if !clipmap_runtime.matches_scene_manifest(replay.scene_manifest(scene_id)) {
+        pages.withdraw_request(&mut images);
+        return;
+    }
     if replay.pending() {
         return;
     }
@@ -1385,10 +1390,11 @@ fn display_material_source(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_sparse_display_gpu_transaction(
     mut commands: Commands,
-    (replay, surface_replay, time): (
+    (replay, surface_replay, time, active): (
         TerrainManifestReplay,
         crate::shared::scene_residency::ResidentAssetReplay<TerrainSurfaceMaterial>,
         Res<Time<Real>>,
+        InstanceRes<ActiveDynamicScene>,
     ),
     mut runtime: InstanceResMut<DynamicSceneRuntimeState>,
     mut display_status: InstanceResMut<SceneTerrainDisplayLodStatus>,
@@ -1443,6 +1449,22 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
         }
     }
     pages.retired = retained;
+    // 页任务和 GPU 回执之间也能换图、换根或改目录。撤回旧候选，不能在切回原图后复活。
+    if pages.candidate.is_some() || pages.transaction.is_some() {
+        let current = match (&runtime.active_scene_id, runtime.root, &runtime.sparse_height_path, &pages.manifest) {
+            (Some(scene), Some(root), Some(path), Some(height)) => {
+                active.scene_id.as_ref() == Some(scene)
+                    && pages.scene_id.as_ref() == Some(scene) && pages.root == Some(root)
+                    && pages.path.as_ref() == Some(path)
+                    && clipmap.matches_scene_manifest(replay.scene_manifest(scene))
+                    && (replay.pending() || clipmap.validated_height(scene, root, path, height.id()))
+            }
+            _ => false,
+        };
+        if !current {
+            pages.withdraw_request(&mut images);
+        }
+    }
     // 撤销不依赖新清单、地表或显示实体到达。先结清旧回执，避免缺席期间占用预热资源。
     if pages.transaction.as_ref().is_some_and(|t| t.candidate_discarded) {
         let transaction = pages.transaction.take().unwrap();

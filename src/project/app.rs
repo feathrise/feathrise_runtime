@@ -372,5 +372,6 @@ mod tests {
         assert_eq!(app.get_added_plugins::<GameScenePlugin>().len(), 1);
         assert_eq!(app.get_added_plugins::<SceneRuntimePlugin>().len(), 1);
         assert_eq!(app.get_added_plugins::<ProjectSceneAssetsPlugin>().len(), 1);
+        feathrise_scene::runtime_test_support::check_terrain_and_placement_services(app.world());
     }
 }

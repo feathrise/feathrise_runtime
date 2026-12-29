@@ -120,6 +120,35 @@ fn scene_terrain_methods_keep_one_surface_identity_without_a_physics_collider() 
 }
 
 #[test]
+fn scene_save_checks_the_real_collision_budget_without_an_app() {
+    use feathrise_scene_content::{SceneCollisionLod, SparseHeightSpec, validate_collision_lods};
+
+    let spec = SparseHeightSpec::new([-1024.; 2], [1024.; 2], 1., -8., 16.).unwrap();
+    let lod = |radius| [SceneCollisionLod { max_distance_meters: radius, spacing_multiplier: 1 }];
+    crate::validate_layered_collision_settings(&spec, &lod(2.)).unwrap();
+    // 距离和倍率合法，但按一米格覆盖千米半径会超出实际窗口预算。只校验字段会误放行。
+    validate_collision_lods(&lod(1000.), &spec).unwrap();
+    let error = crate::validate_layered_collision_settings(&spec, &lod(1000.)).unwrap_err();
+    assert!(error.contains("预算"), "{error}");
+}
+
+#[test]
+fn scene_volume_signature_distinguishes_extent_and_spacing() {
+    use feathrise_terrain::volume::sparse::paged::VolumeDisplayLod;
+
+    let signature = |extent, spacing| {
+        crate::volume_lod_signature(&[VolumeDisplayLod {
+            outer_half_extent_meters: extent,
+            spacing_meters: spacing,
+        }])
+    };
+    assert_eq!(crate::volume_lod_signature(&[]), 0);
+    assert_ne!(signature(8., 1.), 0);
+    assert_ne!(signature(8., 1.), signature(16., 1.));
+    assert_ne!(signature(8., 1.), signature(8., 2.));
+}
+
+#[test]
 #[ignore = "正式场景插件需要离屏 GPU，夹具只使用独占内存资产"]
 fn real_subscene_collision_batch_exchanges_without_raw_query_leaks() {
     feathrise_scene_world::runtime_test_support::run_subscene_collision_adoption(GameScenePlugin);

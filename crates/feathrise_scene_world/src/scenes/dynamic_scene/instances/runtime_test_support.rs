@@ -14,6 +14,77 @@ pub use crate::shared::placement_data::runtime_test_support::{
     PendingPlacementActivation, pending_placement_instance, pending_placement_instance_with_epoch,
 }; // 统一测试入口；正式构建不包含可写的摆放批次门。
 
+/// 工程入口和预装场景的宿主都从自己的 World 取服务，不允许夹具补装漏掉的插件。
+pub fn check_terrain_and_placement_services(world: &World) {
+    use crate::{SourceGroundNode, SourceGroundSolver, SourceMeshHeight, TerrainQueryGeometry};
+    use avian3d::prelude::Collider;
+    use feathrise_environment::vegetation::blade::GpuBladeClipmapStitches;
+    use feathrise_scene_content::{SceneCollisionLod, SparseHeightSpec, SparseHeightTile};
+    use feathrise_scene_model::{
+        collision::{CapturedMesh, CollisionMode, GroupSourceMeshes},
+        layered::LayeredChunkJobs,
+        pages::{DisplayRefresh, HeightPageJobs},
+        volume::VolumeFocusInput,
+    };
+
+    // 两个显示档位才能区分作者视角与末档固定中心。玩家仍是独立的物理焦点。
+    let spec = SparseHeightSpec::new([0.; 2], [128.; 2], 1., -8., 16.).unwrap();
+    let volume = world.resource::<super::super::volume_stream::Jobs>();
+    let author = Vec3::splat(32.);
+    let player = Vec3::new(0.25, 9., 0.5);
+    let view = (volume.focus)(VolumeFocusInput { author: Some(author), player: Some(player), ..default() });
+    assert_eq!((view.focus, view.physics_focus), (author, Some(player)));
+    let pages = world.resource::<HeightPageJobs>();
+    let display = (pages.authored)(&spec, None).unwrap();
+    let refresh = |at, key| (pages.refresh)(&spec, &display, Some(at), [0., 4.], key, false);
+    let DisplayRefresh::Rebuild { key, focus, plan: Ok(_) } = refresh(view.focus, None) else {
+        panic!("首次应生成显示计划");
+    };
+    assert_eq!(focus, author.xz());
+    let moved = refresh(view.focus + Vec3::X, Some(key));
+    assert!(matches!(moved, DisplayRefresh::Follow(next) if next == focus + Vec2::X));
+
+    // 在玩家脚下只请求一个真实格子，沿用本次窗口计划的布局和采样需求。
+    let jobs = world.resource::<LayeredChunkJobs<GpuBladeClipmapStitches, Collider>>();
+    let lods = [SceneCollisionLod { max_distance_meters: 0.125, spacing_multiplier: 1 }];
+    let stitches = GpuBladeClipmapStitches::default();
+    let anchor = view.physics_focus.unwrap().xz();
+    let prepared = (jobs.prepare)(&spec, &lods, anchor, &[], &stitches, None).unwrap();
+    let [plan] = prepared.changes.as_slice() else { panic!("首载只应规划玩家所在的格子") };
+    let chunk = (jobs.layout)(&spec, plan.clone(), &[], &stitches).unwrap().unwrap();
+    let key = *chunk.tiles.first().unwrap();
+    let mut tile = SparseHeightTile::blank(&spec, key).unwrap();
+    for z in [0, 1] {
+        tile.set([1, z], spec.encode_height(4.).unwrap()).unwrap();
+    }
+    let tiles = [(key, Arc::new(tile))].into();
+    let collider = (jobs.cook)(&spec, &chunk, &tiles, &default(), &stitches).unwrap();
+
+    // 一米格内的斜坡在 x=0.25 处高一米。源节点还要保留半米偏移，平面托底会得到错误落点。
+    let node = SourceGroundNode {
+        entity: Entity::from_raw_u32(7).unwrap(), parent: None, local: Transform::from_translation(player),
+        height: Some(SourceMeshHeight::FollowTerrain { offset: 0.5 }),
+    };
+    let ground = TerrainQueryGeometry::Mesh(collider, SceneSourceFrame::default());
+    let hits = (world.resource::<SourceGroundSolver>().0)(Mat4::IDENTITY, &[node], vec![ground]).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, node.entity);
+    assert!(hits[0].1.abs_diff_eq(Vec3::new(0.25, 1.5, 0.5), 1e-4));
+
+    // 同一位置的图元分别沿用摆放策略和显式继承全局 LOD，不能退回到整根合并。
+    let group_meshes = world.resource::<GroupSourceMeshes>().0;
+    let mesh = |group| CapturedMesh {
+        vertices: vec![Vec3::ZERO, Vec3::Z, Vec3::X], indices: vec![0, 1, 2],
+        matrix: Mat4::from_translation(hits[0].1), group,
+    };
+    let meshes = vec![mesh(None), mesh(Some((node.entity, CollisionMode::Inherit))), mesh(None)];
+    let groups = group_meshes(meshes, 9, 3);
+    assert_eq!(groups.len(), 2);
+    for (expected, count) in [(None, 2), (Some(CollisionMode::Inherit), 1)] {
+        assert!(groups.iter().any(|(mode, meshes)| *mode == expected && meshes.len() == count));
+    }
+}
+
 /// 下游回归必须调用真实作者根资源交换，不得手设私有applied身份绕过生产所有权。
 pub fn apply_authoring_target(world: &mut World) {
     super::authoring_target::sync_preview_owner(world);

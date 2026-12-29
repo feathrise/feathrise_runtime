@@ -45,8 +45,8 @@ struct ManifestEvents<'w, A: Asset> {
     events: Option<Res<'w, Messages<AssetEvent<A>>>>,
 }
 impl<A: Asset> ManifestEvents<'_, A> {
-    fn pending(&self) -> bool {
-        self.replay.pending() || self.versions.as_ref().is_some_and(|versions| {
+    fn unnotified(&self) -> bool {
+        self.versions.as_ref().is_some_and(|versions| {
             self.assets.as_ref().zip(self.events.as_ref())
                 .is_some_and(|(assets, events)| !versions.caught_up_notified(assets.last_changed(), events))
         })
@@ -56,13 +56,23 @@ impl<A: Asset> ManifestEvents<'_, A> {
 /// 暖恢复早于首批通知。各域先消费自己的游标，再等两份清单补齐，保留当前完整显示与碰撞。
 #[derive(SystemParam)]
 pub(crate) struct TerrainManifestReplay<'w> {
+    catalog: Option<super::sources::SceneRuntimeCatalog<'w>>,
     scene: ManifestEvents<'w, SceneManifestAsset>,
     height: ManifestEvents<'w, SparseHeightManifestAsset>,
 }
 
 impl TerrainManifestReplay<'_> {
+    /// 目录可在同帧改指另一份已加载清单，不会发出资产事件。各接收点重新读取当前实例的投影。
+    pub(super) fn scene_manifest(&self, scene: &SceneId) -> Option<AssetId<SceneManifestAsset>> {
+        Some(self.catalog.as_deref()?.handles(scene)?.manifest.id())
+    }
+
+    pub(super) fn replaying(&self) -> bool {
+        self.scene.replay.pending() || self.height.replay.pending()
+    }
+
     pub(super) fn pending(&self) -> bool {
-        self.scene.pending() || self.height.pending()
+        self.replaying() || self.scene.unnotified() || self.height.unnotified()
     }
 }
 
@@ -294,6 +304,10 @@ impl SparseClipmapRuntime {
         }
     }
 
+    pub(super) fn matches_scene_manifest(&self, current: Option<AssetId<SceneManifestAsset>>) -> bool {
+        current.is_some() && self.scene_manifest == current
+    }
+
     /// 分页和碰撞共用清单受检结果。换源、跨帧校验、错误重试期间不发布部分目录。
     pub(in crate::scenes::dynamic_scene) fn validated_height(
         &self, scene_id: &SceneId, root: Entity, path: &str, manifest: AssetId<SparseHeightManifestAsset>,
@@ -378,7 +392,10 @@ fn validate_sparse_manifest(
         return Err(format!("场景{scene_id}的Clipmap格距或边界热更需要重新载入场景，保留上一完整地形"));
     }
     // 正式加载器已在后台校验。直接注入 Assets 的来源仍可能未经检查，分页与碰撞共用一次结果。
-    sparse.manifest.validate_batch(&mut clipmap.height_cursor, HEIGHT_INDEX_BATCH)
+    // 只有同源校验完整通过才能打开碰撞门，不要求显示规划或上传成功。
+    clipmap.height_valid =
+        sparse.manifest.validate_batch(&mut clipmap.height_cursor, HEIGHT_INDEX_BATCH)?;
+    Ok(clipmap.height_valid)
 }
 
 /// 首载、切换场景及清单热更驱动一个有界网格任务；完成后才生成正式可见源。
@@ -390,7 +407,6 @@ pub(super) fn drive_sparse_clipmap(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     active_scene: InstanceRes<ActiveDynamicScene>,
-    registry: Option<crate::scenes::dynamic_scene::sources::SceneRuntimeCatalog>,
     scenes: Res<Assets<SceneManifestAsset>>,
     sparse_assets: Res<Assets<SparseHeightManifestAsset>>,
     mut asset_events: ParamSet<(
@@ -445,10 +461,7 @@ pub(super) fn drive_sparse_clipmap(
         return; // 初始化分支已经创建强句柄，此处仅防御异常资源状态。
     };
     let sparse_changed = terrain_asset_changed(&mut asset_events.p1(), Some(handle.id()));
-    let scene_manifest_id = registry
-        .as_deref()
-        .and_then(|catalog| catalog.handles(scene_id))
-        .map(|handles| handles.manifest.id()); // 场景资料保存只修改总清单，不会触发高度清单事件。
+    let scene_manifest_id = replay.scene_manifest(scene_id);
     let scene_changed = terrain_asset_changed(&mut asset_events.p0(), scene_manifest_id);
     if scene_changed || clipmap.scene_manifest != scene_manifest_id {
         // 总清单单独变动需重核对象与规格，未变的高度索引保留受检前缀。
@@ -481,10 +494,7 @@ pub(super) fn drive_sparse_clipmap(
         return; // AssetServer 后台读取未完成。
     };
     let map = if clipmap.manifest_dirty {
-        let Some(map) = registry
-            .as_deref()
-            .and_then(|catalog| catalog.handles(scene_id))
-            .and_then(|handles| scenes.get(&handles.manifest))
+        let Some(map) = scene_manifest_id.and_then(|id| scenes.get(id))
         else {
             clipmap.invalidate_height();
             clipmap.withdraw_display(&mut gpu.meshes, &mut display_status);
@@ -514,7 +524,6 @@ pub(super) fn drive_sparse_clipmap(
             clipmap.bounds = ClipmapBounds::new(
                 Vec2::from_array(spec.world_min), Vec2::from_array(spec.world_max),
             ).ok();
-            clipmap.height_valid = true; // 碰撞从这里即可读取，与显示档位、Mesh 和 GPU 均无关。
         }
         Some(map)
     } else {

@@ -31,7 +31,7 @@ fn exact_holes_remove_collision_and_restore_without_reusing_open_blocks() {
     )
     .unwrap();
     let hit = |shapes: &[(
-        super::super::types::ChunkPlan,
+        super::super::resources::ChunkPlan,
         SourceStamp,
         avian3d::prelude::Collider,
     )],

@@ -8,5 +8,6 @@ repository = "https://github.com/feathrise/feathrise_runtime"
 
 [dependencies]
 bevy = { workspace = true }
+feathrise_scene_core = { workspace = true } # 多层碰撞与活动门共享同一份已采用逐行覆盖。
 feathrise_scene_content = { workspace = true }
 serde = { workspace = true }
