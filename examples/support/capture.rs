@@ -53,11 +53,11 @@ fn request_capture(
 ) {
     *frames = frames.saturating_add(1);
     if time.elapsed_secs() >= 45.0 {
-        error!("示例截图超时；未取得实际 GPU 回读，不算验收通过");
+        error!("示例截图超时，未取得同时含地面和立方体的 GPU 回读");
         exit.write(AppExit::error());
         return;
     }
-    // 固定小样本预热后只请求一次；实际截图事件到达后才正常退出。
+    // 同时最多一个在途回读。界面可能先于三维管线就绪，未画全时沿用本次超时重新取样。
     if !capture.requested && time.elapsed_secs() >= 3.0 && *frames >= 12 {
         capture.requested = true;
         commands
@@ -68,11 +68,23 @@ fn request_capture(
 
 fn finish_capture(
     event: On<ScreenshotCaptured>,
-    capture: Res<Capture>,
+    mut capture: ResMut<Capture>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    // 回读完成不等于文件保存成功；单个观察者检查编码与写入结果，再决定退出状态。
+    // 示例相机固定，中心列依次穿过背景、青色方块与灰色地面。预热帧数不能证明三维管线已出图。
+    let image = &event.image;
+    let sample = |y| image.get_color_at(image.width() / 2, y).ok().map(|c| c.to_srgba());
+    let ready = matches!(
+        (sample(image.height() / 8), sample(image.height() / 2), sample(image.height() * 3 / 4)),
+        (Some(sky), Some(cube), Some(floor))
+            if floor.green > sky.green && cube.green > floor.green && cube.blue > floor.blue
+    );
+    if !ready {
+        capture.requested = false;
+        return;
+    }
+    // 通过内容检查后才编码，写入失败仍由本次验收报告。
     let save = || -> Result<(), String> {
         let image = event
             .image

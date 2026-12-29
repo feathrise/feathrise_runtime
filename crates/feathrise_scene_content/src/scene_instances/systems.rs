@@ -1,6 +1,9 @@
 //! 小型来源快照有界捕获，完整引用遍历与树内存分配只在单飞CPU任务中执行。
 
-use super::{expand_scene_instances, SceneInstanceSource};
+use super::{
+    SceneInstanceAuthorPreview, SceneInstanceGraph, SceneInstanceGraphPhase, SceneInstanceRootRequest,
+    SceneInstanceSource, expand_scene_instances,
+};
 use super::resources::*;
 use crate::{SceneContentRegistry, SceneId, SceneManifestAsset};
 use bevy::{asset::{AssetEvent, AssetId, AssetLoadError, AssetLoadFailedEvent, LoadState}, prelude::*, tasks::{AsyncComputeTaskPool, futures_lite::future}};

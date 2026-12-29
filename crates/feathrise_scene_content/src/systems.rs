@@ -352,8 +352,7 @@ pub(crate) fn apply_water_preset_catalog(
                     (preset.id.clone(), handles)
                 })
                 .collect();
-            registry.resolved = resolved;
-            registry.replace_image_handles(image_handles);
+            registry.replace_catalog(resolved, image_handles);
             registry.revision = registry.revision.wrapping_add(1).max(1);
             registry.last_error = None;
             info!(

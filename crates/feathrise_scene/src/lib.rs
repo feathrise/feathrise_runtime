@@ -141,6 +141,10 @@ impl Plugin for GameScenePlugin {
         feathrise_scene_terrain::install(app);
         registration::install_context(app);
         character_animation::AnimationControllerPlugin::install(app);
+        // 传送图、摆放和热重载共用本 App 的资产目录。宿主已安装目录时保留原句柄与修订。
+        if !app.is_plugin_added::<feathrise_scene_content_facade::SceneContentPlugin>() {
+            app.add_plugins(feathrise_scene_content_facade::SceneContentPlugin);
+        }
         registration::install_domains(app);
         // 先登记实例、热更新和碰撞的正式观察器，再接入同一个 World 的模型绑定。
         app.add_observer(animation_controller::bind_ready_model);

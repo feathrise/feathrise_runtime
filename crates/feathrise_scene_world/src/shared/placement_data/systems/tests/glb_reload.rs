@@ -15,7 +15,7 @@ use crate::shared::{
         mark_resident_document_open, prepare_resident_scene},
     world_asset_lifecycle::WorldAssetLifecycleIndex,
 };
-use feathrise_scene_content::{SceneContentHandles, SceneContentPlugin, SceneContentRegistry, SCENE_SCHEMA_VERSION};
+use feathrise_scene_content_facade::{SceneContentHandles, SceneContentPlugin, SceneContentRegistry, SCENE_SCHEMA_VERSION};
 use feathrise_scene_core::residency::{SceneResidencyActivity, SceneResidencyAppExt};
 use serde_json::json;
 use std::{

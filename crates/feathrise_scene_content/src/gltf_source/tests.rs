@@ -1,36 +1,19 @@
 //! 真实 glTF 加载与实例复制共用节点、图元来源的回归。
 
-use super::*;
+use crate::{animation_events::AnimationEventTracks, gltf_source::*};
 use bevy::{
     asset::{AssetPlugin, io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}}},
     ecs::reflect::AppTypeRegistry,
-    gltf::{Gltf, GltfAssetLabel, GltfPlugin},
+    gltf::{Gltf, GltfAssetLabel, GltfPlugin, extensions::GltfExtensionHandlers},
     mesh::{MeshPlugin, morph::MeshMorphWeights, skinning::{SkinnedMesh, SkinnedMeshInverseBindposes}},
+    mesh::morph::MorphWeights,
+    picking::mesh_picking::ray_cast::RayCastBackfaces,
+    prelude::*,
     transform::TransformPlugin,
     world_serialization::WorldAsset,
 };
 use serde_json::json;
-use std::{path::Path, time::{Duration, Instant}};
-
-#[test]
-fn native_nodes_use_only_valid_morph_overrides() {
-    let initial = [0.25, 0.5];
-    let cases: [(Option<&[f32]>, [f32; 2]); 4] = [
-        (Some(&[0.75, -0.25]), [0.75, -0.25]),
-        (None, initial),
-        (Some(&[1.0]), initial),
-        (Some(&[0.5, f32::INFINITY]), initial),
-    ];
-    let mut world = World::new();
-    for (defaults, expected) in cases {
-        let mut node = world.spawn(MorphWeights::new(initial.to_vec(), None).unwrap());
-        apply_node_morph_weights(&mut node, defaults);
-        assert_eq!(node.get::<MorphWeights>().unwrap().weights(), &expected);
-    }
-    let mut no_mesh = world.spawn_empty();
-    apply_node_morph_weights(&mut no_mesh, Some(&initial));
-    assert!(no_mesh.get::<MorphWeights>().is_none());
-}
+use std::{path::Path, sync::Arc, time::{Duration, Instant}};
 
 #[test]
 fn scene_and_independent_host_install_identity_once_in_both_orders() {

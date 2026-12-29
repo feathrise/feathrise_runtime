@@ -8,7 +8,7 @@ use bevy::{
     gltf::GltfPlugin, mesh::MeshPlugin, time::TimeUpdateStrategy, transform::TransformPlugin,
     world_serialization::WorldAsset,
 };
-use feathrise_scene_content::{SceneContentPlugin, SceneId, SceneInstancePath, SceneMotionAsset, SceneMotionClips, ScenePlacementAssetTarget};
+use feathrise_scene_content_facade::{SceneContentPlugin, SceneId, SceneInstancePath, SceneMotionAsset, SceneMotionClips, ScenePlacementAssetTarget};
 use feathrise_scene_core::residency::InstanceResourceTable;
 use serde_json::{Value, json};
 use std::{path::Path, time::{Duration, Instant}};

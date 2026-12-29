@@ -23,6 +23,7 @@ feathrise_scene_world = { workspace = true }
 feathrise_character = { workspace = true }
 feathrise_mesh = { workspace = true }
 feathrise_scene_content = { workspace = true }
+feathrise_scene_content_facade = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

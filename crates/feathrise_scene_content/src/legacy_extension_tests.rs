@@ -1,6 +1,5 @@
 //! 旧游戏扩展路径只兼容往返；普通场景装配不请求或重写角色文件。
 use super::*;
-use bevy::prelude::*;
 
 #[test]
 fn legacy_character_path_round_trips_without_loading_private_asset() {

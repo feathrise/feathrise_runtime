@@ -32,10 +32,11 @@ serde = { workspace = true } # 全图林带从生成脚本输出的稳定JSON清
 feathrise_settings = { workspace = true }
 feathrise_atmosphere = { workspace = true }
 feathrise_mesh_core = { workspace = true }
-feathrise_scene_content = { workspace = true } # 正式场景传送门与后续动态场景读取同一份热加载作者数据。
+feathrise_scene_content = { workspace = true } # 只读已装配的资产和资源，目录加载由场景入口安装。
 feathrise_terrain = { workspace = true } # GLB地形捕获后共享后台栅格化、法线和高度单元编码。
 
 [dev-dependencies]
+feathrise_scene_content_facade = { workspace = true } # 真实资产回归使用正式目录装配。
 feathrise_scene_terrain = { workspace = true }
 feathrise_scene_placement = { workspace = true } # 独立系统回归显式装配真实实现。
 feathrise_mesh = { workspace = true } # 测试复用真实显示构造器，正式代码由宿主安装。

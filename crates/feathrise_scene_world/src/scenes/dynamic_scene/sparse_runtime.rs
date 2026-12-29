@@ -756,7 +756,7 @@ mod tests {
     #[test]
     fn failed_height_reload_revokes_only_the_candidate_until_repaired() {
         use bevy::asset::{AssetPlugin, io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}}};
-        use feathrise_scene_content::{SceneContentHandles, SceneContentPlugin, SceneContentRegistry,
+        use feathrise_scene_content_facade::{SceneContentHandles, SceneContentPlugin, SceneContentRegistry,
             SparseHeightManifest, sparse_height_manifest_asset_path};
         use std::{path::Path, time::Duration};
 

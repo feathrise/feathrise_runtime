@@ -1,10 +1,11 @@
 //! 院落目录格式、严格校验和失败热更保留旧快照的回归。
 
-use super::*; // 测试公开作者格式与已解析目录 API。
+use bevy::prelude::*;
 use crate::{
-    BuildingPresetCatalogAsset, CourtyardPresetRegistry, ResolvedBuildingPresetCatalog,
-    systems::apply_courtyard_preset_catalog,
-}; // 随包样板同时验证建筑引用和生产采用系统。
+    COURTYARD_PRESET_SCHEMA_VERSION, MAX_COURTYARD_MEMBERS_PER_PRESET, CourtyardMemberDescriptor,
+    CourtyardPresetCatalogAsset, CourtyardPresetDescriptor, CourtyardPresetRegistry, ResolvedCourtyardPresetCatalog,
+    ScenePlacementAssetTarget, ScenePlacementHeightMode, systems::apply_courtyard_preset_catalog,
+};
 
 /// 构造一个带明确成员模型来源的合法组合。
 fn preset(id: &str) -> CourtyardPresetDescriptor {

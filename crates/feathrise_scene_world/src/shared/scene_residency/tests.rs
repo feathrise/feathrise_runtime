@@ -836,7 +836,7 @@ fn shared_image_without_scene_path_replays_only_real_changes_to_dormant_runtime(
 fn dormant_scene_replays_motion_and_voxel_source_changes_once() {
     use bevy::asset::io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}};
     use bevy::ecs::message::MessageCursor;
-    use feathrise_scene_content::{SCENE_SCHEMA_VERSION, SceneContentPlugin,
+    use feathrise_scene_content_facade::{SCENE_SCHEMA_VERSION, SceneContentPlugin,
         SceneMotionAsset, SceneVoxelTerrainSource};
     use feathrise_scene_core::residency::{ResidentAssetEventReader, SceneRuntimeScope, install_instance_asset_journal};
     use std::{path::Path, time::{Duration, Instant}};

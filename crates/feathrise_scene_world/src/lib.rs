@@ -178,10 +178,6 @@ pub mod registration {
     }
 
     pub fn install_domains(app: &mut App) {
-        // 传送图、摆放和热重载共用本 App 的资产目录。宿主已安装目录时保留原句柄与修订。
-        if !app.is_plugin_added::<feathrise_scene_content::SceneContentPlugin>() {
-            app.add_plugins(feathrise_scene_content::SceneContentPlugin);
-        }
         app.add_plugins((
             shared::portal_data::ScenePortalDataPlugin,
             shared::placement_data::ScenePlacementDataPlugin, // 复用同一目录加载每图显式GLB/GLTF实例。

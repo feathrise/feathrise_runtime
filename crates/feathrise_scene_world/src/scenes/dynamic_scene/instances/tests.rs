@@ -22,6 +22,7 @@ fn source_advance_and_pose_schedules_initialize_without_ecs_access_conflicts() {
 #[test]
 fn rotated_instance_receives_motion_changes_after_native_messages_expire() {
     use bevy::asset::io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}};
+    use feathrise_scene_content_facade::SceneContentPlugin;
     use bevy::ecs::message::MessageCursor;
     use bevy::world_serialization::WorldAsset;
     use feathrise_scene_core::residency::{ResidentAssetEventReader, SceneResidencyActivity,

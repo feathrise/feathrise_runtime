@@ -70,7 +70,7 @@ fn assert_warm_change_applies_once(path: &str, change: WarmAssetChange) {
     use crate::shared::scene_residency::{ResidentScenePreparation, ResidentScenes,
         arm_resident_scene_transition, mark_resident_document_open, prepare_resident_scene};
     use crate::shared::world_asset_lifecycle::WorldAssetLifecycleIndex;
-    use feathrise_scene_content::{SceneContentHandles, SceneContentPlugin, SceneContentRegistry, SCENE_SCHEMA_VERSION};
+    use feathrise_scene_content_facade::{SceneContentHandles, SceneContentPlugin, SceneContentRegistry, SCENE_SCHEMA_VERSION};
     use feathrise_scene_core::residency::{SceneResidencyActivity, SceneResidencyAppExt};
     use std::{path::Path, time::{Duration, Instant}};
 

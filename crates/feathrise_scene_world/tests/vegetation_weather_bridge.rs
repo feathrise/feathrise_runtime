@@ -1,4 +1,6 @@
-//! 单独运行天气植被桥回归，避免本crate其他历史单元测试签名错误阻断验证。
+//! 独立编译天气植被桥，局部风与正式场景使用同一个已采用实例类型。
+
+use feathrise_scene_world as placement_data;
 
 #[path = "../src/shared/vegetation_weather/mod.rs"]
 // 直接编译正式桥源码与邻接测试，不复制映射逻辑。

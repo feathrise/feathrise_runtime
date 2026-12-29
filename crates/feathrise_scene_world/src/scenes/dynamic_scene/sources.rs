@@ -112,7 +112,7 @@ mod tests {
     use super::*;
     use bevy::{asset::{AssetPlugin, io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}}},
         ecs::system::RunSystemOnce};
-    use feathrise_scene_content::{SceneContentHandles, SceneContentPlugin, SceneMotionAsset, SCENE_SCHEMA_VERSION};
+    use feathrise_scene_content_facade::{SceneContentHandles, SceneContentPlugin, SceneMotionAsset, SCENE_SCHEMA_VERSION};
 
     #[test]
     fn scene_motion_resolves_the_registered_source_after_terrain_projection() {

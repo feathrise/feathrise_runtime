@@ -1,5 +1,7 @@
 //! 用旧调用路径验证真实插件装配、实例就绪和未装插件的内置模型预览。
 
+mod content;
+
 use super::*;
 use bevy::{
     app::SpawnScene,
@@ -33,7 +35,7 @@ fn scene_and_character_share_one_controller_in_either_order() {
         assert!(app.is_plugin_added::<AnimationControllerPlugin>());
         feathrise_character::character_animation::AnimationControllerPlugin::install(&mut app);
         assert_eq!(app.get_added_plugins::<AnimationControllerPlugin>().len(), 1);
-        assert_eq!(app.get_added_plugins::<feathrise_scene_content::SceneContentPlugin>().len(), 1);
+        assert_eq!(app.get_added_plugins::<feathrise_scene_content_facade::SceneContentPlugin>().len(), 1);
         assert!(app.world().contains_resource::<BuiltinMeshBuilder>());
 
         // 只推进实例化日程。空模型不指定控制器，正式就绪时应移除旧播放器的绑定。
