@@ -154,9 +154,12 @@ fn hide(world: &mut World, batch: &Batch) {
 
 fn sync_placement_collisions(world: &mut World, batch: &Batch) {
     // 只访问本批次掌握的上下文与其正式碰撞。退役游标晚于本次同步，不延长旧形状的可见期。
+    let active = world.get::<SubsceneActive>(batch.root).is_some();
     for context in &batch.contexts {
         set_subscene_placement_collision_activity(world, batch.root, context.entity);
+        super::super::terrain_topology::sync_volume_collision(world, context.entity, active);
     }
+    world.flush(); // 固定步前完成撤回与安装，不能让原始射线多命中旧窗口一帧。
 }
 
 /// epoch在候选构造期间也可能换代；已Ready的旧上下文不能混入新修订后整体发布。
@@ -168,6 +171,48 @@ fn retire_stale_candidate(world: &mut World, runtime: &mut SubsceneRuntime, revi
         hide(world, &batch);
         runtime.retired.push_back(batch);
     }
+}
+
+/// 批次内上下文只追加，记录直系地形的席位下标即可精确找到正在编辑的实例。
+#[derive(Component)]
+struct TerrainContext(usize);
+
+fn pending_volume_owner(world: &World, active: &Batch) -> Option<usize> {
+    if !world.get_resource::<crate::TerrainVolumeStreamControl>()?.editing { return None; }
+    let request = world.get_resource::<crate::TerrainVolumePreviewRequest>()?;
+    let target = request.target.as_ref()?;
+    if request.is_adopted(target.entity, target.removal) { return None; }
+    let owner = world.get::<SceneInstanceOwner>(target.entity)?.0;
+    let node = world.get::<SubsceneInstance>(owner)?;
+    let selected = super::TerrainObjectAuthoringTarget::selected(world.get_resource(), &target.scene_id);
+    if node.batch != active.root || node.source_scene_id != target.scene_id
+        || node.path.terrain_id.as_ref() != Some(selected)
+        || world.get_resource::<ActiveDynamicScene>()?.scene_id.as_ref() != Some(&target.scene_id)
+    {
+        return None;
+    }
+    Some(world.get::<TerrainContext>(owner)?.0)
+}
+
+/// 笔触可能在候选创建后到达，撤销还会借用旧原生根。让真正的所有者先结清，
+/// 仍然只借用两个已有席位，不抢占在途计算，不顺序遍历整份实例目录。
+fn settle_volume_owner(world: &World, runtime: &mut SubsceneRuntime) -> bool {
+    let (Some(active), Some(next)) = (&mut runtime.active, &mut runtime.candidate) else { return false; };
+    let Some(owner) = pending_volume_owner(world, active) else { return false; };
+    if !active.leases.contains(&owner) {
+        if active.leases.len() + next.leases.len() >= PREPARATION_SLOTS {
+            for batch in [&mut *next, &mut *active] {
+                if let Some(empty) = batch.leases.iter().position(|&i| !readiness::busy(world, batch.contexts[i].entity)) {
+                    batch.leases.swap_remove(empty);
+                    break;
+                }
+            }
+        }
+        if active.leases.len() + next.leases.len() < PREPARATION_SLOTS {
+            active.leases.push(owner);
+        }
+    }
+    true
 }
 
 fn create_contexts(world: &mut World, generation: u64, batch: &mut Batch, previous: Option<&Batch>) {
@@ -188,6 +233,9 @@ fn create_contexts(world: &mut World, generation: u64, batch: &mut Batch, previo
             Visibility::Inherited, ChildOf(parent))); // 连续镜头跟随在Transform传播前读取当前完整源框架。
         initialize_instance_context(world, entity);
         if node.terrain.is_some() {
+            if node.path.instances.is_empty() {
+                world.entity_mut(entity).insert(TerrainContext(batch.contexts.len()));
+            }
             let scene_instance = if node.path.instances.is_empty() { None } else { Some(parent) };
             world.entity_mut(entity).insert(feathrise_scene_core::residency::SceneTerrainOwner { scene_instance });
         }
@@ -395,6 +443,8 @@ pub(super) fn drive(world: &mut World) {
                             if let Some(definition) = &update.graph[index].terrain {
                                 world.entity_mut(context.entity).insert(super::terrain_sources::TerrainObjectInstance { definition: definition.clone() });
                             }
+                            // 旧式子场景也可以直接拥有自己的体积窗口。
+                            super::super::terrain_topology::sync_volume_pose(world, context.entity);
                             *world.resource_mut::<SceneRuntimeScope>() = SceneRuntimeScope { instance: Some(context.entity), frame: SceneSourceFrame::from_transform(update.graph[index].world_pose()) };
                             context.follow.run(world);
                             observe_ground(world, context, &mut batch.ground_revision);
@@ -435,6 +485,7 @@ pub(super) fn drive(world: &mut World) {
             }
             let mut occupied = 0;
             let preparing = runtime.candidate.is_some();
+            let settling_author = preparing && settle_volume_owner(world, &mut runtime);
             let current_epoch = runtime.journal_epoch == epoch;
             let generation = runtime.generation;
             let updating_pose = runtime.transform_update.is_some();
@@ -462,7 +513,8 @@ pub(super) fn drive(world: &mut World) {
                 let current = current_epoch && batch.revision == revision;
                 advance(world, batch, PREPARATION_SLOTS.saturating_sub(occupied), current.then_some(&mut *status));
                 if current && batch.next == batch.graph.len() && batch.prepared == batch.contexts.len()
-                    && retired_empty && sources_current(world, epoch)
+                    && retired_empty && !settling_author && sources_current(world, epoch)
+                    && super::authoring_target::volume_handoff_ready(world, &batch.index)
                 {
                     super::authoring_target::transfer_volume_previews(world, &batch.index);
                     if let Some(old) = runtime_state.active.take() { hide(world, &old); runtime_state.retired.push_back(old); }

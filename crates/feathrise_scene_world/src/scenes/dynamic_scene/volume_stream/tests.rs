@@ -15,6 +15,8 @@ use feathrise_scene_content::{ActiveDynamicScene, SceneId, ScenePlacementRecord}
 use sha2::Digest;
 use std::sync::Arc;
 
+mod demand;
+
 fn mesh() -> Mesh {
     let mut m = Mesh::new(
         PrimitiveTopology::TriangleList,
@@ -74,28 +76,47 @@ fn setup() -> (App, Identity) {
         (
             systems::drive.in_set(TerrainVolumeStreamSystems::Drive),
             collect_terrain_topology,
-            publish_terrain_topology,
+            publish_terrain_topology.in_set(TerrainTopologySystems::Publish),
         )
             .chain(),
     );
     crate::shared::placement_data::terrain_topology_test_support::install_mesh_upload(&mut app);
     (app, identity)
 }
-fn work(app: &mut App, identity: Identity, mesh: Option<Mesh>, started: f64) {
-    let record = identity.record.clone();
+fn queue_work(
+    app: &mut App,
+    identity: Identity,
+    started: f64,
+    build: impl Future<Output = Built> + Send + 'static,
+) {
+    let target = app.world().resource::<TerrainVolumePreviewRequest>()
+        .target.as_ref().map(|t| (t.entity, t.removal));
     app.world_mut().resource_mut::<Runtime>().work = Some(Work {
         identity,
-        task: IoTaskPool::get().spawn(async move {
-            Ok(Built {
-                record,
-                meshes: mesh.into_iter().collect(),
-                fields: default(),
-            })
-        }),
+        target,
+        task: IoTaskPool::get().spawn(async move { Ok(build.await) }),
         started,
         progress: Default::default(),
         observed: 0,
+        cancelled: false,
     });
+}
+fn work(app: &mut App, identity: Identity, mesh: Option<Mesh>, started: f64) {
+    let record = identity.record.clone();
+    queue_work(app, identity, started, async move {
+        Built { record, meshes: mesh.into_iter().collect(), fields: default() }
+    });
+}
+
+/// 显式控制完成时机，让任务跨过暂停、换根和恢复帧，不依赖后台调度速度。
+fn held_work(app: &mut App, id: &Identity) -> std::sync::mpsc::Sender<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let record = id.record.clone();
+    queue_work(app, id.clone(), 0., async move {
+        rx.recv().unwrap();
+        Built { record, meshes: vec![mesh()], fields: default() }
+    });
+    tx
 }
 fn tick(app: &mut App, predicate: impl Fn(&World) -> bool) {
     for _ in 0..100 {
@@ -146,31 +167,7 @@ fn volume_stream_initial_missing_graphics_reports_failure_instead_of_waiting_for
 fn volume_stream_reuses_editor_root_only_when_view_and_player_foci_match() {
     for moved in 0..3 {
         let (mut app, id) = setup();
-        work(&mut app, id.clone(), Some(mesh()), 0.);
-        tick(&mut app, |w| w.resource::<Runtime>().pending.is_some());
-        let root = app
-            .world()
-            .resource::<Runtime>()
-            .pending
-            .as_ref()
-            .unwrap()
-            .root;
-        app.world_mut().entity_mut(root).insert((
-            GlobalTransform::IDENTITY,
-            collision_fixture(
-                1,
-                avian3d::prelude::Collider::trimesh(
-                    vec![Vec3::ZERO, Vec3::Z * 8., Vec3::X * 8.],
-                    vec![[0, 1, 2]],
-                ),
-                Arc::from([(root, Handle::default())]),
-            ),
-        ));
-        app.update();
-        adopt_height(&mut app);
-        tick(&mut app, |w| {
-            w.resource::<Runtime>().active.as_ref() == Some(&id)
-        });
+        let root = adopt_window(&mut app, &id);
         // 模拟F12刚采用同一版本的新根，观察焦点或玩家已在等待期间换到远处。
         let mut runtime = app.world_mut().resource_mut::<Runtime>();
         runtime.active = None;
@@ -211,12 +208,10 @@ fn volume_stream_reuses_editor_root_only_when_view_and_player_foci_match() {
     }
 }
 
-#[test]
-fn volume_stream_window_waits_for_joint_adoption_and_empty_source_removal_preserves_old_until_ready()
- {
-    let (mut app, id) = setup();
-    work(&mut app, id.clone(), Some(mesh()), 0.);
-    tick(&mut app, |w| w.resource::<Runtime>().pending.is_some());
+/// 沿用真实联合作用顺序，隐藏候选先有碰撞，待高度采用后才成为活动窗口。
+fn adopt_window(app: &mut App, id: &Identity) -> Entity {
+    work(app, id.clone(), Some(mesh()), 0.);
+    tick(app, |w| w.resource::<Runtime>().pending.is_some());
     let root = app
         .world()
         .resource::<Runtime>()
@@ -245,15 +240,21 @@ fn volume_stream_window_waits_for_joint_adoption_and_empty_source_removal_preser
             .resource::<TerrainVolumePreviewRequest>()
             .is_adopted(root, false)
     );
-    adopt_height(&mut app);
-    tick(&mut app, |w| {
-        w.resource::<Runtime>().active.as_ref() == Some(&id)
-    });
+    adopt_height(app);
+    tick(app, |w| w.resource::<Runtime>().active.as_ref() == Some(id));
     assert_eq!(
         app.world().get::<Visibility>(root),
         Some(&Visibility::Inherited)
     );
     assert!(app.world().resource::<TerrainVolumeStreamStatus>().ready);
+    root
+}
+
+#[test]
+fn volume_stream_window_waits_for_joint_adoption_and_empty_source_removal_preserves_old_until_ready()
+ {
+    let (mut app, id) = setup();
+    let root = adopt_window(&mut app, &id);
     let mut far = id.clone();
     far.center = [100, 0, 100];
     app.world_mut()
@@ -324,22 +325,7 @@ fn volume_stream_large_job_is_not_rejected_by_elapsed_time_and_editor_pause_hold
     tick(&mut app, |w| w.resource::<Runtime>().work.is_none());
     assert!(app.world().resource::<Runtime>().pending.is_some());
     let (mut app, id) = setup(); // 编辑取消独立测试一份尚未完成的任务，不借用上一候选。
-    let (tx, rx) = std::sync::mpsc::channel();
-    let record = id.record.clone();
-    app.world_mut().resource_mut::<Runtime>().work = Some(Work {
-        identity: id.clone(),
-        task: IoTaskPool::get().spawn(async move {
-            rx.recv().unwrap();
-            Ok(Built {
-                fields: default(),
-                record,
-                meshes: vec![mesh()],
-            })
-        }),
-        started: 0.,
-        progress: Default::default(),
-        observed: 0,
-    });
+    let tx = held_work(&mut app, &id);
     app.world_mut()
         .resource_mut::<TerrainVolumeStreamControl>()
         .editing = true;
@@ -402,13 +388,7 @@ fn volume_stream_real_saved_root_keeps_far_geometry_and_switches_after_joint_ado
         result
     }
     fn queue(app: &mut App, id: &Identity, built: Built) -> Entity {
-        app.world_mut().resource_mut::<Runtime>().work = Some(Work {
-            identity: id.clone(),
-            task: IoTaskPool::get().spawn(async move { Ok(built) }),
-            started: 0.,
-            progress: Default::default(),
-            observed: 0,
-        });
+        queue_work(app, id.clone(), 0., async move { built });
         tick(app, |w| w.resource::<Runtime>().pending.is_some());
         app.world()
             .resource::<Runtime>()

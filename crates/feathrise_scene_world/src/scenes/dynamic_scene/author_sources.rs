@@ -1,6 +1,6 @@
-//! 兼容主对象沿用当前场景的未保存作者版本；其他场景实例和新地形仍严格读取自己的上下文。
+//! 直系地形共享当前场景的只读摆放文档，编辑中的作者资源仍按所选地形隔离。
 use bevy::{ecs::{component::Mutable, system::SystemParam}, prelude::*};
-use feathrise_scene_content::{ActiveDynamicScene, TerrainId};
+use feathrise_scene_content::ActiveDynamicScene;
 use feathrise_scene_core::residency::{InstanceFrame, InstanceResourceTable};
 
 /// 空场景容器只借用自己的空作者资源；它的清理路径不能消费当前地形的预览或保存信用。
@@ -23,6 +23,7 @@ struct AuthorScope<'w, 's> {
     frame: InstanceFrame<'w>,
     active: Res<'w, ActiveDynamicScene>,
     objects: Query<'w, 's, (&'static super::instances::TerrainObjectInstance, &'static super::instances::SubsceneInstance)>,
+    active_batches: Query<'w, 's, (), With<super::instances::SubsceneActive>>,
     registry: Option<Res<'w, feathrise_scene_content::SceneContentRegistry>>,
     manifests: Option<Res<'w, Assets<feathrise_scene_content::SceneManifestAsset>>>,
     target: Option<Res<'w, super::instances::TerrainObjectAuthoringTarget>>,
@@ -35,14 +36,32 @@ impl AuthorScope<'_, '_> {
             || self.active.scene_id.as_ref().and_then(|id| self.registry.as_ref()?.handles(id))
                 .and_then(|handles| self.manifests.as_ref()?.get(&handles.manifest)).is_some_and(|manifest| manifest.terrains.is_some()))
     }
+    fn preparing_selected(&self) -> Option<(Entity, &super::instances::SubsceneInstance)> {
+        let entity = self.frame.instance()?;
+        let (_, node) = self.objects.get(entity).ok()?;
+        (!self.active_batches.contains(node.batch) && self.instance::<super::TerrainVolumeStreamControl>().is_none())
+            .then_some((entity, node))
+    }
     fn instance<T: Resource>(&self) -> Option<Entity> {
         let entity = self.frame.instance()?;
-        let id = self.target.as_ref().and_then(|target| target.scene_id.as_ref().filter(|map| self.active.scene_id.as_ref() == Some(*map))
-            .and(target.applied_id())).cloned().unwrap_or_else(TerrainId::legacy);
-        let id = if std::any::TypeId::of::<T>() == std::any::TypeId::of::<feathrise_scene_content::SceneAuthorPreview>() { TerrainId::legacy() } else { id };
-        if let Ok((object, node)) = self.objects.get(entity)
-            && object.definition.id == id && node.path.instances.is_empty()
-            && self.active.scene_id.as_ref() == Some(&node.source_scene_id) { None } else { Some(entity) }
+        let Ok((object, node)) = self.objects.get(entity) else { return Some(entity); };
+        if !node.path.instances.is_empty() || self.active.scene_id.as_ref() != Some(&node.source_scene_id) {
+            return Some(entity);
+        }
+        // 切回未保存场景时，整图快照也包含未选地形的洞区，正式规划会按 terrain_id 各自筛选。
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<feathrise_scene_content::SceneAuthorPreview>() {
+            return None;
+        }
+        // 同路径的活动地形和隐藏候选可同时存在。窗口请求及联合回执必须由批次独占。
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<super::TerrainVolumePreviewRequest>()
+            && !self.active_batches.contains(node.batch)
+        {
+            return Some(entity);
+        }
+        let selected = super::instances::TerrainObjectAuthoringTarget::selected(
+            self.target.as_deref(), &node.source_scene_id,
+        );
+        (&object.definition.id != selected).then_some(entity)
     }
 }
 
@@ -81,5 +100,46 @@ impl<T: Resource<Mutability = Mutable>> std::ops::DerefMut for TerrainAuthorResM
         if let Some(entity) = self.scope.instance::<T>() {
             self.table.as_mut().and_then(|table| table.values.get_mut(&entity)).expect("地形作者上下文必须已初始化")
         } else { &mut self.root }
+    }
+}
+
+impl TerrainAuthorResMut<'_, '_, super::TerrainVolumeStreamControl> {
+    /// 候选只跟随选中地形的作者输入。忙碌、环带和物理焦点仍写本实例，避免覆盖活动批次。
+    pub(super) fn stream(&mut self) -> &mut super::TerrainVolumeStreamControl {
+        if let Some((entity, _)) = self.scope.preparing_selected() {
+            let table = self.table.as_deref_mut().expect("地形作者上下文必须已初始化");
+            let local = table.values.get_mut(&entity).expect("地形作者上下文必须已初始化");
+            let input = &*self.root;
+            if local.draft != input.draft { local.draft.clone_from(&input.draft); }
+            if local.excluded != input.excluded { local.excluded.clone_from(&input.excluded); }
+            local.editing = input.editing;
+            local.focus_anchor = input.focus_anchor;
+            local.focus_override = input.focus_override;
+            return local;
+        }
+        self
+    }
+}
+
+impl TerrainAuthorResMut<'_, '_, super::TerrainVolumePreviewRequest> {
+    /// 隐藏批次创建之后仍可能落笔。仅在作者根或操作变化时更新借用目标，回执必须重新取得。
+    pub(super) fn follow_author(
+        &mut self,
+        last: &mut Option<(Entity, bool)>,
+        authors: &Query<&super::TerrainVolumeAuthorPreviewRoot>,
+    ) {
+        let Some((entity, node)) = self.scope.preparing_selected() else { return; };
+        let source = self.root.target.as_ref().filter(|t| {
+            t.scene_id == node.source_scene_id && authors.get(t.entity).is_ok_and(|a| a.0 == node.path)
+        });
+        let next = source.map(|t| (t.entity, t.removal));
+        if *last == next { return; }
+        let table = self.table.as_deref_mut().expect("地形作者上下文必须已初始化");
+        let request = table.values.get_mut(&entity).expect("地形作者上下文必须已初始化");
+        let current = request.target.as_ref().map(|t| (t.entity, t.removal));
+        if next != current && (next.is_some() || current == *last) {
+            request.target = source.cloned();
+        }
+        *last = next;
     }
 }

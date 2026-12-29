@@ -112,7 +112,12 @@ pub struct PlacementPlanning {
     pub motion_clips: Option<Arc<SceneMotionClips>>,
     /// 地形域只接管旧图的三维地形记录，场景容器只处理普通实例，防止迁移后重复生成。
     pub terrain_filter: TerrainPlacementFilter,
+    /// 启用的三维根与真实洞口共用全图预算，地形域只向自己的拓扑交付命中部分。
+    pub map_terrain_roots: usize,
+    pub map_terrain_holes: usize,
     pub terrain_patch_count: usize,
+    /// 与普通摆放共用来源、地形归属和全图三维根预算，完整修订采用前不对流送可见。
+    pub streamed_volumes: Vec<ScenePlacementRecord>,
     pub terrain_holes: Vec<feathrise_scene_content::SceneTerrainCutout>,
     pub generation: u32,       // 切换场景代次与后续候选根严格对齐。
     pub revision: u32,         // 文件尝试修订防止迟到规划被采用。

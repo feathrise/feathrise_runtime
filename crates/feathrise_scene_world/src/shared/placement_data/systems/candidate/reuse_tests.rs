@@ -115,6 +115,7 @@ fn begin(app: &mut App, records: Vec<feathrise_scene_content::ScenePlacementReco
     state.pending = Some(super::super::super::resources::PendingPlacementRevision {
         motion_clips: None,
         terrain_patch_count: 0,
+        streamed_volumes: Vec::new(),
         terrain_holes: Default::default(),
         generation: state.generation,
         revision: state.revision,

@@ -50,6 +50,7 @@ pub(crate) fn closing_candidate(id: SceneId, container: Entity) -> ScenePlacemen
         pending: Some(PendingPlacementRevision {
             motion_clips: None,
             terrain_patch_count: 0,
+            streamed_volumes: Vec::new(),
             terrain_holes: Arc::default(),
             generation: 4,
             revision: 9,

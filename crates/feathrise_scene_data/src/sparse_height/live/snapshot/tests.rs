@@ -28,6 +28,65 @@ fn selected(
 }
 
 #[test]
+fn root_identity_distinguishes_same_revision_without_keeping_old_tiles_alive() {
+    let spec = spec();
+    let map = SceneId::parse("MAP-live-generation").unwrap();
+    let key = SparseHeightTileKey { x: 1, z: 2 };
+    let mut live = SparseHeightLiveOverride::default();
+    live.retarget(Some(map.clone()), 1);
+    assert!(live.root_identity().is_none());
+    let old = tile(&spec, key, 2.0);
+    let page = Arc::downgrade(&old);
+    live.publish_tiles(&map, 1, [old]).unwrap();
+    let first = live.root_identity().unwrap();
+    let bounds = live.height_bounds();
+    assert_eq!(first.strong_count(), 1);
+
+    // 仅剩实时源一个强引用时，Arc::make_mut 必须分离弱身份。修订、块数和极值均不变。
+    let mut next = SparseHeightTile::blank(&spec, key).unwrap();
+    next.set([1, 1], spec.encode_height(2.0).unwrap()).unwrap();
+    live.publish_tiles(&map, 1, [Arc::new(next)]).unwrap();
+    let second = live.root_identity().unwrap();
+    assert_eq!(
+        (live.revision(), live.tile_count(), live.height_bounds()),
+        (1, 1, bounds)
+    );
+    assert!(!Weak::ptr_eq(&first, &second));
+    assert!(first.upgrade().is_none());
+    assert!(page.upgrade().is_none());
+    live.clear(2);
+    assert!(live.root_identity().is_none());
+    assert!(second.upgrade().is_none());
+}
+
+#[test]
+fn root_identity_is_shared_until_a_different_page_is_published() {
+    let spec = spec();
+    let map = SceneId::parse("MAP-live-shared").unwrap();
+    let key = SparseHeightTileKey { x: 4, z: 2 };
+    let page = tile(&spec, key, 1.0);
+    let mut live = SparseHeightLiveOverride::default();
+    live.retarget(Some(map.clone()), 1);
+    live.publish_tiles(&map, 1, [page.clone()]).unwrap();
+    let original = live.root_identity().unwrap();
+    let mut branch = live.clone();
+    assert!(Weak::ptr_eq(&original, &branch.root_identity().unwrap()));
+    INDEX_WRITES.with(|count| count.set(0));
+    assert_eq!(branch.publish_tiles(&map, 1, [page.clone()]), Ok(1));
+    assert_eq!(INDEX_WRITES.with(|count| count.get()), 0);
+    assert!(Weak::ptr_eq(&original, &branch.root_identity().unwrap()));
+
+    branch
+        .publish_tiles(&map, 1, [tile(&spec, key, 3.0)])
+        .unwrap();
+    assert!(!Weak::ptr_eq(&original, &branch.root_identity().unwrap()));
+    assert!(Weak::ptr_eq(&original, &live.root_identity().unwrap()));
+    assert!(Arc::ptr_eq(live.tile(key).unwrap(), &page));
+    drop(live);
+    assert!(original.upgrade().is_none());
+}
+
+#[test]
 fn live_snapshot_root_capture_is_constant_and_old_values_survive_later_updates() {
     let spec = spec();
     let map = SceneId::parse("MAP-live-root-snapshot").unwrap();

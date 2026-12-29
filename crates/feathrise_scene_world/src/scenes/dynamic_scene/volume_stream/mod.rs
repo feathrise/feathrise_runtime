@@ -7,7 +7,7 @@ mod systems;
 mod tests;
 mod types;
 use bevy::prelude::*;
-use feathrise_scene_core::residency::SceneInstanceContextAppExt;
+use feathrise_scene_core::residency::{SceneInstanceContextAppExt, SceneResidencyAppExt};
 pub use components::{StreamedVolumeResident, volume_lod_signature};
 pub use display::{VolumeDisplayBuild, VolumeSurfaceFields};
 pub(super) use types::Jobs;
@@ -19,9 +19,10 @@ pub(super) fn install(app: &mut App) {
         .init_instance_resource::<TerrainVolumeStreamControl>()
         .init_instance_resource::<TerrainVolumeStreamStatus>()
         .add_systems(Update, display::release_fields)
-        .add_systems(
+        .add_resident_systems(
             Update,
             systems::drive
+                .after(super::systems::prepare_dynamic_scene_terrain)
                 .in_set(TerrainVolumeStreamSystems::Drive)
                 .before(super::terrain_topology::TerrainTopologySystems::Collect)
                 .run_if(in_state(feathrise_scene_core::state::ScenePhase::Active)),

@@ -1,6 +1,8 @@
 //! 编辑器根作者资源只覆盖当前对象；其他地形严格使用自己的实例资源，防止同SceneId串画布。
 use bevy::prelude::*;
 use feathrise_scene_content::{SceneId, TerrainId};
+use super::super::{TerrainVolumePreviewRequest, TerrainVolumeStreamControl};
+use feathrise_scene_core::residency::{InstanceResourceTable, SceneInstanceOwner};
 
 #[cfg(test)]
 mod inheritance_tests;
@@ -23,22 +25,85 @@ pub struct TerrainAuthoringApply;
 #[derive(Component)]
 pub struct TerrainVolumeAuthorPreviewRoot(pub feathrise_scene_content::SceneInstancePath);
 
+fn selected_in(
+    world: &World,
+    index: &std::collections::BTreeMap<feathrise_scene_content::SceneInstancePath, Entity>,
+) -> Option<Entity> {
+    let scene = world.get_resource::<feathrise_scene_content::ActiveDynamicScene>()?.scene_id.as_ref()?;
+    let id = TerrainObjectAuthoringTarget::selected(world.get_resource(), scene);
+    index.get(&feathrise_scene_content::SceneInstancePath::root(scene.clone()).terrain(id.clone())).copied()
+}
+
+/// 其他实例仍准备时，本对象可能再次落笔。旧的就绪票不能替代新一笔的采用。
+pub(super) fn volume_handoff_ready(
+    world: &World,
+    index: &std::collections::BTreeMap<feathrise_scene_content::SceneInstancePath, Entity>,
+) -> bool {
+    let Some(entity) = selected_in(world, index) else { return true; };
+    let Some(input) = world.get_resource::<TerrainVolumeStreamControl>() else { return true; };
+    if let Some(local) = world.get_resource::<InstanceResourceTable<TerrainVolumeStreamControl>>()
+        .and_then(|table| table.values.get(&entity))
+        && (local.draft != input.draft || local.excluded != input.excluded || local.editing != input.editing)
+    {
+        return false;
+    }
+    let Some(local) = world.get_resource::<InstanceResourceTable<TerrainVolumePreviewRequest>>()
+        .and_then(|table| table.values.get(&entity)) else { return true; };
+    // 上一轮就绪后，旧批次可能已闭洞并回收了作者实体。必须等本批也收齐撤回。
+    if local.target.as_ref().is_some_and(|t| world.get_entity(t.entity).is_err()) {
+        return false;
+    }
+    if !input.editing { return true; }
+    match world.get_resource::<TerrainVolumePreviewRequest>().and_then(|r| r.target.as_ref()) {
+        Some(target) => local.target.as_ref().is_some_and(|t| {
+            t.entity == target.entity && t.removal == target.removal && local.is_adopted(t.entity, t.removal)
+        }),
+        None => local.target.is_none() && local.adopted_root().is_none(),
+    }
+}
+
 pub(super) fn transfer_volume_previews(
     world: &mut World,
     index: &std::collections::BTreeMap<feathrise_scene_content::SceneInstancePath, Entity>,
 ) {
-    let mut query = world.query::<(Entity, &TerrainVolumeAuthorPreviewRoot, Option<&ChildOf>)>();
+    let mut query = world.query::<(Entity, &TerrainVolumeAuthorPreviewRoot, Option<&ChildOf>, Option<&SceneInstanceOwner>)>();
     let pending: Vec<_> = query
         .iter(world)
-        .filter_map(|(entity, source, parent)| {
-            let next = index.get(&source.0)?;
-            parent
-                .is_none_or(|parent| parent.parent() != *next)
-                .then_some((entity, *next))
+        .filter_map(|(entity, source, parent, owner)| {
+            let next = *index.get(&source.0)?;
+            // 同路径可能有被撤回的上一窗口。只接收本批次已确认的那个实体和操作。
+            let table = world.get_resource::<InstanceResourceTable<TerrainVolumePreviewRequest>>()?;
+            let request = table.values.get(&next)?;
+            let target = request.target.as_ref()?;
+            if target.entity != entity || !request.is_adopted(entity, target.removal) {
+                return None;
+            }
+            (parent.is_none_or(|p| p.parent() != next) || owner.is_none_or(|o| o.0 != next))
+                .then_some((entity, next))
         })
         .collect(); // 作者场景最多32区，加上单飞旧/新候选；不扫描正式场景的全部实体。
     for (entity, parent) in pending {
-        world.entity_mut(entity).insert(ChildOf(parent));
+        // 仅更换 ChildOf 不会覆盖已有归属，实例查询也必须与新父级一并切换。
+        world.entity_mut(entity).insert((SceneInstanceOwner(parent), ChildOf(parent)));
+    }
+
+    // 与批次换根同一采用点发布当前作者对象的窗口。原生驻留实体始终归创建它的批次。
+    let Some(entity) = selected_in(world, index) else { return; };
+    if let Some(mut table) = world.get_resource_mut::<InstanceResourceTable<TerrainVolumePreviewRequest>>()
+        && let Some(request) = table.values.get_mut(&entity)
+    {
+        let next = std::mem::take(request);
+        if let Some(mut root) = world.get_resource_mut::<TerrainVolumePreviewRequest>() {
+            *root = next;
+        }
+    }
+    if let Some(table) = world.get_resource::<InstanceResourceTable<TerrainVolumeStreamControl>>()
+        && let Some(local) = table.values.get(&entity)
+    {
+        let output = (local.native_busy, local.retirement_busy, local.physics_focus, local.display_lods.clone());
+        if let Some(mut root) = world.get_resource_mut::<TerrainVolumeStreamControl>() {
+            (root.native_busy, root.retirement_busy, root.physics_focus, root.display_lods) = output;
+        }
     }
 }
 #[derive(Resource, Default)]
@@ -56,6 +121,13 @@ impl TerrainObjectAuthoringTarget {
         self.applied
             .as_ref()
             .and_then(|(_, _, entity)| (*entity != Entity::PLACEHOLDER).then_some(*entity))
+    }
+    /// 切换选择期间仍以已完成交接的对象为准。未选择时由兼容主地形持有根资源。
+    pub(in crate::scenes::dynamic_scene) fn selected<'a>(target: Option<&'a Self>, scene: &SceneId) -> &'a TerrainId {
+        static LEGACY: std::sync::LazyLock<TerrainId> = std::sync::LazyLock::new(TerrainId::legacy);
+        target.and_then(|t| t.applied.as_ref())
+            .filter(|(map, _, _)| map == scene)
+            .map_or(&LEGACY, |(_, id, _)| id)
     }
     pub(crate) fn applied_id(&self) -> Option<&TerrainId> {
         self.applied.as_ref().map(|(_, id, _)| id)
@@ -76,7 +148,7 @@ pub(super) fn rebind_volume_roots(
             super::super::terrain_topology::TerrainVolumePreviewRequest,
         >,
     >,
-    parents: Query<Option<&ChildOf>>,
+    authors: Query<(&TerrainVolumeAuthorPreviewRoot, Option<&ChildOf>, Option<&SceneInstanceOwner>)>,
     mut cursor: Local<Option<feathrise_scene_content::SceneInstancePath>>,
 ) {
     use std::ops::Bound::{Excluded, Unbounded};
@@ -96,10 +168,7 @@ pub(super) fn rebind_volume_roots(
         };
         if let Some(id) = &path.terrain_id {
             let selected = path.instances.is_empty()
-                && target
-                    .applied
-                    .as_ref()
-                    .is_some_and(|(map, selected, _)| map == &path.root_scene_id && selected == id);
+                && TerrainObjectAuthoringTarget::selected(Some(&target), &path.root_scene_id) == id;
             let request = if selected {
                 Some(&*root)
             } else {
@@ -113,11 +182,11 @@ pub(super) fn rebind_volume_roots(
                         .as_ref()
                         .map_or(*id == TerrainId::legacy(), |owner| owner == id)
                 })
-                && parents
-                    .get(preview.entity)
-                    .is_ok_and(|old| old.is_none_or(|old| old.parent() != *parent))
+                && let Ok((source, old, owner)) = authors.get(preview.entity)
+                && &source.0 == path
+                && (old.is_none_or(|old| old.parent() != *parent) || owner.is_none_or(|o| o.0 != *parent))
             {
-                commands.entity(preview.entity).insert(ChildOf(*parent));
+                commands.entity(preview.entity).insert((SceneInstanceOwner(*parent), ChildOf(*parent)));
             }
         }
         *cursor = Some(path.clone());
@@ -200,7 +269,24 @@ fn exchange_previews(world: &mut World, old: Option<Entity>, entity: Entity) {
     swap_preview::<super::super::vegetation::DynamicBladeDraft>(world, old, entity);
     swap_water_preview(world, old, entity);
     swap_preview::<super::super::terrain_topology::TerrainVolumePreviewRequest>(world, old, entity);
-    swap_preview::<super::super::volume_stream::TerrainVolumeStreamControl>(world, old, entity);
+    let limit = world.get_resource::<TerrainVolumeStreamControl>().and_then(|s| s.gpu_storage_limit);
+    swap_preview::<TerrainVolumeStreamControl>(world, old, entity);
+    // 旧归属已经退役时交换会写入默认值；根和停放槽都必须保留宿主上限。
+    if let Some(limit) = limit {
+        world.resource_mut::<TerrainVolumeStreamControl>().gpu_storage_limit = Some(limit);
+    }
+    inherit_volume_limit(world, entity);
+}
+
+/// 独立地形和子图只继承设备能力，不能借用当前作者的草稿、排除项或焦点。
+pub(super) fn inherit_volume_limit(world: &mut World, entity: Entity) {
+    type Controls = feathrise_scene_core::residency::InstanceResourceTable<TerrainVolumeStreamControl>;
+    if let Some(limit) = world.get_resource::<TerrainVolumeStreamControl>().and_then(|s| s.gpu_storage_limit)
+        && let Some(mut table) = world.get_resource_mut::<Controls>()
+        && let Some(control) = table.values.get_mut(&entity)
+    {
+        control.gpu_storage_limit = Some(limit);
+    }
 }
 
 fn swap_water_preview(world: &mut World, old: Option<Entity>, new: Entity) {
@@ -270,23 +356,29 @@ pub(super) fn inherit_previews(
     // 驱动器在resource_scope内持有SubsceneRuntime；旧实例由调用方按稳定路径提供，不能回读World。
     let target = world.resource::<TerrainObjectAuthoringTarget>();
     let root = node.path.instances.is_empty()
-        && (target
-            .applied
-            .as_ref()
-            .is_some_and(|(map, id, _)| map == &node.source_scene_id && id == &object.id)
-            || target.applied.is_none() && object.id == TerrainId::legacy());
+        && TerrainObjectAuthoringTarget::selected(Some(target), &node.source_scene_id) == &object.id;
     inherit::<feathrise_scene_content::SparseHeightLiveOverride>(world, entity, previous, root);
     inherit::<feathrise_scene_content::ScenePuddleLiveOverride>(world, entity, previous, root);
     inherit::<feathrise_scene_content::ScenePuddleSaveHandoff>(world, entity, previous, root);
     inherit::<super::super::surface::DynamicSurfaceAuthorPreview>(world, entity, previous, root);
     inherit::<super::super::vegetation::DynamicBladeDraft>(world, entity, previous, root);
     inherit_water_preview(world, entity, previous, root);
-    inherit::<super::super::terrain_topology::TerrainVolumePreviewRequest>(
-        world, entity, previous, root,
-    );
-    inherit::<super::super::volume_stream::TerrainVolumeStreamControl>(
-        world, entity, previous, root,
-    );
+    // 仅未保存的作者根会在采用点按稳定路径转挂。候选必须独立取得联合回执，
+    // 不得克隆随旧批次退役的原生实体或旧的 adopted / removal 信用。
+    let request = if root {
+        world.get_resource::<TerrainVolumePreviewRequest>()
+    } else {
+        previous.and_then(|old| world.get_resource::<InstanceResourceTable<TerrainVolumePreviewRequest>>()?.values.get(&old))
+    };
+    if let Some(author) = request.and_then(|request| request.target.as_ref())
+        .filter(|t| world.get::<TerrainVolumeAuthorPreviewRoot>(t.entity).is_some_and(|source| source.0 == node.path))
+        .cloned()
+        && let Some(mut table) = world.get_resource_mut::<InstanceResourceTable<TerrainVolumePreviewRequest>>()
+        && let Some(local) = table.values.get_mut(&entity)
+    {
+        local.target = Some(author);
+    }
+    inherit::<TerrainVolumeStreamControl>(world, entity, previous, root);
 }
 
 fn inherit_water_preview(world: &mut World, entity: Entity, previous: Option<Entity>, root: bool) {

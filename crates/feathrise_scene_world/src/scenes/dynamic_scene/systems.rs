@@ -702,18 +702,26 @@ pub(super) fn finalize_dynamic_scene_ready(
     if !dynamic_scene_startup_inputs_ready(&state) {
         return;
     }
-    if state.sparse_height_path.is_some()
-        && volumes
-            .as_deref()
-            .is_some_and(|v| v.scene_id == state.active_scene_id && !v.ready)
-    {
-        status.detail = volumes.as_ref().unwrap().detail.clone();
-        return;
-    }
     if !state.ready_released {
         // 目录和后台几何可以跨过切图帧；两个场景共用 Active，必须按实际场景 ID 交付。
         let Some(scene_id) = state.active_scene_id.as_ref() else { return; };
         if active.scene_id.as_ref() != Some(scene_id) { return; }
+        // 体积首窗和空层回执都属于具体场景根与摆放修订。旧根、等待中的预览或上次修订均不能放行。
+        if state.sparse_height_path.is_some() {
+            let Some(placement) = placements.as_deref().filter(|p| p.scene_id.as_ref() == Some(scene_id)) else { return; };
+            if placement.phase == crate::ScenePlacementRuntimePhase::Failed {
+                status.phase = DynamicSceneRuntimePhase::Failed;
+                status.detail.clone_from(&placement.detail);
+                return;
+            }
+            let Some(volume) = volumes.as_deref() else { return; };
+            if !volume.ready_for(&state, placement) {
+                if !volume.detail.is_empty() && status.phase != DynamicSceneRuntimePhase::Failed {
+                    status.detail.clone_from(&volume.detail);
+                }
+                return;
+            }
+        }
         // 空地形场景的可走地面可以全部来自 GLB 摆放，须先采用同一场景的网格与碰撞。
         if registry.as_deref().and_then(|registry| registry.handles(scene_id))
                 .and_then(|handles| handles.placements.path())
@@ -801,6 +809,39 @@ mod tests {
 
     use bevy::state::app::StatesPlugin; // 最小测试应用显式安装正式状态迁移调度。
     use feathrise_scene_content::{SceneCatalogAsset, SceneId}; // 测试使用正式目录句柄和稳定SceneId类型。
+
+    #[test]
+    fn sparse_startup_requires_the_current_volume_root_and_placement_revision() {
+        let mut app = App::new();
+        let scene = SceneId::parse("MAP-volume-startup").unwrap();
+        let old = app.world_mut().spawn_empty().id();
+        let root = app.world_mut().spawn_empty().id();
+        app.insert_resource(ActiveDynamicScene { scene_id: Some(scene.clone()) })
+            .insert_resource(DynamicSceneRuntimeState {
+                active_scene_id: Some(scene.clone()), root: Some(root),
+                collision_ready: true, surface_ready: true, boundary_ready: true,
+                sparse_clipmap_ready: true, sparse_height_pages_ready: true,
+                sparse_height_path: Some("height".into()), ..default()
+            })
+            .init_resource::<DynamicSceneRuntimeStatus>()
+            .insert_resource(crate::ScenePlacementRuntimeStatus {
+                phase: crate::ScenePlacementRuntimePhase::Ready, scene_id: Some(scene.clone()),
+                revision: 2, ..default()
+            })
+            .add_systems(Update, finalize_dynamic_scene_ready);
+        app.update();
+        assert!(!app.world().resource::<DynamicSceneRuntimeState>().ready_released);
+        for (entity, revision, ready, released) in [
+            (old, 2, true, false), (root, 1, true, false), (root, 2, false, false), (root, 2, true, true),
+        ] {
+            app.insert_resource(super::super::TerrainVolumeStreamStatus {
+                scene_id: Some(scene.clone()), root: Some(entity), placement_revision: Some(revision),
+                ready, ..default()
+            });
+            app.update();
+            assert_eq!(app.world().resource::<DynamicSceneRuntimeState>().ready_released, released);
+        }
+    }
 
     #[test]
     fn sparse_startup_waits_for_fixed_mesh_and_first_height_pages() {

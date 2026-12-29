@@ -15,22 +15,49 @@ use bevy::prelude::*; // Bevy ECS、材质和可见网格。
 use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready}; // 生成组合网格和释放迟到大结果都避开主帧。
 use feathrise_scene_content::{
     ActiveDynamicScene, CompiledDisplayLodPlan, SceneId, SceneManifestAsset,
-    SceneTerrainDisplayLod, SceneTerrainDisplayLodPhase, SceneTerrainDisplayLodStatus, SceneTerrainKind,
-    SparseHeightManifestAsset, SparseHeightSpec, compile_display_lod_plan,
-    default_display_lods_for_spec,
+    SceneTerrainDisplayLodPhase, SceneTerrainDisplayLodStatus, SceneTerrainKind,
+    SparseHeightManifestAsset, SparseHeightSpec, TerrainId, sparse_height_manifest_terrain_id,
 }; // 稀疏作者清单与场景总清单必须相互验证。
+use feathrise_scene_model::pages::{DisplayRefresh, HeightPageJobs, ViewLodKey};
 
 use super::clipmap::{ClipmapBounds, build_display_lod_mesh, snapped_display_focus}; // 可变环带几何和世界固定焦点吸附。
 use super::resources::{DynamicSceneRuntimePhase, DynamicSceneRuntimeState, DynamicSceneRuntimeStatus};
-use super::sparse_lod::{ClipmapViews, ViewLodKey, compile_view_plan};
+use super::sparse_lod::ClipmapViews;
 use crate::shared::scene_residency::ResidentAssetReplay;
 use crate::{DynamicSceneTerrainPrimitive, DynamicSparseClipmapPrimitive, WaterGpuUploadQueue};
+
+// 每次至多校验 64 KiB 的内容摘要，完整目录没有行数截断。调度开销仍须按目标硬件复测。
+const HEIGHT_INDEX_BATCH: usize = 64 * 1024 / 64;
+
+pub(super) fn install_manifest_events(app: &mut App) {
+    use feathrise_scene_core::mesh_asset_versions::install_notified;
+    install_notified::<SceneManifestAsset>(app);
+    install_notified::<SparseHeightManifestAsset>(app);
+}
+
+/// get_mut 写入从本帧即可见，Modified 要到 PostUpdate 才发出。只暂停这段空窗，
+/// 具体清单的换代仍由驻留日志按句柄判断，其他对象的写入不会丢掉已检查的前缀。
+#[derive(SystemParam)]
+struct ManifestEvents<'w, A: Asset> {
+    replay: ResidentAssetReplay<'w, A>,
+    versions: Option<Res<'w, feathrise_scene_core::mesh_asset_versions::AssetVersions<A>>>,
+    assets: Option<Res<'w, Assets<A>>>,
+    events: Option<Res<'w, Messages<AssetEvent<A>>>>,
+}
+impl<A: Asset> ManifestEvents<'_, A> {
+    fn pending(&self) -> bool {
+        self.replay.pending() || self.versions.as_ref().is_some_and(|versions| {
+            self.assets.as_ref().zip(self.events.as_ref())
+                .is_some_and(|(assets, events)| !versions.caught_up_notified(assets.last_changed(), events))
+        })
+    }
+}
 
 /// 暖恢复早于首批通知。各域先消费自己的游标，再等两份清单补齐，保留当前完整显示与碰撞。
 #[derive(SystemParam)]
 pub(crate) struct TerrainManifestReplay<'w> {
-    scene: ResidentAssetReplay<'w, SceneManifestAsset>,
-    height: ResidentAssetReplay<'w, SparseHeightManifestAsset>,
+    scene: ManifestEvents<'w, SceneManifestAsset>,
+    height: ManifestEvents<'w, SparseHeightManifestAsset>,
 }
 
 impl TerrainManifestReplay<'_> {
@@ -94,11 +121,15 @@ pub(super) struct SparseClipmapRuntime {
     root: Option<Entity>,                                 // 父级场景根，切换场景后旧任务结果不得采用。
     path: Option<String>,                                 // 被场景总清单声明的稀疏清单路径。
     manifest: Option<Handle<SparseHeightManifestAsset>>,  // 强句柄维持 AssetServer 生命周期。
+    scene_manifest: Option<AssetId<SceneManifestAsset>>, // 登记表换句柄也必须重新核对投影来源。
+    checked_height: Option<AssetId<SparseHeightManifestAsset>>, // 游标只属于这一高度清单句柄。
     task: Option<Task<Result<BuiltDisplayMesh, String>>>, // 至多一个后台拓扑构建任务。
     release_task: Option<Task<()>>, // 至多一个后台析构任务，避免迟到16MiB结果在主线程释放。
     pending_cpu: Option<BuiltDisplayMesh>, // 等待共享每帧大候选额度，不提前登记Assets。
     building: Option<DisplayBuildIdentity>, // 当前在途身份；新保存只更新desired而不丢句柄。
     pub(super) desired: Option<DisplayBuildIdentity>, // 最新场景清单要求的完整显示计划。
+    pub(super) display_revision: u64, // 仅当完整计划变化时递增，分页据此跳过同窗重复规划。
+    pub(super) desired_applied: bool, // 仅变更时比对已采用计划，稳定帧不反复遍历全部作者档位。
     pub(super) prepared: Option<RegisteredDisplayMesh>, // 已登记但仍未正式采用的唯一Mesh。
     pub(super) applied: Option<DisplayBuildIdentity>, // 当前正式Mesh已经采用的完整身份。
     pub(super) failed: Option<DisplayBuildIdentity>, // 同一失败身份等待新保存，不在稳定帧无限重试。
@@ -108,7 +139,10 @@ pub(super) struct SparseClipmapRuntime {
     authored_plan: Option<CompiledDisplayLodPlan>, // 作者约束只在清单换代时校验；相机派生不能写回它。
     view_lod: Option<ViewLodKey>, // 作者有效档位及覆盖包络稳定时复用现有拓扑。
     pub(super) requested_focus: Option<Vec2>, // 细环共用实际世界相机；全源末档使用稳定均匀布局。
-    pub(super) manifest_dirty: bool, // 仅首载或相关清单事件校验，受检前不可提交旧候选。
+    pub(super) manifest_dirty: bool, // 需要重取总清单并编译显示计划，显示尚未装配时保持等待。
+    height_valid: bool, // 场景、地形、规格和整份高度索引均通过，独立于显示计划与 GPU。
+    notifications_pending: bool, // 本帧资产通知未收齐时暂不开放，旁路资产变更不清空受检进度。
+    height_cursor: usize, // 当前高度来源已通过检查的连续前缀，换代不能沿用。
 }
 
 #[derive(SystemParam)]
@@ -120,12 +154,25 @@ pub(super) struct SparseDisplayUploadAssets<'w> {
 
 /// LOD只取同图的固定大小范围摘要；高山、深谷不能再被当成源Y=0平面。
 #[derive(SystemParam)]
-pub(super) struct SparseDisplayHeights<'w> {
-    live: InstanceRes<'w, feathrise_scene_content::SparseHeightLiveOverride>,
+pub(super) struct SparseDisplayHeights<'w, 's> {
+    live: super::author_sources::TerrainAuthorRes<'w, 's, feathrise_scene_content::SparseHeightLiveOverride>,
     pages: InstanceRes<'w, super::clipmap::SparseHeightPageRuntime>,
+    jobs: Option<Res<'w, HeightPageJobs>>,
+    instances: Query<'w, 's, (&'static super::instances::SubsceneInstance, Option<&'static super::instances::TerrainObjectInstance>)>,
 }
 
-impl SparseDisplayHeights<'_> {
+impl SparseDisplayHeights<'_, '_> {
+    /// 地形对象投影的 scene_id 与兄弟相同，必须再核对这份实例路径和对象定义。
+    fn terrain_owner(&self, scene_id: &SceneId, instance: Option<Entity>) -> Result<Option<&TerrainId>, String> {
+        let Some(instance) = instance else { return Ok(None); };
+        let (node, object) = self.instances.get(instance).map_err(|_| "高度源缺少实例身份")?;
+        let owner = object.map(|object| &object.definition.id);
+        if node.source_scene_id != *scene_id || node.path.terrain_id.as_ref() != owner {
+            return Err("高度源实例与场景或地形对象不一致".into());
+        }
+        Ok(owner)
+    }
+
     fn bounds(&self, map: &SceneId, mut bounds: [f32; 2]) -> [f32; 2] {
         for extra in [
             self.pages.adopted_height_bounds(map),
@@ -181,15 +228,18 @@ impl SparseClipmapRuntime {
     }
 
     /// 体积环带只读已经采用的高度计划，避免新配置与旧高度网格混用。
-    pub(super) fn volume_display_lods(&self, map: &SceneId) -> Option<Vec<feathrise_terrain::volume::sparse::paged::VolumeDisplayLod>> {
+    pub(super) fn volume_display_lods(&self, map: &SceneId, root: Entity)
+        -> Option<impl ExactSizeIterator<Item = feathrise_terrain::volume::sparse::paged::VolumeDisplayLod> + Clone + '_>
+    {
+        if self.root != Some(root) { return None; }
         let (_, plan)=self.blade_geometry(map)?;
         let spacing=self.spec.as_ref()?.actual_spacing_meters;
-        Some(plan.bands.iter().zip(&plan.actual_half_extents_meters).map(|(band, extent)| {
+        Some(plan.bands.iter().zip(&plan.actual_half_extents_meters).map(move |(band, extent)| {
             feathrise_terrain::volume::sparse::paged::VolumeDisplayLod {
                 outer_half_extent_meters: extent[0].max(extent[1]),
                 spacing_meters: spacing[0].min(spacing[1]) as f32 * band.spacing_multiplier as f32,
             }
-        }).collect())
+        }))
     }
     /// 草地与作者地表查询只读取当前已经原子采用的组合网格计划。
     pub(super) fn blade_geometry(
@@ -203,11 +253,55 @@ impl SparseClipmapRuntime {
         .then_some((self.display?, &applied.plan)) // 不能让候选计划提前驱动正式草根或笔刷。
     }
 
+    fn invalidate_height(&mut self) {
+        self.height_valid = false;
+        self.height_cursor = 0;
+        self.manifest_dirty = true;
+    }
+
     /// 热载失败时 Bevy 可能只发失败事件，旧资产仍在。撤销待采用计划，保留已显示版本，等新清单变更重试。
-    fn reject_manifest(&mut self) {
-        self.desired = None;
+    fn reject_manifest(&mut self, meshes: &mut Assets<Mesh>, status: &mut SceneTerrainDisplayLodStatus) {
+        self.invalidate_height();
+        self.reject_display(meshes, status);
+    }
+
+    fn reject_display(&mut self, meshes: &mut Assets<Mesh>, status: &mut SceneTerrainDisplayLodStatus) {
+        self.withdraw_display(meshes, status);
         self.authored_plan = None;
+        self.view_lod = None;
         self.manifest_dirty = false;
+    }
+
+    /// 取消不抢占工作线程。清单持续缺席或失效时也结清已完成的旧任务，防止占满实例席位。
+    fn withdraw_display(&mut self, meshes: &mut Assets<Mesh>, status: &mut SceneTerrainDisplayLodStatus) {
+        self.desired = None;
+        self.desired_applied = false;
+        self.building = None; // 即使清单修复后的计划值相同，也不得采用撤销前的任务。
+        if let Some(prepared) = self.prepared.take() {
+            meshes.remove(prepared.mesh.id());
+        }
+        if let Some(pending) = self.pending_cpu.take() {
+            release_display_mesh_in_background(self, pending);
+        }
+        if let Some(task) = self.task.as_mut()
+            && let Some(result) = check_ready(task)
+        {
+            self.task = None;
+            if let Ok(built) = result {
+                status.work.mesh_discarded = status.work.mesh_discarded.saturating_add(1);
+                release_display_mesh_in_background(self, built);
+            }
+        }
+    }
+
+    /// 分页和碰撞共用清单受检结果。换源、跨帧校验、错误重试期间不发布部分目录。
+    pub(in crate::scenes::dynamic_scene) fn validated_height(
+        &self, scene_id: &SceneId, root: Entity, path: &str, manifest: AssetId<SparseHeightManifestAsset>,
+    ) -> bool {
+        self.height_valid && !self.notifications_pending
+            && self.scene_id.as_ref() == Some(scene_id) && self.root == Some(root)
+            && self.path.as_deref() == Some(path) && self.checked_height == Some(manifest)
+            && self.manifest.as_ref().map(Handle::id) == Some(manifest)
     }
 
     /// 分页器只读取当前场景根的最新编译计划，不能用已采用旧计划冒充新候选。
@@ -215,14 +309,16 @@ impl SparseClipmapRuntime {
         &self,          // 当前显示LOD单飞状态。
         scene_id: &SceneId, // 分页器正在处理的场景身份。
         root: Entity,   // 分页器正在处理的场景根。
-    ) -> Option<&CompiledDisplayLodPlan> {
-        if self.manifest_dirty {
+        path: &str,
+        manifest: AssetId<SparseHeightManifestAsset>,
+    ) -> Option<(&CompiledDisplayLodPlan, u64)> {
+        if self.manifest_dirty || !self.validated_height(scene_id, root, path, manifest) {
             return None;
         }
         self.desired
             .as_ref()
             .filter(|identity| identity.scene_id == *scene_id && identity.root == root)
-            .map(|identity| &identity.plan) // 完整计划引用不复制作者列表或环带。
+            .map(|identity| (&identity.plan, self.display_revision)) // 完整计划引用不复制作者列表或环带。
     }
 }
 
@@ -248,27 +344,23 @@ fn release_display_mesh_in_background(clipmap: &mut SparseClipmapRuntime, built:
     }));
 }
 
-/// 缺字段旧图生成只用于运行时的等价临时列表；不会回写场景清单。
-fn plan_for(
-    spec: &SparseHeightSpec,                        // 当前受检稀疏高度规格。
-    explicit_lods: Option<&[SceneTerrainDisplayLod]>, // Some仅来自作者显式字段。
-) -> Result<CompiledDisplayLodPlan, String> {
-    let legacy_equivalent; // 仅None分支持有临时默认列表。
-    let lods = if let Some(explicit) = explicit_lods {
-        explicit // 显式作者值不排序、不钳制也不修复。
-    } else {
-        legacy_equivalent = default_display_lods_for_spec(spec)?; // 精确复现64半格逐级翻倍。
-        &legacy_equivalent // 临时借用到本函数结束。
-    };
-    compile_display_lod_plan(spec, lods) // 量化、补带、Mesh和页预算统一预检。
-}
-
 /// 稀疏作者清单必须与已登记的场景总清单描述完全同源。
 fn validate_sparse_manifest(
     scene_id: &SceneId,
+    owner: Option<&TerrainId>,
     map: &SceneManifestAsset,
     sparse: &SparseHeightManifestAsset,
-) -> Result<CompiledDisplayLodPlan, String> {
+    clipmap: &mut SparseClipmapRuntime,
+) -> Result<bool, String> {
+    let path = clipmap.path.as_deref().ok_or("缺少稀疏高度清单路径")?;
+    let terrain = sparse_height_manifest_terrain_id(scene_id, path)?;
+    // 路径与清单命名空间严格一致。旧主目录只能归属传统根或兼容主地形对象。
+    if map.terrain.height_path.as_deref() != Some(path)
+        || sparse.manifest.terrain_id != terrain
+        || !(terrain.as_ref() == owner || terrain.is_none() && owner == Some(&TerrainId::legacy()))
+    {
+        return Err(format!("场景{scene_id}的高度清单路径或地形对象不一致"));
+    }
     let spec = &sparse.manifest.spec;
     if sparse.manifest.scene_id != *scene_id
         || map.id != *scene_id
@@ -277,13 +369,16 @@ fn validate_sparse_manifest(
         || spec.world_max != map.world_max
         || spec.base_height != map.terrain.base_height
         || spec.height_scale != map.terrain.height_scale
-        || spec.cells[0] + 1 != u64::from(map.terrain.resolution[0])
-        || spec.cells[1] + 1 != u64::from(map.terrain.resolution[1])
+        || spec.cells[0].checked_add(1) != Some(u64::from(map.terrain.resolution[0]))
+        || spec.cells[1].checked_add(1) != Some(u64::from(map.terrain.resolution[1]))
     {
         return Err(format!("场景{scene_id}的稀疏高度规格与场景总清单不一致"));
     }
-    sparse.manifest.validate()?; // AssetLoader 已验证；热更采用前仍显式检查格式契约。
-    plan_for(spec, map.terrain.display_lods.as_deref())
+    if clipmap.spec.as_ref().is_some_and(|old| old != spec) {
+        return Err(format!("场景{scene_id}的Clipmap格距或边界热更需要重新载入场景，保留上一完整地形"));
+    }
+    // 正式加载器已在后台校验。直接注入 Assets 的来源仍可能未经检查，分页与碰撞共用一次结果。
+    sparse.manifest.validate_batch(&mut clipmap.height_cursor, HEIGHT_INDEX_BATCH)
 }
 
 /// 首载、切换场景及清单热更驱动一个有界网格任务；完成后才生成正式可见源。
@@ -311,27 +406,25 @@ pub(super) fn drive_sparse_clipmap(
 ) {
     poll_display_mesh_release(&mut clipmap); // 无论清单是否就绪，都持续归还有界后台释放槽位。
     let (Some(scene_id), Some(root), Some(path)) = (
-        active_scene.scene_id.as_ref(),
+        active_scene.scene_id.as_ref().filter(|id| runtime.active_scene_id.as_ref() == Some(*id)),
         runtime.root,
         runtime.sparse_height_path.as_deref(),
     ) else {
+        if clipmap.scene_id.is_some() {
+            clipmap.invalidate_height();
+            clipmap.withdraw_display(&mut gpu.meshes, &mut display_status);
+        }
         return; // 旧 GLB 场景或总清单仍在等待，稀疏系统没有写权限。
     };
     if clipmap.scene_id.as_ref() != Some(scene_id)
         || clipmap.root != Some(root)
         || clipmap.path.as_deref() != Some(path)
     {
-        if let Some(prepared) = clipmap.prepared.take() {
-            gpu.meshes.remove(prepared.mesh.id()); // 切换场景立即回收尚未提交的候选Mesh，正式旧图由场景根生命周期处理。
-        }
+        clipmap.withdraw_display(&mut gpu.meshes, &mut display_status);
         clipmap.scene_id = Some(scene_id.clone());
         clipmap.root = Some(root);
         clipmap.path = Some(path.to_owned());
         clipmap.manifest = Some(asset_server.load(path.to_owned()));
-        clipmap.desired = None; // 在途旧任务继续占用唯一槽位，完成后因身份不匹配被丢弃。
-        if let Some(pending) = clipmap.pending_cpu.take() {
-            release_display_mesh_in_background(&mut clipmap, pending); // 未登记CPU候选不得跨场景复用，也不在切换场景帧析构。
-        }
         clipmap.applied = None; // 新根没有任何正式显示身份。
         clipmap.failed = None; // 新场景从独立事务重新开始。
         clipmap.bounds = None;
@@ -340,7 +433,7 @@ pub(super) fn drive_sparse_clipmap(
         clipmap.authored_plan = None;
         clipmap.view_lod = None;
         clipmap.requested_focus = None;
-        clipmap.manifest_dirty = true;
+        clipmap.invalidate_height();
         *display_status = SceneTerrainDisplayLodStatus {
             scene_id: Some(scene_id.clone()),                   // 新场景先隔离旧诊断。
             phase: SceneTerrainDisplayLodPhase::Queued,       // 等待两份清单完成受检。
@@ -357,91 +450,146 @@ pub(super) fn drive_sparse_clipmap(
         .and_then(|catalog| catalog.handles(scene_id))
         .map(|handles| handles.manifest.id()); // 场景资料保存只修改总清单，不会触发高度清单事件。
     let scene_changed = terrain_asset_changed(&mut asset_events.p0(), scene_manifest_id);
-    clipmap.manifest_dirty |= sparse_changed || scene_changed;
-    if replay.pending() {
+    if scene_changed || clipmap.scene_manifest != scene_manifest_id {
+        // 总清单单独变动需重核对象与规格，未变的高度索引保留受检前缀。
+        clipmap.scene_manifest = scene_manifest_id;
+        clipmap.height_valid = false;
+        clipmap.manifest_dirty = true;
+    }
+    if sparse_changed || clipmap.checked_height != Some(handle.id()) {
+        clipmap.invalidate_height();
+        clipmap.checked_height = Some(handle.id());
+    }
+    clipmap.notifications_pending = replay.pending();
+    if clipmap.notifications_pending {
+        return;
+    }
+    if scene_manifest_id.is_some_and(|id| matches!(asset_server.load_state(id), LoadState::Failed(_))) {
+        // 总清单损坏时 Bevy 仍可能保留旧资产。失败由场景域报告，直接注入的未托管句柄仍可受检。
+        clipmap.reject_manifest(&mut gpu.meshes, &mut display_status);
         return;
     }
     if matches!(asset_server.load_state(handle.id()), LoadState::Failed(_)) {
         status.phase = DynamicSceneRuntimePhase::Failed;
         status.detail = format!("场景{scene_id}稀疏高度清单加载失败：{path}");
-        clipmap.reject_manifest();
+        clipmap.reject_manifest(&mut gpu.meshes, &mut display_status);
         return; // 失败不发布空白伪地形，也不撤销旧完整版本。
     }
-    let mut authoring_changed = false;
-    if clipmap.manifest_dirty {
-        let Some(sparse) = sparse_assets.get(&handle) else {
-            return; // AssetServer 后台读取未完成。
-        };
+    let Some(sparse) = sparse_assets.get(&handle) else {
+        clipmap.invalidate_height();
+        clipmap.withdraw_display(&mut gpu.meshes, &mut display_status);
+        return; // AssetServer 后台读取未完成。
+    };
+    let map = if clipmap.manifest_dirty {
         let Some(map) = registry
             .as_deref()
             .and_then(|catalog| catalog.handles(scene_id))
             .and_then(|handles| scenes.get(&handles.manifest))
         else {
+            clipmap.invalidate_height();
+            clipmap.withdraw_display(&mut gpu.meshes, &mut display_status);
             return; // 场景总清单仍在异步加载。
         };
-        display_status.scene_id = Some(scene_id.clone()); // 当前清单诊断只属于当前场景。
-        display_status.saved_lods = map.terrain.display_lods.clone(); // None继续明确表示兼容自动模式。
-        let plan = match validate_sparse_manifest(scene_id, map, sparse) {
+        if !clipmap.height_valid {
+            match heights.terrain_owner(scene_id, frame.instance())
+                .and_then(|owner| validate_sparse_manifest(scene_id, owner, map, sparse, &mut clipmap))
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    // 未受检尾项可能使整份清单失败。旧地面继续可用，未完成的目录不对外开放。
+                    clipmap.withdraw_display(&mut gpu.meshes, &mut display_status);
+                    return;
+                }
+                Err(error) => {
+                    status.phase = DynamicSceneRuntimePhase::Failed;
+                    status.detail.clone_from(&error);
+                    display_status.phase = SceneTerrainDisplayLodPhase::Failed;
+                    display_status.detail = error;
+                    clipmap.reject_manifest(&mut gpu.meshes, &mut display_status);
+                    return;
+                }
+            }
+            let spec = &sparse.manifest.spec;
+            clipmap.spec = Some(spec.clone());
+            clipmap.bounds = ClipmapBounds::new(
+                Vec2::from_array(spec.world_min), Vec2::from_array(spec.world_max),
+            ).ok();
+            clipmap.height_valid = true; // 碰撞从这里即可读取，与显示档位、Mesh 和 GPU 均无关。
+        }
+        Some(map)
+    } else {
+        None
+    };
+    let Some(jobs) = heights.jobs.as_deref() else {
+        clipmap.manifest_dirty = clipmap.height_valid; // 已受检高度可独立使用，装配后再编译显示。
+        clipmap.withdraw_display(&mut gpu.meshes, &mut display_status);
+        return;
+    };
+    let authoring_changed = map.is_some();
+    if let Some(map) = map {
+        display_status.scene_id = Some(scene_id.clone());
+        display_status.saved_lods.clone_from(&map.terrain.display_lods);
+        let plan = match (jobs.authored)(&sparse.manifest.spec, map.terrain.display_lods.as_deref()) {
             Ok(plan) => plan,
             Err(error) => {
-                status.phase = DynamicSceneRuntimePhase::Failed;
-                status.detail.clone_from(&error);
+                if clipmap.applied.is_none() {
+                    status.phase = DynamicSceneRuntimePhase::Failed;
+                    status.detail.clone_from(&error);
+                }
                 display_status.phase = SceneTerrainDisplayLodPhase::Failed;
                 display_status.detail = error;
-                clipmap.reject_manifest();
+                clipmap.reject_display(&mut gpu.meshes, &mut display_status);
                 return;
             }
         };
-        if clipmap
-            .spec
-            .as_ref()
-            .is_some_and(|spec| spec != &sparse.manifest.spec)
-        {
-            // 显示自己约束热更规格，不借旧碰撞运行时判断。
-            status.detail =
-                format!("场景{scene_id}的Clipmap格距或边界热更需要重新载入场景，保留上一完整地形");
-            display_status.phase = SceneTerrainDisplayLodPhase::Failed;
-            display_status.detail.clone_from(&status.detail); // 显示域单独回显失败且保留旧版。
-            clipmap.reject_manifest();
-            return;
-        }
-        clipmap.spec = Some(sparse.manifest.spec.clone()); // 固定大小元数据快照。
-        let bounds = ClipmapBounds::new(
-            Vec2::from_array(sparse.manifest.spec.world_min),
-            Vec2::from_array(sparse.manifest.spec.world_max),
-        );
-        clipmap.bounds = bounds.ok(); // 前置规格验证已确保场景矩形有效。
         clipmap.manifest_dirty = false;
         clipmap.authored_plan = Some(plan);
-        authoring_changed = true;
     }
-    let view = views.resolve(runtime.for_instance(None).and_then(|state| state.camera));
-    let choice = view.and_then(|view| view.choice(clipmap.spec.as_ref()?, frame.frame(),
-        heights.bounds(scene_id, sparse_assets.get(&handle)?.manifest.height_bounds()),
-        clipmap.view_lod, clipmap.authored_plan.as_ref()?));
-    let next_plan = if let Some((focus, key)) = choice {
-        if authoring_changed || clipmap.view_lod != Some(key) {
-            match compile_view_plan(clipmap.spec.as_ref().unwrap(), clipmap.authored_plan.as_ref().unwrap(), key) {
+    let refresh = match (&clipmap.spec, &clipmap.authored_plan) {
+        (Some(spec), Some(authored)) => {
+            let camera = views.resolve(runtime.for_instance(None).and_then(|state| state.camera));
+            (jobs.refresh)(
+                spec, authored, camera.map(|view| frame.to_local(view.position)),
+                heights.bounds(scene_id, sparse.manifest.height_bounds()),
+                clipmap.view_lod, authoring_changed,
+            )
+        }
+        _ => DisplayRefresh::Hold,
+    };
+    let next_plan = match refresh {
+        DisplayRefresh::Hold => None,
+        DisplayRefresh::UseAuthored => {
+            // 切换相机的空窗仍沿用最后焦点，但重新取得视口后必须恢复相机派生计划。
+            clipmap.view_lod = None;
+            clipmap.authored_plan.clone()
+        }
+        DisplayRefresh::Follow(focus) => {
+            if clipmap.desired.is_some() {
+                clipmap.requested_focus = Some(focus);
+            }
+            None
+        }
+        DisplayRefresh::Rebuild { focus, key, plan } => {
+            clipmap.view_lod = Some(key);
+            match plan {
                 Ok(plan) => {
-                    clipmap.view_lod = Some(key);
                     clipmap.requested_focus = Some(focus);
                     Some(plan)
                 }
                 Err(error) => {
+                    // 同一失败档不逐帧再编译。撤销候选资格，迟到 Mesh 或 GPU 回执不能替换旧显示。
+                    clipmap.withdraw_display(&mut gpu.meshes, &mut display_status);
                     display_status.phase = SceneTerrainDisplayLodPhase::Failed;
                     display_status.detail = format!("相机LOD计划无效：{error}");
                     if clipmap.applied.is_none() {
-                        // 首载没有可保留的画面，必须把失败交给加载门，不能永久等待地表和首屏。
                         status.phase = DynamicSceneRuntimePhase::Failed;
                         status.detail.clone_from(&display_status.detail);
                     }
                     None
                 }
             }
-        } else { clipmap.requested_focus = Some(focus); None }
-    } else if authoring_changed || clipmap.desired.is_none() {
-        clipmap.authored_plan.clone() // 相机尚未取得视口尺寸时，保留合法作者显示作为启动托底。
-    } else { None };
+        }
+    };
     if let Some(plan) = next_plan {
         let desired = DisplayBuildIdentity {
             scene_id: scene_id.clone(), // 与总清单稳定ID绑定。
@@ -449,6 +597,7 @@ pub(super) fn drive_sparse_clipmap(
             plan,                   // 完整作者、量化环带和预算身份。
         };
         if clipmap.desired.as_ref() != Some(&desired) {
+            clipmap.building = None; // 旧任务仍占槽，但不因焦点 A→B→A 恢复资格。
             if clipmap
                 .prepared
                 .as_ref()
@@ -465,7 +614,9 @@ pub(super) fn drive_sparse_clipmap(
                 let pending = clipmap.pending_cpu.take().expect("上方已确认旧CPU候选存在");
                 release_display_mesh_in_background(&mut clipmap, pending); // 再次保存不让大型旧结果在主线程析构。
             }
+            clipmap.desired_applied = clipmap.applied.as_ref() == Some(&desired);
             clipmap.desired = Some(desired); // 连续保存只覆盖一个最新期望。
+            clipmap.display_revision = clipmap.display_revision.wrapping_add(1);
             clipmap.failed = None; // 新配置修订允许从失败旧候选恢复。
             display_status.phase = SceneTerrainDisplayLodPhase::Queued;
             display_status.detail = if display_status.saved_lods.is_some() {
@@ -482,7 +633,7 @@ pub(super) fn drive_sparse_clipmap(
             let built = match result {
                 Ok(built) => built, // 身份仍须与最新期望逐值比较。
                 Err(error) => {
-                    if building.as_ref() == clipmap.desired.as_ref() {
+                    if building.is_some() && building.as_ref() == clipmap.desired.as_ref() {
                         status.phase = DynamicSceneRuntimePhase::Failed;
                         status.detail.clone_from(&error);
                         display_status.phase = SceneTerrainDisplayLodPhase::Failed;
@@ -492,7 +643,7 @@ pub(super) fn drive_sparse_clipmap(
                     return; // 下一帧再为最新期望启动唯一新任务。
                 }
             };
-            if clipmap.desired.as_ref() != Some(&built.identity) {
+            if building.is_none() || clipmap.desired.as_ref() != Some(&built.identity) {
                 display_status.work.mesh_discarded = display_status.work.mesh_discarded.saturating_add(1);
                 release_display_mesh_in_background(&mut clipmap, built); // 连续保存或切换场景后的迟到Mesh不登记到Assets。
                 return;
@@ -575,7 +726,7 @@ pub(super) fn drive_sparse_clipmap(
         && clipmap.release_task.is_none()
         && clipmap.pending_cpu.is_none()
         && clipmap.prepared.is_none()
-        && clipmap.desired != clipmap.applied
+        && !clipmap.desired_applied
         && clipmap.desired != clipmap.failed
         && let (Some(identity), Some(spec)) = (clipmap.desired.clone(), clipmap.spec.as_ref())
     {
@@ -623,21 +774,27 @@ pub(super) fn follow_sparse_clipmap(
         clipmap.spec.as_ref(),
     )
     {
-        // 子场景不创建相机，其局部runtime.camera始终为空；必须显式读取父世界唯一玩法相机。
-        // 编辑焦点优先且不依赖玩法相机存在，保留完整Y后再逆变换，支持旋转/缩放的独立网格。
-        let world_focus = authoring_views
-            .iter()
-            .find_map(|(camera, view)| camera.is_active.then_some(
-                Vec3::new(view.focus_xz.x, view.focus_y, view.focus_xz.y)))
-            .or_else(|| {
-                let camera = runtime.for_instance(None)?.camera?;
-                camera_transforms.get(camera).ok().map(GlobalTransform::translation)
-            });
         let focus = if let Some(focus) = clipmap.requested_focus {
-            // 新精度/新页窗口尚未完整采用时冻结旧中心；不能让旧Mesh先滑到缺页区。
-            if clipmap.applied != clipmap.desired || !pages.resident_window_is_current() { return; }
+            if clipmap.notifications_pending || clipmap.manifest_dirty
+                || !clipmap.desired_applied || !pages.resident_window_is_current()
+            {
+                return;
+            }
             focus
         } else {
+            // 已采用窗口没有新的有效机位时，分页按现有中心规划，禁止绕过它直接移到另一个相机位置。
+            if clipmap.applied.is_some() {
+                return;
+            }
+            // 子场景沿用父世界相机。编辑焦点优先，保留完整Y后再逆变换。
+            let world_focus = authoring_views
+                .iter()
+                .find_map(|(camera, view)| camera.is_active.then_some(
+                    Vec3::new(view.focus_xz.x, view.focus_y, view.focus_xz.y)))
+                .or_else(|| {
+                    let camera = runtime.for_instance(None)?.camera?;
+                    camera_transforms.get(camera).ok().map(GlobalTransform::translation)
+                });
             let Some(world_focus) = world_focus else { return; };
             frame.to_local(world_focus).xz() // 首帧相机尚未发布投影尺寸时沿用已有显示。
         };
@@ -659,7 +816,11 @@ pub(super) fn follow_sparse_clipmap(
 
 #[cfg(test)]
 #[path = "sparse_view_tests.rs"]
-mod view_tests;
+pub(super) mod view_tests;
+
+#[cfg(test)]
+#[path = "sparse_refresh_tests.rs"]
+mod refresh_tests;
 
 /// 离开动态场景时释放句柄并把仍可能产出大型CPU结果的任务交给后台完成。
 pub(super) fn clear_sparse_clipmap(
@@ -686,6 +847,7 @@ pub(super) fn clear_sparse_clipmap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use feathrise_scene_terrain::pages::HEIGHT_PAGE_JOBS;
 
     #[test]
     fn terrain_manifest_replay_reaches_display_collision_and_rotated_instances_once() {
@@ -778,19 +940,21 @@ mod tests {
             .init_resource::<DynamicSceneRuntimeStatus>()
             .init_resource::<SceneTerrainDisplayLodStatus>()
             .init_resource::<super::super::clipmap::SparseHeightPageRuntime>();
+        install_manifest_events(&mut app);
         let server = app.world().resource::<AssetServer>().clone();
         let handle = server.load::<SparseHeightManifestAsset>(path.clone());
-        let wait = |app: &mut App, failed: bool| {
+        let height_id = handle.id().untyped();
+        let wait = |app: &mut App, asset: bevy::asset::UntypedAssetId, failed: bool| {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 app.update();
-                let state = server.load_state(handle.id());
+                let state = server.load_state(asset);
                 if (failed && state.is_failed()) || (!failed && state.is_loaded()) { break; }
-                assert!(Instant::now() < deadline, "高度清单未完成加载：{state:?}");
+                assert!(Instant::now() < deadline, "清单 {asset:?} 未完成加载：{state:?}");
                 std::thread::sleep(Duration::from_millis(1));
             }
         };
-        wait(&mut app, false);
+        wait(&mut app, height_id, false);
         let root = app.world_mut().spawn_empty().id();
         let mut map: SceneManifestAsset = serde_json::from_value(serde_json::json!({
             "schema_version": feathrise_scene_content::SCENE_SCHEMA_VERSION, "id": id,
@@ -798,50 +962,75 @@ mod tests {
             "world_min": [0, 0], "world_max": [64, 64], "default_spawn": [0, 0, 0]
         })).unwrap();
         map.terrain.kind = SceneTerrainKind::SparseClipmap;
+        map.terrain.height_path = Some(path.clone());
         map.terrain.base_height = spec.base_height;
         map.terrain.height_scale = spec.height_scale;
         map.terrain.resolution = [65, 65];
-        let manifest = app.world_mut().resource_mut::<Assets<SceneManifestAsset>>().add(map);
+        let map_path = format!("scenes/{id}/scene.scene_manifest.json");
+        let map_bytes = serde_json::to_vec(&map).unwrap();
+        files.insert_asset(Path::new(&map_path), map_bytes.clone());
+        let manifest = server.load::<SceneManifestAsset>(map_path.clone());
+        let map_id = manifest.id().untyped();
+        wait(&mut app, map_id, false);
         app.world_mut().resource_mut::<SceneContentRegistry>().scenes.insert(id.clone(), SceneContentHandles {
             manifest, placements: default(), portals: default(), characters_path: None,
             surface: None, vegetation: None, water: None, boundaries: None,
         });
         app.world_mut().resource_mut::<ActiveDynamicScene>().select(id.clone());
         let mut runtime = DynamicSceneRuntimeState::default();
+        runtime.active_scene_id = Some(id.clone());
         runtime.root = Some(root);
         runtime.sparse_height_path = Some(path.clone());
-        let previous = DisplayBuildIdentity { scene_id: id.clone(), root, plan: plan_for(&spec, None).unwrap() };
+        let previous = DisplayBuildIdentity { scene_id: id.clone(), root, plan: (HEIGHT_PAGE_JOBS.authored)(&spec, None).unwrap() };
         app.insert_resource(runtime)
+            .insert_resource(HEIGHT_PAGE_JOBS)
             .insert_resource(SparseClipmapRuntime {
                 scene_id: Some(id.clone()), root: Some(root), path: Some(path.clone()), manifest: Some(handle.clone()),
                 applied: Some(previous.clone()), manifest_dirty: true, ..default()
             })
             .add_systems(Update, drive_sparse_clipmap);
         for _ in 0..3 { app.update(); } // 首载通知结清，发布门现持有可预热的同计划页候选。
-        assert!(app.world().resource::<SparseClipmapRuntime>().desired_display_plan(&id, root).is_some());
+        assert!(app.world().resource::<SparseClipmapRuntime>().desired_display_plan(&id, root, &path, handle.id()).is_some());
 
         // 同句柄读到坏 JSON 后 Assets 仍保留旧值，不能等不存在的 Modified 才撤回预热资格。
         files.insert_asset_text(Path::new(&path), "{");
         server.reload(path.clone());
-        wait(&mut app, true);
+        wait(&mut app, height_id, true);
         app.update();
         let clipmap = app.world().resource::<SparseClipmapRuntime>();
         assert_eq!(clipmap.applied.as_ref(), Some(&previous));
-        assert!(clipmap.desired_display_plan(&id, root).is_none());
+        assert!(clipmap.desired_display_plan(&id, root, &path, handle.id()).is_none());
         assert!(clipmap.desired.is_none(), "加载失败后，旧 GPU 回执不能覆盖正式显示");
 
         files.insert_asset(Path::new(&path), data);
         server.reload(path.clone());
-        wait(&mut app, false);
+        wait(&mut app, height_id, false);
         app.update();
         assert_eq!(app.world().resource::<SparseClipmapRuntime>().desired.as_ref(), Some(&previous));
+
+        // 总清单同句柄重载失败，旧高度文件仍合法。缓存中的旧总清单也不能继续许可新候选。
+        files.insert_asset_text(Path::new(&map_path), "{");
+        server.reload(map_path.clone());
+        wait(&mut app, map_id, true);
+        app.update();
+        let clipmap = app.world().resource::<SparseClipmapRuntime>();
+        assert!(!clipmap.validated_height(&id, root, &path, handle.id()));
+        assert!(clipmap.desired.is_none());
+        assert_eq!(clipmap.applied.as_ref(), Some(&previous));
+        files.insert_asset(Path::new(&map_path), map_bytes);
+        server.reload(map_path);
+        wait(&mut app, map_id, false);
+        app.update();
+        let clipmap = app.world().resource::<SparseClipmapRuntime>();
+        assert!(clipmap.validated_height(&id, root, &path, handle.id()));
+        assert_eq!(clipmap.desired.as_ref(), Some(&previous));
     }
 
     #[test]
     fn max_scene_config_is_bounded_and_covers_edge_view() {
         let spec =
             SparseHeightSpec::new([0.0, 0.0], [8192.0, 8192.0], 0.125, -1024.0, 2048.0).unwrap(); // 最大允许尺寸和最密作者格距。
-        let plan = plan_for(&spec, None).unwrap(); // 缺字段走兼容自动计划但不写回清单。
+        let plan = (HEIGHT_PAGE_JOBS.authored)(&spec, None).unwrap(); // 缺字段走兼容自动计划但不写回清单。
         assert_eq!(plan.bands.len(), 11); // 半径从8米扩到8192米。
         assert!(plan.mesh_bytes < 16 * 1024 * 1024); // 共享编译预算通过。
         assert_eq!(

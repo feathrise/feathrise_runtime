@@ -8,7 +8,7 @@ use bevy::prelude::*; // Entity、Transform、Rect与Resource。
 use bevy::world_serialization::WorldAsset;
 use feathrise_scene_content::{
     BuildingWorldQuad, SceneId,
-    SceneMotionAsset, SceneMotionClips, ScenePlacementsAsset,
+    SceneMotionAsset, SceneMotionClips, ScenePlacementRecord, ScenePlacementsAsset,
 }; // 增量规划冻结输入资产身份和单记录快照。
 use feathrise_scene_core::state::ScenePhase; // 识别切换场景并清理旧实例。
 
@@ -136,6 +136,7 @@ pub(crate) use feathrise_scene_model::planning::{PendingPlacementPlan, Placement
 pub(crate) struct PendingPlacementRevision {
     pub(crate) motion_clips: Option<Arc<SceneMotionClips>>,
     pub(crate) terrain_patch_count: usize,
+    pub(crate) streamed_volumes: Vec<ScenePlacementRecord>,
     pub(crate) terrain_holes: Arc<[feathrise_scene_content::SceneTerrainCutout]>, // 至多32个完整世界洞口，只在全记录通过后发布。
     pub(crate) generation: u32,
     pub(crate) revision: u32,
@@ -295,6 +296,8 @@ pub(crate) struct ScenePlacementRuntimeState {
     pub(crate) source_previews_revision: u64, // 冻结来源映射变化时撤销整个旧规划和候选。
     pub(crate) terrain_mesh_generation: Option<[u32; 2]>,
     pub(crate) terrain_patch_active: bool,
+    /// 只随正式 revision 交接，避免流送另读磁盘目录而跳过作者预览、GLB 配对或实例筛选。
+    pub(crate) streamed_volumes: Vec<ScenePlacementRecord>,
     pub(crate) terrain_holes_applied: Arc<[feathrise_scene_content::SceneTerrainCutout]>, // 地形物理发布后才放行同一摆放候选。
     pub(crate) dirty: bool,
     pub(crate) active_scene: Option<ScenePhase>,
@@ -334,6 +337,7 @@ impl Default for ScenePlacementRuntimeState {
             source_previews_revision: 0,
             terrain_mesh_generation: None,
             terrain_patch_active: false,
+            streamed_volumes: Vec::new(),
             terrain_holes_applied: Arc::default(),
             dirty: true,
             active_scene: None,

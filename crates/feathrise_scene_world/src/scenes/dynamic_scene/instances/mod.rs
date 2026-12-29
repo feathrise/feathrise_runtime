@@ -61,7 +61,7 @@ pub(super) fn install(app: &mut App) {
     app.init_resident_resource::<resources::SubsceneRuntime>()
         .init_resource::<TerrainInstanceLookup>() // 与driver的Runtime resource_scope独立，候选子调度持续可读。
         .init_resource::<TerrainObjectTransformPreview>()
-        .init_resource::<TerrainObjectAuthoringTarget>()
+        .init_resident_resource::<TerrainObjectAuthoringTarget>() // 暖恢复时所选对象必须与停放的预览、实例表同步。
         .init_resource::<TerrainObjectEditorVisibility>()
         .init_resource::<authoring_target::EmptyTerrainGround>()
         .init_resident_resource::<SubsceneRuntimeStatus>()
@@ -111,6 +111,7 @@ pub(super) fn install(app: &mut App) {
     install_instance_asset_journal::<SceneVegetationAsset>(app);
     install_instance_asset_journal::<SceneWaterAsset>(app);
     install_instance_asset_journal::<SparseHeightManifestAsset>(app);
+    super::sparse_runtime::install_manifest_events(app);
     install_instance_asset_journal::<SparseHeightTileAsset>(app);
     install_instance_asset_journal::<SceneWaterMaskAsset>(app);
     install_instance_asset_journal::<Image>(app);

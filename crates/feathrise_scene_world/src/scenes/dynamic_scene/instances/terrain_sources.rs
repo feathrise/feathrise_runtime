@@ -56,12 +56,13 @@ pub(in crate::scenes::dynamic_scene) fn remove_empty_lookup(world: &mut World, b
     if empty { world.resource_mut::<super::resources::TerrainInstanceLookup>().batches.remove(&batch); }
 }
 
-pub(super) fn apply_preview(mut preview: ResMut<TerrainObjectTransformPreview>, runtime: Res<super::resources::SubsceneRuntime>,
+pub(super) fn apply_preview(mut commands: Commands, mut preview: ResMut<TerrainObjectTransformPreview>, runtime: Res<super::resources::SubsceneRuntime>,
     mut targets: Query<(&TerrainObjectInstance, &mut Transform, &mut feathrise_scene_core::residency::SceneSourceFrame)>) {
     let Some((owner, id, pose)) = &preview.pose else {
         if let Some(entity) = preview.applied.take() && let Ok((object, mut transform, mut frame)) = targets.get_mut(entity) {
             *transform = object.definition.transform.as_transform();
             *frame = feathrise_scene_core::residency::SceneSourceFrame::from_transform(*transform);
+            commands.queue(move |world: &mut World| super::super::terrain_topology::sync_volume_pose(world, entity));
         }
         return;
     };
@@ -74,6 +75,7 @@ pub(super) fn apply_preview(mut preview: ResMut<TerrainObjectTransformPreview>, 
     }
     if *transform != next {
         *transform = next; *frame = feathrise_scene_core::residency::SceneSourceFrame::from_transform(next);
+        commands.queue(move |world: &mut World| super::super::terrain_topology::sync_volume_pose(world, entity));
     }
     preview.applied = Some(entity);
 }
@@ -117,6 +119,7 @@ pub(super) fn initialize(world: &mut World, entity: Entity, node: &ExpandedScene
             handles.surface = None; handles.vegetation = None; handles.water = None;
         }
     }
+    super::authoring_target::inherit_volume_limit(world, entity);
     world.resource_mut::<InstanceResourceTable<SceneContentRegistry>>().values.insert(entity,
         SceneContentRegistry { catalog, revision, scenes: BTreeMap::from([(node.source_scene_id.clone(), handles)]), last_error: None });
 }

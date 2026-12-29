@@ -25,6 +25,14 @@ pub(super) fn refresh_surface_gpu_evidence(world: &mut World, entity: Entity) {
     *stats = snapshot;
 }
 
+fn startup_ready(world: &World, entity: Entity, placements: &ScenePlacementRuntimeStatus) -> bool {
+    let map = get::<DynamicSceneRuntimeState>(world, entity);
+    super::super::systems::dynamic_scene_startup_inputs_ready(map)
+        && placements.phase == ScenePlacementRuntimePhase::Ready
+        && (map.sparse_height_path.is_none()
+            || get::<super::super::TerrainVolumeStreamStatus>(world, entity).ready_for(map, placements))
+}
+
 pub(super) fn check(world: &World, entity: Entity) -> Result<bool, String> {
     check_initial_display(world, entity)?;
     let puddles_ready = get::<crate::shared::surface_weather::PuddleRuntimeState>(world, entity).ready()?;
@@ -48,8 +56,7 @@ pub(super) fn check(world: &World, entity: Entity) -> Result<bool, String> {
     ] { if failed { return Err(detail.to_owned()); } }
     // 某域仍在等待时也须优先报告其他域的失败，不能让“加载0/1”掩盖真实错误。
     Ok(puddles_ready && application_ready
-        && super::super::systems::dynamic_scene_startup_inputs_ready(get::<DynamicSceneRuntimeState>(world, entity))
-        && placements.phase == ScenePlacementRuntimePhase::Ready
+        && startup_ready(world, entity, placements)
         && portals.phase == ScenePortalRuntimePhase::Ready
         && vegetation.phase == DynamicVegetationPhase::Ready
         && matches!(water.phase, DynamicWaterPhase::Ready | DynamicWaterPhase::Disabled))
@@ -70,8 +77,7 @@ pub(super) fn check_terrain(world: &World, entity: Entity) -> Result<bool, Strin
         (water.phase == DynamicWaterPhase::Failed, water.detail.as_str()),
         (placements.phase == ScenePlacementRuntimePhase::Failed, placements.detail.as_str()),
     ] { if failed { return Err(detail.to_owned()); } }
-    Ok(super::super::systems::dynamic_scene_startup_inputs_ready(get::<DynamicSceneRuntimeState>(world, entity))
-        && placements.phase == ScenePlacementRuntimePhase::Ready
+    Ok(startup_ready(world, entity, placements)
         && get::<crate::shared::surface_weather::PuddleRuntimeState>(world, entity).ready()?
         && vegetation.phase == DynamicVegetationPhase::Ready
         && matches!(water.phase, DynamicWaterPhase::Ready | DynamicWaterPhase::Disabled))
@@ -102,6 +108,12 @@ pub(super) fn waiting_detail(world: &World, entity: Entity) -> &str {
     }
     let placements = get::<ScenePlacementRuntimeStatus>(world, entity);
     if placements.phase != ScenePlacementRuntimePhase::Ready { return detail(&placements.detail, "正在准备子场景摆放"); }
+    if runtime.sparse_height_path.is_some() {
+        let volume = get::<super::super::TerrainVolumeStreamStatus>(world, entity);
+        if !volume.ready_for(runtime, placements) {
+            return detail(&volume.detail, "正在准备三维地形首个驻留窗口");
+        }
+    }
     // 独立地形不运行传送系统；默认 Waiting 不能遮蔽该地形真正等待的植被、水或积水。
     if world.get::<feathrise_scene_core::residency::SceneTerrainOwner>(entity).is_none() {
         let portals = get::<ScenePortalRuntimeStatus>(world, entity);

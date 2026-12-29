@@ -60,6 +60,55 @@ impl SparseHeightManifest {
 
     /// 加载和保存前严格验证引用顺序、范围及内容摘要语法。
     pub fn validate(&self) -> Result<(), String> {
+        let mut cursor = 0;
+        self.validate_batch(&mut cursor, usize::MAX).map(|_| ())
+    }
+
+    /// 按基础块、Mip 页的顺序合计校验至多 `budget` 条，只有 `Ok(true)` 才可使用整份目录。
+    /// 游标是同一份不可变清单的已验条数。调用方在换源、热更或撤销时归零，失败不推进。
+    pub fn validate_batch(&self, cursor: &mut usize, budget: usize) -> Result<bool, String> {
+        let base = self.tiles.len();
+        let total = base + self.mip_tiles.len();
+        if budget == 0 || *cursor > total {
+            return Err("稀疏高度清单校验游标越界或批量为零".into());
+        }
+        if *cursor == 0 {
+            self.validate_header()?;
+        }
+        let end = cursor.saturating_add(budget).min(total);
+        // 直接读取同一索引的前驱，跨帧仍严格升序，无需复制上一批或重扫已验前缀。
+        for i in *cursor..end.min(base) {
+            let tile = &self.tiles[i];
+            if self.spec.tile_shape(tile.key).is_none()
+                || (i > 0 && self.tiles[i - 1].key >= tile.key)
+                || !valid_sha256(&tile.sha256)
+            {
+                return Err(format!(
+                    "稀疏高度块索引无效：({}, {})",
+                    tile.key.x, tile.key.z
+                ));
+            }
+        }
+        for i in cursor.saturating_sub(base)..end.saturating_sub(base) {
+            let tile = &self.mip_tiles[i];
+            let prev = i.checked_sub(1).map(|index| &self.mip_tiles[index]);
+            if tile.level == 0
+                || tile.level > self.spec.max_mip_level()
+                || self.spec.mip_tile_shape(tile.level, tile.key).is_none()
+                || prev.is_some_and(|page| (page.level, page.key) >= (tile.level, tile.key))
+                || !valid_sha256(&tile.sha256)
+            {
+                return Err(format!(
+                    "稀疏高度 Mip 页索引无效：L{} ({}, {})",
+                    tile.level, tile.key.x, tile.key.z
+                ));
+            }
+        }
+        *cursor = end;
+        Ok(end == total)
+    }
+
+    fn validate_header(&self) -> Result<(), String> {
         if ![LEGACY_TILE_VERSION, SPARSE_HEIGHT_SCHEMA_VERSION].contains(&self.schema_version) {
             return Err(format!("不支持稀疏高度清单版本 {}", self.schema_version));
         }
@@ -69,35 +118,6 @@ impl SparseHeightManifest {
         if self.height_bounds.is_some_and(|bounds| bounds.iter().any(|height| !height.is_finite())
             || bounds[0] > 0.0 || bounds[1] < 0.0 || bounds[0] > bounds[1]) {
             return Err("稀疏高度清单的实际高度范围必须有限、有序且包含隐式零平地".into());
-        }
-        let mut previous = None; // 严格升序同时阻止相同块出现两次。
-        for tile in &self.tiles {
-            if self.spec.tile_shape(tile.key).is_none()
-                || previous.is_some_and(|key| key >= tile.key)
-                || !valid_sha256(&tile.sha256)
-            {
-                return Err(format!(
-                    "稀疏高度块索引无效：({}, {})",
-                    tile.key.x, tile.key.z
-                ));
-            }
-            previous = Some(tile.key);
-        }
-        let mut previous_mip = None; // `(level, key)` 严格升序同时阻止父页重复。
-        for tile in &self.mip_tiles {
-            let identity = (tile.level, tile.key);
-            if tile.level == 0
-                || tile.level > self.spec.max_mip_level()
-                || self.spec.mip_tile_shape(tile.level, tile.key).is_none()
-                || previous_mip.is_some_and(|previous| previous >= identity)
-                || !valid_sha256(&tile.sha256)
-            {
-                return Err(format!(
-                    "稀疏高度 Mip 页索引无效：L{} ({}, {})",
-                    tile.level, tile.key.x, tile.key.z
-                ));
-            }
-            previous_mip = Some(identity);
         }
         Ok(())
     }
@@ -349,3 +369,6 @@ pub(super) fn valid_sha256(value: &str) -> bool {
 pub const fn maximum_tile_file_bytes() -> usize {
     MAX_TILE_BYTES
 }
+
+#[cfg(test)]
+mod tests;
