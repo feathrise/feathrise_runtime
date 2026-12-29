@@ -1,7 +1,7 @@
 //! 未保存高度的持久四叉索引；32层固定地址路径更新，后台只遍历请求Mip页覆盖的实际块。
 
 use super::{SceneId, SparseHeightTile, SparseHeightTileKey};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 #[cfg(test)]
 std::thread_local! {
@@ -32,8 +32,20 @@ pub(super) struct LiveTileIndex {
     count: usize,
 }
 
+impl super::SparseHeightLiveOverride {
+    /// 仅用于同一场景内判断是否仍为同一版覆盖。非空根用 `Weak::ptr_eq` 比较，空根返回 None。
+    /// 弱引用不保活旧树。更新路径上的 `Arc::make_mut` 也会分离仅剩一个强引用的受观察根。
+    pub fn root_identity(&self) -> Option<Weak<dyn Send + Sync>> {
+        Some(Arc::<Node>::downgrade(self.index.root.as_ref()?))
+    }
+}
+
 impl LiveTileIndex {
     pub(super) fn insert(&mut self, key: SparseHeightTileKey, tile: Arc<SparseHeightTile>) {
+        // 同一不可变页重复发布不触发换代；不同来源即使修订号、计数和高度范围相同也必须写入。
+        if self.tile(key).is_some_and(|old| Arc::ptr_eq(old, &tile)) {
+            return;
+        }
         if insert(&mut self.root, key, tile, u32::BITS) {
             self.count += 1;
         }
