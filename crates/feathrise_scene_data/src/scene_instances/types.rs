@@ -52,12 +52,21 @@ impl SceneInstanceTransform {
         Ok(())
     }
 
+    pub(crate) fn rotation_yxz(yaw: f32, pitch: f32, roll: f32) -> Quat {
+        // 极小负角的 f32 余数可能舍入为 360。实例合成会再取余，原始地形也必须得到同一零朝向。
+        let yaw = yaw.rem_euclid(360.0);
+        let yaw = if yaw == 360.0 { 0.0 } else { yaw };
+        Quat::from_euler(
+            EulerRot::YXZ,
+            yaw.to_radians(),
+            pitch.rem_euclid(360.0).to_radians(),
+            roll.rem_euclid(360.0).to_radians(),
+        )
+    }
+
     pub fn as_transform(&self) -> Transform {
-        Transform::from_translation(Vec3::from_array(self.translation))
-            .with_rotation(Quat::from_euler(EulerRot::YXZ,
-                self.yaw_degrees.rem_euclid(360.0).to_radians(),
-                self.pitch_degrees.rem_euclid(360.0).to_radians(),
-                self.roll_degrees.rem_euclid(360.0).to_radians()))
+        let rotation = Self::rotation_yxz(self.yaw_degrees, self.pitch_degrees, self.roll_degrees);
+        Transform::from_translation(Vec3::from_array(self.translation)).with_rotation(rotation)
     }
 
     /// 每一级先按父方向旋转局部位移；不能只相加平移而把孙场景留在旧方向。

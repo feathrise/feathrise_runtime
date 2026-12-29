@@ -44,8 +44,11 @@ impl Default for TerrainObjectTransform {
 impl TerrainObjectTransform {
     /// 与实例展开和属性栏共用Y朝向、X俯仰、Z翻滚的唯一组合次序。
     pub fn rotation(self) -> Quat {
-        Quat::from_euler(EulerRot::YXZ, self.yaw_degrees.rem_euclid(360.0).to_radians(),
-            self.pitch_degrees.rem_euclid(360.0).to_radians(), self.roll_degrees.rem_euclid(360.0).to_radians())
+        crate::SceneInstanceTransform::rotation_yxz(
+            self.yaw_degrees,
+            self.pitch_degrees,
+            self.roll_degrees,
+        )
     }
     /// 关联姿态的旋转用四元数组合后再保存，不能把三个欧拉角分别相加。
     pub fn with_rotation(mut self, rotation: Quat) -> Self {

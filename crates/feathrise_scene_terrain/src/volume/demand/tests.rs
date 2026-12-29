@@ -52,6 +52,38 @@ fn input<'a>(
 }
 
 #[test]
+fn raw_terrain_yaw_and_composed_pose_keep_the_same_boundary_block() {
+    use feathrise_scene_content::{SceneInstanceTransform, TerrainObjectTransform};
+
+    // 手写清单保留原角。显式地形的局部姿态用原值，世界姿态先与父场景合成。
+    let terrain = TerrainObjectTransform {
+        yaw_degrees: -0.000001,
+        ..default()
+    };
+    let local = SceneInstanceTransform {
+        yaw_degrees: terrain.yaw_degrees,
+        ..default()
+    };
+    let root = SceneInstanceTransform::default().compose(&local);
+    let world = Vec3::new(8., 0., 4.);
+    for pose in [
+        terrain.as_transform(),
+        local.as_transform(),
+        root.as_transform(),
+    ] {
+        let point = pose.to_matrix().inverse().transform_point3(world);
+        assert_eq!(block(point, 0.25), [1, 0, 0]);
+    }
+
+    // 恰比整圈小一格的可表示角仍要保留。
+    let near = TerrainObjectTransform {
+        yaw_degrees: 360.0_f32.next_down(),
+        ..terrain
+    };
+    assert_ne!(near.rotation() * Vec3::Z, Vec3::Z);
+}
+
+#[test]
 fn only_the_current_enabled_streamed_draft_overrides_the_formal_layer() {
     let scene = SceneId("map".into());
     let filter = TerrainPlacementFilter::Terrain(TerrainId::legacy());
