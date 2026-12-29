@@ -29,9 +29,9 @@ use bevy::{
     prelude::*,
     tasks::{AsyncComputeTaskPool, Task, futures::check_ready},
 };
-use feathrise_scene_content::MeshLodMode;
+use feathrise_scene_model::collision::{GroupSourceMeshes, PARRY_BVH_MAX_LEAVES};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     ops::Bound::{Excluded, Unbounded},
     time::Duration,
 };
@@ -68,8 +68,6 @@ const ROOTS_PER_FRAME: usize = 128; // 分帧查询预算，只控制一次推�
 const MAX_VERTICES: usize = 262_144;
 const MAX_TRIANGLES: usize = 262_144;
 const MAX_MESHES: usize = 32;
-// Parry 的 BvhNodeData 为子树叶数保留低 30 位，高两位用于变化标记。
-const PARRY_BVH_MAX_LEAVES: usize = (1 << 30) - 1;
 
 fn sync_proxy_participation(world: &mut World, proxy: Entity, enabled: bool) {
     if world.get::<PartitionColliderBody>(proxy).is_some() {
@@ -622,7 +620,7 @@ fn capture_step(
 }
 
 // 与顶点数组同属唯一捕获快照；只在后台使用矩阵。
-fn cook(capture: Capture) -> Cooked {
+fn cook(capture: Capture, group_meshes: GroupSourceMeshes) -> Cooked {
     let single = |meshes, lod| {
         cook_meshes(meshes, capture.streamed, capture.scale)
             .map(|(collider, physical)| CookedShape::Single { collider, physical, lod })
@@ -631,22 +629,8 @@ fn cook(capture: Capture) -> Cooked {
         if capture.meshes.is_empty() && !capture.excluded_mesh {
             Err("GLB 没有可用的真实网格".into())
         } else {
-            let mut groups = BTreeMap::<_, (_, Vec<_>)>::new();
-            for mesh in capture.meshes {
-                let (key, policy) = mesh.group.unzip();
-                groups.entry(key).or_insert_with(|| (policy, Vec::new())).1.push(mesh);
-            }
-            let (originals, mut groups): (Vec<_>, Vec<_>) = groups.into_values()
-                .partition(|(lod, _)| *lod == Some(MeshLodMode::Disabled));
-            // 保原没有各自的近区及接触回退。只合并彼此分离且索引可表示的网格，避免焊接改变接缝法线。
-            // 自适应档位即使参数相同，也需要原有各自的空间范围和接触判断。
-            if originals.len() > 1 && u32::try_from(capture.vertices).is_ok()
-                && capture.triangles <= PARRY_BVH_MAX_LEAVES && original_bounds_are_disjoint(&originals)
-            {
-                groups.push((Some(MeshLodMode::Disabled), originals.into_iter().flat_map(|(_, meshes)| meshes).collect()));
-            } else {
-                groups.extend(originals);
-            }
+            // 不在捕获帧构造包围盒。将原缓冲整体交给摆放库，仍在这个后台任务内烘焙。
+            let mut groups = (group_meshes.0)(capture.meshes, capture.vertices, capture.triangles);
             if groups.len() == 1 {
                 // 单形状只在正式采用时登记，无需跨帧预放一个禁用刚体与子代理。
                 let (lod, meshes) = groups.pop().expect("已有唯一碰撞组");
@@ -668,22 +652,6 @@ fn cook(capture: Capture) -> Cooked {
         shape,
         meshes: capture.mesh_entities.into(),
     }
-}
-
-fn original_bounds_are_disjoint(groups: &[(Option<CollisionMode>, Vec<CapturedMesh>)]) -> bool {
-    use avian3d::parry::{bounding_volume::Aabb, partitioning::Bvh};
-
-    let mut bounds = Bvh::default();
-    groups.iter().enumerate().all(|(index, (_, meshes))| {
-        let aabb = Aabb::from_points(meshes.iter().flat_map(|mesh| {
-            mesh.vertices.iter().map(|&point| mesh.matrix.transform_point3(point))
-        }));
-        if !aabb.mins.is_finite() || !aabb.maxs.is_finite() || bounds.intersect_aabb(&aabb).next().is_some() {
-            return false;
-        }
-        bounds.insert(aabb, index as u32); // 组数不超过上面已核验的三角数。
-        true
-    })
 }
 
 fn cook_meshes(meshes: Vec<CapturedMesh>, streamed: bool, scale: Vec3) -> Result<(Collider, Collider), String> {
@@ -785,7 +753,7 @@ pub(super) fn drive_terrain_collision(
     (mut events, replay, time): (ResidentAssetEventReader<Mesh>, ResidentAssetReplay<Mesh>, Res<Time<Real>>),
     (children, cleanup_children): (Query<&Children>, Query<&Children, Allow<Disabled>>),
     visuals: Query<(&Mesh3d, &GlobalTransform, Option<&ChildOf>, Option<&StaticMeshLodOriginal>), Without<MeshLodAuxiliary>>,
-    properties: Query<&SourceMeshProperties>,
+    (properties, group_meshes): (Query<&SourceMeshProperties>, Res<GroupSourceMeshes>),
     mut roots: Query<(
         Entity,
         &mut TerrainPatchCollisionRequest,
@@ -1124,7 +1092,8 @@ pub(super) fn drive_terrain_collision(
             commands
                 .entity(capture.root)
                 .try_insert(TerrainMeshSources(std::mem::take(&mut capture.sources)));
-            runtime.task = Some(AsyncComputeTaskPool::get().spawn(async move { cook(capture) }));
+            let group_meshes = *group_meshes;
+            runtime.task = Some(AsyncComputeTaskPool::get().spawn(async move { cook(capture, group_meshes) }));
         }
         Ok(CaptureStep::Invalidated) => {
             runtime.active_time = None;

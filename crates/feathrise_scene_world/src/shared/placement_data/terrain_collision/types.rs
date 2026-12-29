@@ -1,14 +1,7 @@
 //! 分帧捕获和后台完成值，包含完整根代次与网格身份。
 use super::*;
 
-pub(super) use feathrise_scene_model::collision::CollisionMode;
-
-pub(super) struct CapturedMesh {
-    pub(super) vertices: Vec<Vec3>,
-    pub(super) indices: Vec<u32>,
-    pub(super) matrix: Mat4,
-    pub(super) group: Option<(Entity, CollisionMode)>,
-}
+pub(super) use feathrise_scene_model::collision::{CapturedMesh, CollisionMode};
 
 pub(super) struct MeshCapture {
     pub(super) handle: Handle<Mesh>,

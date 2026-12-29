@@ -1,6 +1,6 @@
 //! 使用正式捕获/后台任务/采用系统复验同句柄Mesh热更与真实洞底。
 use super::*;
-use feathrise_scene_content::{SceneId, ScenePlacementRecord};
+use feathrise_scene_content::{MeshLodMode, SceneId, ScenePlacementRecord};
 use feathrise_scene_core::residency::SceneInstanceOwner;
 use std::time::Instant;
 
@@ -247,6 +247,7 @@ fn source_collision_batch_uses_only_the_proxies_its_lod_policy_requires() {
     const NODES: usize = 96; // 多于两次现有代理登记预算，分别覆盖共享、不宜合并和独立档位。
     let cases = [
         (None, 6.0, 1),
+        (Some(MeshLodMode::Inherit), 6.0, NODES), // 明确使用全局设置时，各节点仍分别判断近区和接触。
         (Some(MeshLodMode::Disabled), 6.0, 1),
         (Some(MeshLodMode::Disabled), 4.0, NODES), // 边界接触时保留各自法线。
         (Some(MeshLodMode::Override(default())), 6.0, NODES),
@@ -624,6 +625,8 @@ fn garbage_keeps_independent_scaled_bvhs_even_when_raw_shape_is_shared() {
 
 #[test]
 fn cooked_scaled_collider_installs_without_rebuilding_scaled_bvh() {
+    let mut app = App::new();
+    feathrise_scene_placement::collision::install(&mut app);
     let scale = Vec3::new(2.0, 3.0, 4.0);
     let cooked = cook(Capture {
         root: Entity::PLACEHOLDER,
@@ -654,7 +657,7 @@ fn cooked_scaled_collider_installs_without_rebuilding_scaled_bvh() {
         excluded_mesh: false,
         streamed: false,
         child_cursor: None,
-    });
+    }, *app.world().resource::<GroupSourceMeshes>());
     assert_eq!(cooked.scale, scale);
     let CookedShape::Single { collider: query, physical: mut collider, .. } = cooked.shape.unwrap() else {
         panic!("单体形状")

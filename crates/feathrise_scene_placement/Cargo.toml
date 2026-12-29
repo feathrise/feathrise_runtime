@@ -13,3 +13,5 @@ avian3d = { workspace = true }
 bevy-tnua = { workspace = true }
 feathrise_scene_content = { workspace = true }
 feathrise_scene_model = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -17,6 +17,7 @@ use bevy::{
     tasks::{AsyncComputeTaskPool, futures::check_ready},
 };
 use feathrise_scene_content::MeshCollisionLodSettings;
+use feathrise_scene_model::source_mesh_properties::placement_lod;
 use std::sync::Arc;
 
 fn collision_owner(world: &World, entity: Entity) -> Option<Owner> {
@@ -25,11 +26,9 @@ fn collision_owner(world: &World, entity: Entity) -> Option<Owner> {
     };
     // 独立代理在 GLB 热重载时不随 World 子树销毁，只从权威摆放读取继承项。
     let placement = world.get::<crate::ScenePlacementInstance>(proxy.placement)?;
-    let mut policy = placement.mesh_lod_policy();
-    if let Some(lod) = proxy.lod { policy.collision = lod; }
     Some(Owner {
         root: proxy.placement,
-        policy,
+        policy: placement_lod(placement.mesh_lod_policy(), None, proxy.lod),
         building: placement.has_building_preset(),
         active: placement.is_active() && world.get::<bevy::ecs::entity_disabling::Disabled>(proxy.placement).is_none(),
     })

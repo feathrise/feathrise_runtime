@@ -10,72 +10,14 @@ use bevy::{
     prelude::*,
     world_serialization::WorldAsset,
 };
-use feathrise_scene_content::{MeshCollisionLodSettings, MeshDisplayLodSettings, MeshLodMode};
-use serde::Deserialize;
+pub use feathrise_scene_model::source_mesh_properties::SourceMeshHeight;
+pub(crate) use feathrise_scene_model::source_mesh_properties::SourceMeshProperties;
+use feathrise_scene_model::source_mesh_properties::{
+    SourceMeshCollisionSummary, SourceMeshSummary as SceneSummary,
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum SourceMeshHeight {
-    FollowTerrain { offset: f32 },
-    FixedHeight,
-    SnapToGround,
-}
-
-/// 每个缺省项在当前摆放上独立继承。显式 Inherit 表示该通道直接读取全局 LOD。
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Reflect, Deserialize)]
-#[type_path = "feathrise_scene::shared::placement_data::source_mesh_properties"]
-#[reflect(opaque)]
-#[reflect(Component, Clone)]
-#[serde(default)]
-pub(crate) struct SourceMeshProperties {
-    pub height: Option<SourceMeshHeight>,
-    pub collision: Option<bool>,
-    pub display_lod: Option<MeshLodMode<MeshDisplayLodSettings>>,
-    pub collision_lod: Option<MeshLodMode<MeshCollisionLodSettings>>,
-}
-
-impl SourceMeshProperties {
-    fn from_extras(raw: &str) -> Result<Self, serde_json::Error> {
-        #[derive(Deserialize)]
-        struct NodeExtras {
-            #[serde(default)]
-            feathrise_mesh_properties: SourceMeshProperties,
-        }
-
-        // glTF 允许其他工具将任意 JSON 放入 extras，非对象无本项目属性。
-        if !raw.trim_start().starts_with('{') {
-            return Ok(Self::default());
-        }
-        let mut properties = serde_json::from_str::<NodeExtras>(raw)?.feathrise_mesh_properties;
-        if matches!(properties.height, Some(SourceMeshHeight::FollowTerrain { offset }) if !offset.is_finite())
-        {
-            properties.height = None;
-        }
-        if matches!(properties.display_lod, Some(MeshLodMode::Override(settings)) if settings.validate().is_err())
-        {
-            properties.display_lod = None;
-        }
-        if matches!(properties.collision_lod, Some(MeshLodMode::Override(settings)) if settings.validate().is_err())
-        {
-            properties.collision_lod = None;
-        }
-        Ok(properties)
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct SourceMeshCollisionSummary {
-    pub has_overrides: bool,
-    pub any_enabled: bool,
-}
-
-/// 每个载入场景只有一个摘要。后续实例只克隆节点策略，避免拷贝或遍历目录。
-#[derive(Component, Default)]
-#[component(clone_behavior = Ignore)]
-struct SceneSummary {
-    ground: bool,
-    collision: SourceMeshCollisionSummary,
-}
+// 解析器由场景入口传入。只在载入带 extras 的网格节点时解码，实例化和热重载沿用同一组件。
+type Decode = fn(&str, &mut SceneSummary) -> Result<Option<SourceMeshProperties>, serde_json::Error>;
 
 fn summary(asset: &WorldAsset) -> Option<&SceneSummary> {
     let world = &asset.world;
@@ -106,7 +48,7 @@ pub(crate) fn collision_summary(asset: &WorldAsset) -> SourceMeshCollisionSummar
     })
 }
 
-pub(super) fn install(app: &mut App) {
+pub fn install(app: &mut App, decode: Decode) {
     app.init_resource::<GltfExtensionHandlers>()
         .register_type::<SourceMeshProperties>();
     app.world()
@@ -114,15 +56,18 @@ pub(super) fn install(app: &mut App) {
         .0
         .try_write()
         .expect("GLB 载入器启动前登记源网格属性")
-        .push(Box::new(ReadSourceMeshProperties::default()));
+        .push(Box::new(ReadSourceMeshProperties { decode, summary: default() }));
 }
 
-#[derive(Default)]
-struct ReadSourceMeshProperties(SceneSummary);
+struct ReadSourceMeshProperties {
+    decode: Decode,
+    summary: SceneSummary,
+}
 
 impl GltfExtensionHandler for ReadSourceMeshProperties {
     fn dyn_clone(&self) -> Box<dyn ErasedGltfExtensionHandler> {
-        Box::new(Self::default())
+        // 每份载入请求都从空摘要起步，不能把上一份 GLB 的策略带到另一个资产。
+        Box::new(Self { decode: self.decode, summary: default() })
     }
 
     fn on_gltf_node(
@@ -134,28 +79,17 @@ impl GltfExtensionHandler for ReadSourceMeshProperties {
         let Some(raw) = node.extras().as_ref().filter(|_| node.mesh().is_some()) else {
             return;
         };
-        let properties = match SourceMeshProperties::from_extras(raw.get()) {
-            Ok(properties) => properties,
-            Err(error) => {
-                warn!(
-                    "GLB {} 节点 {} 网格属性无法读取：{error}",
-                    context.path(),
-                    node.index()
-                );
-                return;
+        match (self.decode)(raw.get(), &mut self.summary) {
+            Ok(Some(properties)) => {
+                entity.insert(properties);
             }
-        };
-        if properties == SourceMeshProperties::default() {
-            return;
+            Ok(None) => {}
+            Err(error) => warn!(
+                "GLB {} 节点 {} 网格属性无法读取：{error}",
+                context.path(),
+                node.index()
+            ),
         }
-        self.0.ground |= matches!(
-            properties.height,
-            Some(SourceMeshHeight::FollowTerrain { .. } | SourceMeshHeight::SnapToGround)
-        );
-        self.0.collision.has_overrides |=
-            properties.collision.is_some() || properties.collision_lod.is_some();
-        self.0.collision.any_enabled |= properties.collision == Some(true);
-        entity.insert(properties);
     }
 
     fn on_scene_completed(
@@ -165,7 +99,7 @@ impl GltfExtensionHandler for ReadSourceMeshProperties {
         root: Entity,
         world: &mut World,
     ) {
-        let summary = std::mem::take(&mut self.0);
+        let summary = std::mem::take(&mut self.summary);
         if summary.ground || summary.collision.has_overrides {
             world.entity_mut(root).insert(summary);
         }
@@ -190,16 +124,21 @@ pub(super) mod grounding_tests;
 mod tests {
     use super::*;
     use bevy::ecs::reflect::AppTypeRegistry;
+    use feathrise_scene_content::MeshLodMode;
+    use feathrise_scene_placement::source_mesh_properties::from_extras;
 
     #[test]
     fn source_node_policy_survives_world_instantiation_and_asset_summary_stays_local() {
         // 值与作者端保存的标准节点 extras 一致。保留未启用碰撞与继承碰撞 LOD 的区别。
-        let properties = SourceMeshProperties::from_extras(
+        let mut summary = SceneSummary::default();
+        let properties = from_extras(
             r#"{"other":42,"feathrise_mesh_properties":{
             "height":{"mode":"follow_terrain","offset":2.5},"collision":false,
             "display_lod":{"mode":"disabled"},"collision_lod":{"mode":"inherit"}
         }}"#,
+            &mut summary,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(
             properties.height,
@@ -209,18 +148,12 @@ mod tests {
         assert_eq!(properties.display_lod, Some(MeshLodMode::Disabled));
         assert_eq!(properties.collision_lod, Some(MeshLodMode::Inherit));
         assert_eq!(
-            SourceMeshProperties::from_extras(r#"{"other":42}"#).unwrap(),
-            SourceMeshProperties::default()
+            from_extras(r#"{"other":42}"#, &mut summary).unwrap(),
+            None
         );
 
         let mut world = World::new();
-        world.spawn(SceneSummary {
-            ground: true,
-            collision: SourceMeshCollisionSummary {
-                has_overrides: true,
-                any_enabled: false,
-            },
-        });
+        world.spawn(summary);
         world.spawn(properties);
         let asset = WorldAsset::new(world);
         assert!(requires_source_grounding(&asset));
@@ -228,7 +161,7 @@ mod tests {
         assert!(collision.has_overrides && !collision.any_enabled);
 
         let mut app = App::new();
-        install(&mut app);
+        install(&mut app, from_extras);
         let registry = app.world().resource::<AppTypeRegistry>();
         let registry = registry.read();
         let old_name = "feathrise_scene::shared::placement_data::source_mesh_properties::SourceMeshProperties";
