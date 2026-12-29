@@ -8,11 +8,19 @@ use feathrise_scene_content::{
 };
 use feathrise_scene_model::pages::{
     BuiltPageSet, CLIPMAP_TILE_CELLS, ClipmapHeightPageError, GroundPageBytes, HeightPageJobs,
-    PAGE_POINTS, PageDependency, PageSetIdentity, ResidentPageKey,
+    PAGE_POINTS, PageDemand, PageDependency, PageSetIdentity, ResidentPageKey,
 };
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
+mod display;
+pub use display::{compile_view_plan, view_choice};
+#[cfg(test)]
+mod refresh_tests;
+
 pub const HEIGHT_PAGE_JOBS: HeightPageJobs = HeightPageJobs {
+    authored: display::authored_plan,
+    refresh: display::refresh,
+    needs_pages,
     plan: desired_identity,
     build: build_page_set_with_live,
 };
@@ -52,13 +60,33 @@ pub fn manifest_page_hash(manifest: &SparseHeightManifest, page: ResidentPageKey
     }
 }
 
+/// 同一份来源和计划下，焦点跨过任一 Mip 的实际页边才重建依赖。
+/// 边界计算失败须回到原规划器报错，不能把两个错误当作相同窗口。
+fn needs_pages(
+    spec: &SparseHeightSpec,
+    plan: &CompiledDisplayLodPlan,
+    old: PageDemand,
+    next: PageDemand,
+) -> bool {
+    if old.display_revision != next.display_revision || old.manifest_revision != next.manifest_revision
+        || old.live_revision != next.live_revision
+        || old.crater_revision != next.crater_revision
+    {
+        return true;
+    }
+    old.focus != next.focus && plan.sample_ranges.iter().any(|range| {
+        let bounds = |focus| level_window_bounds(spec, focus, range.mip_level, range.half_cells);
+        !matches!((bounds(old.focus), bounds(next.focus)), (Ok(old), Ok(next)) if old == next)
+    })
+}
+
 /// 当前采样Mip按真实可见环带和固定64格保护带选择矩形页窗口。
-pub fn level_window_pages(
+fn level_window_bounds(
     spec: &SparseHeightSpec,
     focus: [u64; 2],
     level: u8,
     visible_half_cells: [u64; 2], // 编译计划导出的当前Mip两轴可见半径。
-) -> Result<Vec<SparseHeightTileKey>, String> {
+) -> Result<([u32; 2], [u32; 2]), String> {
     let cells = spec.mip_cells(level).ok_or("Clipmap 请求了无效高度层级")?;
     let counts = spec
         .mip_tile_counts(level)
@@ -89,6 +117,16 @@ pub fn level_window_pages(
         (maximum[0] / u64::from(CLIPMAP_TILE_CELLS)).min(u64::from(counts[0] - 1)) as u32,
         (maximum[1] / u64::from(CLIPMAP_TILE_CELLS)).min(u64::from(counts[1] - 1)) as u32,
     ];
+    Ok((page_min, page_max))
+}
+
+pub fn level_window_pages(
+    spec: &SparseHeightSpec,
+    focus: [u64; 2],
+    level: u8,
+    visible_half_cells: [u64; 2],
+) -> Result<Vec<SparseHeightTileKey>, String> {
+    let (page_min, page_max) = level_window_bounds(spec, focus, level, visible_half_cells)?;
     let page_capacity = u64::from(page_max[0] - page_min[0] + 1)
         .checked_mul(u64::from(page_max[1] - page_min[1] + 1))
         .and_then(|value| usize::try_from(value).ok())

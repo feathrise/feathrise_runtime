@@ -1,413 +1,334 @@
 //! 一份完整窗口与一个最新焦点；候选Ready之后由统一拓扑系统原子采用。
+use super::super::author_sources::TerrainAuthorResMut;
 use super::super::{
     resources::DynamicSceneRuntimeState,
     sparse_runtime::DynamicClipmapAuthoringView,
     terrain_topology::{TerrainVolumePreviewRequest, TerrainVolumePreviewTarget},
 };
 use super::{components::StreamedVolumeResident, resources::*, types::*};
+use crate::shared::placement_data::ScenePlacementRuntimeState;
 use crate::{
     DeferredTerrainPreviewCollider, ScenePlacementInstance, ScenePlacementRuntimePhase,
-    ScenePlacementRuntimeStatus, terrain_placement_collision,
+    ScenePlacementRuntimeStatus, SceneRuntimeObserver, terrain_placement_collision,
 };
 use bevy::ecs::system::SystemParam;
 use bevy::{
     prelude::*,
     tasks::{AsyncComputeTaskPool, IoTaskPool, futures::check_ready},
 };
-use crate::SceneRuntimeObserver;
-use feathrise_scene_content::{ActiveDynamicScene, ScenePlacementsAsset};
+use feathrise_scene_content::ActiveDynamicScene;
+use feathrise_scene_core::residency::{
+    InstanceFrame, InstanceRes, InstanceResMut, SceneInstanceOwner,
+};
+use feathrise_scene_model::{
+    planning::TerrainPlacementFilter,
+    volume::{VolumeDemand, VolumeFocusInput},
+};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+
+mod completion;
 
 #[derive(SystemParam)]
 pub(super) struct Graphics<'w, 's> {
     jobs: Res<'w, Jobs>,
     asset_root: Option<Res<'w, feathrise_scene_content::RuntimeAssetRoot>>,
     retirement: Option<Res<'w, super::display::FieldGarbage>>,
-    clipmap: Option<feathrise_scene_core::residency::InstanceRes<'w, super::super::sparse_runtime::SparseClipmapRuntime>>,
+    clipmap: Option<InstanceRes<'w, super::super::sparse_runtime::SparseClipmapRuntime>>,
     meshes: Option<Res<'w, Assets<Mesh>>>,
     materials: Option<ResMut<'w, Assets<StandardMaterial>>>,
-    residents: Query<'w, 's, &'static StreamedVolumeResident>,
+    objects: Query<'w, 's, &'static crate::TerrainObjectInstance>,
+    residents: Query<
+        'w,
+        's,
+        (
+            &'static StreamedVolumeResident,
+            Option<&'static SceneInstanceOwner>,
+        ),
+    >,
+    authors: Query<'w, 's, &'static super::super::TerrainVolumeAuthorPreviewRoot>,
+    instances: Query<'w, 's, &'static super::super::instances::SubsceneInstance>,
     failures: Query<'w, 's, &'static crate::TerrainPatchColliderFailure>,
     uploads: Query<'w, 's, &'static crate::TerrainMeshUpload>,
 }
 
 pub(super) fn drive(
     mut commands: Commands,
-    active: feathrise_scene_core::residency::InstanceRes<ActiveDynamicScene>,
-    map: feathrise_scene_core::residency::InstanceRes<DynamicSceneRuntimeState>,
-    catalog: Option<crate::scenes::dynamic_scene::sources::SceneRuntimeCatalog>,
-    placements: Option<Res<Assets<ScenePlacementsAsset>>>,
-    placement_status: Option<feathrise_scene_core::residency::InstanceRes<ScenePlacementRuntimeStatus>>,
-    view_inputs: (feathrise_scene_core::residency::InstanceFrame, Query<(&Camera, &DynamicClipmapAuthoringView)>),
+    active: InstanceRes<ActiveDynamicScene>,
+    map: InstanceRes<DynamicSceneRuntimeState>,
+    placements: Option<InstanceRes<ScenePlacementRuntimeState>>,
+    placement_status: Option<InstanceRes<ScenePlacementRuntimeStatus>>,
+    view_inputs: (
+        InstanceFrame,
+        Query<(&Camera, &DynamicClipmapAuthoringView)>,
+    ),
     players: Query<&Transform, With<SceneRuntimeObserver>>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
-    mut state: feathrise_scene_core::residency::InstanceResMut<Runtime>,
-    mut control: crate::scenes::dynamic_scene::author_sources::TerrainAuthorResMut<TerrainVolumeStreamControl>,
-    mut status: feathrise_scene_core::residency::InstanceResMut<TerrainVolumeStreamStatus>,
-    mut request: crate::scenes::dynamic_scene::author_sources::TerrainAuthorResMut<TerrainVolumePreviewRequest>,
+    mut state: InstanceResMut<Runtime>,
+    mut control: TerrainAuthorResMut<TerrainVolumeStreamControl>,
+    mut status: InstanceResMut<TerrainVolumeStreamStatus>,
+    mut request: TerrainAuthorResMut<TerrainVolumePreviewRequest>,
     mut graphics: Graphics,
     time: Res<Time<Real>>,
-    mut scene_status: feathrise_scene_core::residency::InstanceResMut<super::super::resources::DynamicSceneRuntimeStatus>,
+    mut scene_status: InstanceResMut<super::super::resources::DynamicSceneRuntimeStatus>,
 ) {
     let (frame, views) = view_inputs;
-    if request.is_container() {
-        if let Some(result) = state.work.as_mut().and_then(|work| check_ready(&mut work.task)) {
-            state.work = None;
-            state.release = Some(AsyncComputeTaskPool::get().spawn(async move { drop(result); }));
-        }
-        if state.release.as_mut().and_then(check_ready).is_some() { state.release = None; }
-        return; // 父容器不再生成体积窗口，但遗留在途任务仍归还真实计算槽。
+    let now = time.elapsed_secs_f64();
+    let container = request.is_container();
+    if state.scope.is_none() {
+        // 实例建好后可能等几帧才拿到席位。期间原作者根即使已被删除，也要能认出预填请求。
+        state.borrowed_author = request.target.as_ref().map(|t| (t.entity, t.removal));
     }
-    control.retirement_busy = graphics.retirement.as_ref().is_some_and(|g| g.saturated());
-    if control.retirement_busy {
-        return;
-    }
+    request.follow_author(&mut state.borrowed_author, &graphics.authors);
+    let (state, status, control, request) =
+        (&mut *state, &mut *status, control.stream(), &mut *request);
     if state.release.as_mut().and_then(check_ready).is_some() {
         state.release = None;
     }
-    let scope = active
-        .scene_id
-        .as_ref()
-        .zip(map.root)
-        .filter(|(id, _)| {
-            map.active_scene_id.as_ref() == Some(*id) && map.sparse_height_path.is_some()
-        })
-        .map(|(id, root)| (id.clone(), root));
-    if state.scope != scope {
-        if let Some(old) = state.pending.take() {
-            commands.entity(old.root).try_despawn();
+    control.retirement_busy = graphics.retirement.as_ref().is_some_and(|g| g.saturated());
+    let scope = active.scene_id.as_ref().zip(map.root).filter(|(id, _)| {
+        !container && map.active_scene_id.as_ref() == Some(*id) && map.sparse_height_path.is_some()
+    });
+    if state.scope.as_ref().map(|(id, root)| (id, *root)) != scope {
+        if state.scope.is_some() {
+            state.invalidate(&mut commands, request, false);
+            // 换根时旧流送实体由拓扑回收，不能拿它的上帧回执复用窗口。
+            if request.target.as_ref().is_some_and(|t| {
+                state.observed_root == Some((t.entity, t.removal))
+                    && !graphics.authors.contains(t.entity)
+                    && t.record
+                        .terrain_patch
+                        .as_ref()
+                        .is_some_and(|p| p.streamed_volume)
+            }) {
+                request.target = None;
+            }
         }
-        state.scope = scope.clone();
-        state.records.clear();
-        state.revision = None;
-        state.next = 0;
-        state.scanning = true;
+        state.scope = scope.map(|(id, root)| (id.clone(), root));
         state.active = None;
         state.failed = None;
         state.observed_root = None;
-        status.scene_id = scope.as_ref().map(|(id, _)| id.clone());
-        status.ready = false;
+        // 采用显示环带前用空计划，不能把上一场景或同图旧根的间距带给新窗口。
+        control.display_lods = Arc::default();
+        *status = TerrainVolumeStreamStatus {
+            scene_id: scope.map(|(id, _)| id.clone()),
+            root: scope.map(|(_, root)| root),
+            ..default()
+        };
     }
     let Some((id, root)) = scope else {
-        control.native_busy = state.work.is_some() || state.release.is_some();
+        // 同图改为 GLB 或退回空容器时仍逐帧归还任务和后台析构信用。
+        state.poll(now, false, false);
+        control.native_busy = state.busy();
         return;
     };
     if let Some(lods) = graphics
         .clipmap
         .as_ref()
-        .and_then(|c| c.volume_display_lods(&id))
+        .and_then(|c| c.volume_display_lods(id, root))
     {
-        if control.display_lods.as_ref() != lods.as_slice() {
-            control.display_lods = lods.into();
+        if !lods.clone().eq(control.display_lods.iter().cloned()) {
+            control.display_lods = lods.collect();
         }
+    } else if !control.display_lods.is_empty() {
+        control.display_lods = Arc::default();
     }
-    if let Some(s) = placement_status
+
+    // 唯一来源为本实例已经采用的摆放修订。等待热更时不读加载中的资产，也不移除旧窗口。
+    let formal = placement_status
         .as_deref()
-        .filter(|s| s.scene_id.as_ref() == Some(&id) && s.phase == ScenePlacementRuntimePhase::Ready)
+        .zip(placements.as_deref())
+        .filter(|(s, records)| {
+            s.scene_id.as_ref() == Some(id)
+                && s.phase == ScenePlacementRuntimePhase::Ready
+                && records.active_scene_id.as_ref() == Some(id)
+        });
+    if let Some((placement, _)) = formal
+        && status.placement_revision != Some(placement.revision)
     {
-        if state.revision != Some(s.revision) {
-            state.revision = Some(s.revision);
-            state.records.clear();
-            state.next = 0;
-            state.scanning = true;
+        if status.placement_revision.is_some() {
+            state.invalidate(&mut commands, request, true);
         }
-        if state.scanning {
-            if let Some(asset) = catalog
-                .as_deref()
-                .and_then(|c| c.scenes.get(&id))
-                .and_then(|h| placements.as_deref().and_then(|p| p.get(&h.placements)))
-            {
-                let end = (state.next + 128).min(asset.placements.len());
-                for r in &asset.placements[state.next..end] {
-                    // 此路径独立于摆放根规划，必须同样排除停用体积的显示与碰撞候选。
-                    if r.editor.participates() && r.terrain_patch.as_ref().is_some_and(|p| p.streamed_volume) {
-                        if state.records.len() == 32 {
-                            status.detail = "流送作者层超过32份场景记录".into();
-                            state.scanning = false;
-                            return;
-                        }
-                        state.records.push(r.clone());
-                    }
-                }
-                state.next = end;
-                state.scanning = end < asset.placements.len();
-            }
-        }
+        status.placement_revision = Some(placement.revision);
+        status.ready = false;
+        status.detail.clear();
+        state.failed = None;
     }
-    let author_focus = views
-        .iter()
-        .find(|(c, _)| c.is_active)
-        .map(|(_, v)| Vec3::new(v.focus_xz.x, v.focus_y, v.focus_xz.y));
-    let world_physics_focus = players.iter().next().map(|p| p.translation);
-    control.physics_focus = world_physics_focus;
-    let physics_focus = world_physics_focus.map(|point| frame.to_local(point));
-    let focus = if let Some(view) = author_focus {
-        if control
-            .focus_anchor
-            .is_some_and(|p| p.distance(view) > 0.25)
-        {
-            control.focus_override = None;
-            control.focus_anchor = None;
-        }
-        control.focus_override.unwrap_or(view)
-    } else {
-        players
+    let player = players.iter().next().map(|p| p.translation);
+    control.physics_focus = player;
+    let focus = (graphics.jobs.focus)(VolumeFocusInput {
+        author: views
             .iter()
-            .next()
-            .map(|p| p.translation)
-            .or_else(|| {
-                map.camera
-                    .and_then(|e| cameras.get(e).ok())
-                    .map(|p| p.translation())
-            })
-            .unwrap_or(Vec3::ZERO)
-    };
-    let focus = frame.to_local(focus);
-    let draft = control
+            .find(|(c, _)| c.is_active)
+            .map(|(_, v)| Vec3::new(v.focus_xz.x, v.focus_y, v.focus_xz.y)),
+        player,
+        camera: map
+            .for_instance(None)
+            .and_then(|p| p.camera)
+            .and_then(|e| cameras.get(e).ok())
+            .map(|p| p.translation()),
+        focus_override: control.focus_override,
+        focus_anchor: control.focus_anchor,
+    });
+    if focus.clear_override {
+        control.focus_override = None;
+        control.focus_anchor = None;
+    }
+    let filter = control
         .draft
         .as_ref()
-        .filter(|(m, _)| m == &id)
-        .map(|(_, r)| r);
-    let record = draft
-        .or_else(|| {
-            state
-                .records
-                .iter()
-                .filter(|r| control.excluded.as_deref() != Some(r.id.as_str()))
-                .min_by(|a, b| distance(a, focus).total_cmp(&distance(b, focus)))
-        })
-        .cloned();
-    let desired = record.map(|record| {
-        let extent = record
-            .terrain_patch
-            .as_ref()
-            .and_then(|p| p.volume_cell_size)
-            .unwrap_or(0.25)
-            * 32.;
-        let origin = Vec3::from_array(record.translation);
-        Identity {
-            scene_id: id.clone(),
-            root,
-            center: ((focus - origin) / extent).floor().as_ivec3().to_array(),
-            physics_center: author_focus
-                .and(physics_focus)
-                .map(|p| ((p - origin) / extent).floor().as_ivec3().to_array()),
-            record,
-            lods: control.display_lods.clone(),
-        }
+        .and_then(|_| frame.instance())
+        .and_then(|e| graphics.objects.get(e).ok())
+        .map_or(TerrainPlacementFilter::All, |o| {
+            TerrainPlacementFilter::Terrain(o.definition.id.clone())
+        });
+    let desired = (graphics.jobs.demand)(
+        &mut state.candidates,
+        VolumeDemand {
+            scene_id: id,
+            filter: &filter,
+            records: formal.map_or(&[], |(_, state)| state.streamed_volumes.as_slice()),
+            draft: control.draft.as_ref(),
+            excluded: control.excluded.as_deref(),
+            focus: frame.to_local(focus.focus),
+            local_override: focus.local_override,
+            physics_focus: focus.physics_focus.map(|point| frame.to_local(point)),
+        },
+    )
+    .map(|window| Desired {
+        scene_id: id,
+        root,
+        window,
+        lods: &control.display_lods,
     });
-    if let Some(work) = state.work.as_mut() {
-        let observed = work.progress.load(Ordering::Relaxed);
-        if observed != work.observed {
-            work.observed = observed;
-            work.started = time.elapsed_secs_f64();
-        }
-        // 有界任务槽控制并发；完成时间可随规模增长，采用只校验版本和编辑所有权。
-        if let Some(result) = check_ready(&mut work.task) {
-            let work = state.work.take().unwrap();
-            if control.editing || desired.as_ref() != Some(&work.identity) {
-                state.release = Some(AsyncComputeTaskPool::get().spawn(async move {
-                    drop(result);
-                }));
-            } else {
-                match result {
-                    Ok(Built {
-                        record,
-                        meshes,
-                        fields,
-                    }) if !meshes.is_empty() => {
-                        let fields = super::display::VolumeSurfaceFields::from(fields);
-                        if let Err(error) = fields.validate_storage_limit(control.gpu_storage_limit)
-                        {
-                            state.failed = Some(work.identity);
-                            status.detail = error;
-                            if !map.ready_released {
-                                scene_status.phase =
-                                    super::super::resources::DynamicSceneRuntimePhase::Failed;
-                                scene_status.detail = status.detail.clone();
-                            }
-                            state.release = Some(
-                                AsyncComputeTaskPool::get()
-                                    .spawn(async move { drop((meshes, fields)) }),
-                            );
-                            control.native_busy = true;
-                            return;
-                        }
-                        let (Some(_), Some(materials)) = (
-                            graphics.meshes.as_deref(),
-                            graphics.materials.as_deref_mut(),
-                        ) else {
-                            state.failed = Some(work.identity);
-                            status.detail = "当前宿主未安装三维Mesh/材质存储".into();
-                            if !map.ready_released {
-                                scene_status.phase =
-                                    super::super::resources::DynamicSceneRuntimePhase::Failed;
-                                scene_status.detail = status.detail.clone();
-                            }
-                            state.release = Some(AsyncComputeTaskPool::get().spawn(async move {
-                                drop((meshes, fields));
-                            }));
-                            control.native_busy = true;
-                            return;
-                        };
-                        let material = state
-                            .material
-                            .get_or_insert_with(|| {
-                                materials.add(StandardMaterial {
-                                    base_color: Color::WHITE,
-                                    perceptual_roughness: 1.,
-                                    ..default()
-                                })
-                            })
-                            .clone();
-                        let hole = record
-                            .terrain_cutout(Rect::from_corners(
-                                Vec2::splat(-1.0e8),
-                                Vec2::splat(1.0e8),
-                            ))
-                            .expect("后台驻留范围合法")
-                            .expect("非空网格有驻留列");
-                        let entity = commands
-                            .spawn((
-                                StreamedVolumeResident {
-                                    center: work.identity.center,
-                                    physics_center: work.identity.physics_center,
-                                    lod_signature: super::volume_lod_signature(&work.identity.lods),
-                                },
-                                fields,
-                                Name::new("体积地形驻留窗口"),
-                                DespawnOnExit(feathrise_scene_core::state::ScenePhase::Active),
-                                ScenePlacementInstance::new(&id, &record),
-                                Transform::from_translation(Vec3::from_array(record.translation)),
-                                // 显示与独立物理根都等联合采用；离场连未授信候选也一并回收。
-                                Visibility::Hidden,
-                                DeferredTerrainPreviewCollider,
-                                crate::TerrainMeshUpload::new(meshes, material),
-                            ))
-                            .insert(terrain_placement_collision(&record).unwrap())
-                            .id();
-                        state.pending = Some(Pending {
-                            identity: work.identity,
-                            root: entity,
-                            previous: request.target.clone(),
-                            started: time.elapsed_secs_f64(),
-                        });
-                        request.target = Some(TerrainVolumePreviewTarget {
-                            scene_id: id.clone(),
-                            entity,
-                            record,
-                            world_cutout: hole,
-                            removal: false,
-                        });
-                        status.detail = "体积窗口已加载，等待网格与高度碰撞共同采用".into();
-                    }
-                    Ok(_) => {
-                        if let Some(target) = request.target.as_mut().filter(|t| {
-                            t.scene_id == id
-                                && t.record
-                                    .terrain_patch
-                                    .as_ref()
-                                    .is_some_and(|p| p.streamed_volume)
-                        }) {
-                            let previous = target.clone();
-                            target.removal = true;
-                            state.pending = Some(Pending {
-                                identity: work.identity,
-                                root: target.entity,
-                                previous: Some(previous),
-                                started: time.elapsed_secs_f64(),
-                            });
-                        } else {
-                            state.active = Some(work.identity);
-                            status.ready = true;
-                        }
-                    }
-                    Err(error) => {
-                        state.failed = Some(work.identity);
-                        status.detail = error.clone();
-                        error!("{error}");
-                        if !map.ready_released {
-                            scene_status.phase =
-                                super::super::resources::DynamicSceneRuntimePhase::Failed;
-                            scene_status.detail = error;
-                        }
-                    }
-                }
-            }
-        }
+    let wanted = |identity: &Identity| {
+        !control.editing && desired.as_ref().is_some_and(|d| d.matches(identity))
+    };
+    // 首屏放行前可能已经传送到另一块；保留旧窗口，但撤销不再匹配的就绪回执。
+    status.ready = state.active.as_ref().is_some_and(wanted);
+    let target = request.target.as_ref().map(|t| (t.entity, t.removal));
+    let current = state
+        .work
+        .as_ref()
+        .is_some_and(|w| w.target == target && wanted(&w.identity));
+    if let Some((identity, result)) = state.poll(now, current, control.retirement_busy) {
+        completion::receive(
+            &mut commands,
+            state,
+            status,
+            request,
+            &mut graphics,
+            &mut scene_status,
+            control.gpu_storage_limit,
+            map.ready_released,
+            now,
+            identity,
+            result,
+        );
     }
     if let Some(p) = state.pending.as_ref() {
-        if let Ok(upload) = graphics.uploads.get(p.root) {
+        let owns = p.owns(request);
+        let adopted = request.is_adopted(p.root, p.removal);
+        if owns && adopted {
+            let pending = state.pending.take().unwrap();
+            status.ready = wanted(&pending.identity);
+            state.observed_root = Some((pending.root, pending.removal));
+            state.active = Some(pending.identity);
+            status.detail = "体积驻留显示、拾取和物理已共同采用".into();
+        } else if !owns
+            || !wanted(&p.identity)
+            || graphics.failures.contains(p.root)
+            || p.removal && now - p.started > 30.
+        {
+            let pending = state.pending.take().unwrap();
+            if owns && wanted(&pending.identity) {
+                status.detail = graphics.failures.get(pending.root).map_or_else(
+                    |_| "体积窗口碰撞采用超时，保留上一完整窗口".into(),
+                    |failure| failure.detail().to_owned(),
+                );
+                state.failed = Some(pending.identity.clone());
+                if !map.ready_released {
+                    scene_status.phase = super::super::resources::DynamicSceneRuntimePhase::Failed;
+                    scene_status.detail.clone_from(&status.detail);
+                }
+            }
+            pending.withdraw(&mut commands, request, true);
+        } else if let Ok(upload) = graphics.uploads.get(p.root) {
             let (done, total) = upload.progress();
             status.detail = format!("体积网格分块上传：{done}/{total}，完整就绪后采用");
         }
-        let removal = request
-            .target
-            .as_ref()
-            .is_some_and(|t| t.entity == p.root && t.removal);
-        if request.is_adopted(p.root, removal) {
-            let pending = state.pending.take().unwrap();
-            state.active = Some(pending.identity);
-            status.ready = true;
-            status.detail = "体积驻留显示、拾取和物理已共同采用".into();
-        } else if control.editing
-            || desired.as_ref() != Some(&p.identity)
-            || graphics.failures.contains(p.root)
-            || removal && time.elapsed_secs_f64() - p.started > 30.
-        {
-            let pending = state.pending.take().unwrap();
-            request.target = pending.previous;
-            if let Ok(failure) = graphics.failures.get(pending.root) {
-                state.failed = Some(pending.identity);
-                status.detail = failure.detail().to_owned();
-                if !map.ready_released {
-                    scene_status.phase = super::super::resources::DynamicSceneRuntimePhase::Failed;
-                    scene_status.detail = status.detail.clone();
-                }
-            } else if removal && time.elapsed_secs_f64() - pending.started > 30. {
-                state.failed = Some(pending.identity);
-                status.detail = "体积窗口碰撞采用超时，保留上一完整窗口".into();
-                if !map.ready_released {
-                    scene_status.phase = super::super::resources::DynamicSceneRuntimePhase::Failed;
-                    scene_status.detail = status.detail.clone();
-                }
-            }
-            if !removal {
-                commands.entity(pending.root).try_despawn();
-            }
-        }
     }
-    control.native_busy =
-        state.work.is_some() || state.pending.is_some() || state.release.is_some();
-    if !control.editing && !control.native_busy && request.adopted_root() != state.observed_root {
-        state.observed_root = request.adopted_root();
-        if let Some(desired) = desired.as_ref()
-            && request.target.as_ref().is_some_and(|t| {
-                Some(t.entity) == state.observed_root
-                    && !t.removal
-                    && t.scene_id == desired.scene_id
-                    && t.record.id == desired.record.id
-                    && t.record.asset_path == desired.record.asset_path
-                    && graphics.residents.get(t.entity).is_ok_and(|window| {
-                        window.center == desired.center
-                            && window.physics_center == desired.physics_center
-                            && window.lod_signature == super::volume_lod_signature(&desired.lods)
-                    })
-            })
-        {
-            state.active = Some(desired.clone());
-            status.ready = true;
-        } // 只复用F12已采用且焦点也相同的窗口；等待期间移动或传送仍须请求新窗口。
+    control.native_busy = state.busy();
+    let receipt = request
+        .adopted_root()
+        .map(|e| (e, request.is_adopted(e, true)));
+    if receipt != state.observed_root {
+        // 作者接管或移除了原根。旧活动身份不再能证明当前显示和物理共同有效。
+        state.active = None;
+        status.ready = false;
     }
-    if control.editing || control.native_busy || state.scanning && control.draft.is_none() {
+    if control.native_busy || control.retirement_busy {
         return;
     }
+    let author = request.target.as_ref().and_then(|target| {
+        let path = &graphics.authors.get(target.entity).ok()?.0;
+        let matches = match frame.instance() {
+            Some(instance) => graphics
+                .instances
+                .get(instance)
+                .is_ok_and(|node| &node.path == path),
+            None => path.instances.is_empty() && &path.root_scene_id == id,
+        };
+        Some(matches && &target.scene_id == id && request.is_adopted(target.entity, target.removal))
+    });
+    if control.editing {
+        // 未保存的旧式雕刻可能长期处于编辑中。暂停的是原生换窗，不是本批的联合回执。
+        status.ready = formal.is_some()
+            && (author == Some(true)
+                || (desired.is_none() && request.target.is_none() && receipt.is_none()));
+        return;
+    }
+    if author == Some(false) {
+        // 正在等候当前批次对作者根的首次联合采用，不抢写窗口令牌。
+        status.ready = false;
+        return;
+    }
+    if receipt != state.observed_root {
+        state.observed_root = receipt;
+        if let Some(d) = desired.as_ref()
+            && request.target.as_ref().is_some_and(|t| {
+                request.is_adopted(t.entity, false)
+                    && !t.removal
+                    && &t.scene_id == id
+                    && t.record.id == d.window.record.id
+                    && t.record.asset_path == d.window.record.asset_path
+                    && t.record.translation == d.window.record.translation
+                    && t.record.scale == d.window.record.scale
+                    && t.record.yaw_degrees == d.window.record.yaw_degrees
+                    && graphics
+                        .residents
+                        .get(t.entity)
+                        .is_ok_and(|(window, owner)| {
+                            // 只有显式标记的作者预览才会在整批采用点转挂；原生窗口不可在同路径的不同批次间复用。
+                            (owner.map(|owner| owner.0) == frame.instance()
+                                || graphics.authors.contains(t.entity))
+                                && window.center == d.window.center
+                                && window.physics_center == d.window.physics_center
+                                && window.lod_signature == super::volume_lod_signature(d.lods)
+                        })
+            })
+        {
+            state.active = Some(d.freeze());
+        }
+    }
     let Some(desired) = desired else {
+        if formal.is_none() {
+            return;
+        }
         if request.target.as_ref().is_some_and(|t| {
-            t.scene_id == id
+            &t.scene_id == id
                 && t.record
                     .terrain_patch
                     .as_ref()
@@ -416,32 +337,122 @@ pub(super) fn drive(
             request.target = None;
         }
         state.active = None;
-        status.ready = true;
+        // 撤回只提交闭洞请求。旧代理、洞口和拾取仍在时，必须等待拓扑交回空回执。
+        status.ready = receipt.is_none()
+            || request
+                .target
+                .as_ref()
+                .is_some_and(|t| request.is_adopted(t.entity, t.removal));
+        if !status.ready {
+            const RESTORING: &str = "正在恢复体积窗口下方的地形与碰撞";
+            if status.detail != RESTORING {
+                RESTORING.clone_into(&mut status.detail);
+            }
+        } else {
+            status.detail.clear();
+        }
         return;
     };
-    if state.active.as_ref() == Some(&desired) || state.failed.as_ref() == Some(&desired) {
+    if state.active.as_ref().is_some_and(|a| desired.matches(a)) {
+        status.ready = true;
+        return;
+    }
+    if state.failed.as_ref().is_some_and(|a| desired.matches(a)) {
         return;
     }
     state.failed = None;
     let progress = Arc::new(AtomicU64::new(0));
-    let asset_root = graphics.asset_root.as_deref().cloned().unwrap_or_default(); // 在请求边界冻结路径，后台不再查可变全局来源。
+    let asset_root = graphics.asset_root.as_deref().cloned().unwrap_or_default();
+    let identity = desired.freeze();
     state.work = Some(Work {
-        identity: desired.clone(),
-        task: (graphics.jobs.start)(IoTaskPool::get(), asset_root, desired, progress.clone()),
-        started: time.elapsed_secs_f64(),
+        identity: identity.clone(),
+        task: (graphics.jobs.start)(IoTaskPool::get(), asset_root, identity, progress.clone()),
+        started: now,
         progress,
         observed: 0,
+        cancelled: false,
+        target: request.target.as_ref().map(|t| (t.entity, t.removal)),
     });
     control.native_busy = true;
 }
-fn distance(record: &feathrise_scene_content::ScenePlacementRecord, p: Vec3) -> f32 {
-    record
-        .terrain_patch
-        .as_ref()
-        .and_then(|h| h.cutouts.first())
-        .map(|h| {
-            let local = p.xz() - Vec3::from_array(record.translation).xz();
-            local.distance_squared(local.clamp(Vec2::from_array(h.min), Vec2::from_array(h.max)))
+
+impl Runtime {
+    fn busy(&self) -> bool {
+        self.work.is_some() || self.pending.is_some() || self.release.is_some()
+    }
+
+    fn invalidate(
+        &mut self,
+        commands: &mut Commands,
+        request: &mut TerrainVolumePreviewRequest,
+        same_scope: bool,
+    ) {
+        self.candidates = default();
+        if let Some(work) = self.work.as_mut() {
+            work.cancelled = true;
+        }
+        if let Some(p) = self.pending.take() {
+            p.withdraw(commands, request, same_scope);
+        }
+    }
+
+    fn poll(
+        &mut self,
+        now: f64,
+        current: bool,
+        saturated: bool,
+    ) -> Option<(Identity, Result<Built, String>)> {
+        let work = self.work.as_mut()?;
+        work.cancelled |= !current;
+        let observed = work.progress.load(Ordering::Relaxed);
+        if observed != work.observed {
+            work.observed = observed;
+            work.started = now;
+        }
+        if saturated && !work.cancelled {
+            return None;
+        }
+        let result = check_ready(&mut work.task)?;
+        let work = self.work.take().unwrap();
+        if work.cancelled {
+            self.release = Some(AsyncComputeTaskPool::get().spawn(async move {
+                drop(result);
+            }));
+            None
+        } else {
+            Some((work.identity, result))
+        }
+    }
+}
+
+impl Pending {
+    fn owns(&self, request: &TerrainVolumePreviewRequest) -> bool {
+        request.target.as_ref().is_some_and(|t| {
+            t.scene_id == self.identity.scene_id
+                && t.entity == self.root
+                && t.removal == self.removal
         })
-        .unwrap_or(f32::INFINITY)
+    }
+
+    fn withdraw(
+        self,
+        commands: &mut Commands,
+        request: &mut TerrainVolumePreviewRequest,
+        same_scope: bool,
+    ) {
+        // 只撤销自己的令牌。移除候选借用活动根，取消时不能连同旧显示和碰撞一起删除。
+        let adopted = request.is_adopted(self.root, self.removal);
+        if self.owns(request) && (!adopted || !same_scope) {
+            request.target = if same_scope { self.previous } else { None };
+        }
+        if !self.removal
+            && !adopted
+            && !request
+                .target
+                .as_ref()
+                .is_some_and(|t| t.entity == self.root)
+        {
+            commands.entity(self.root).try_despawn();
+        }
+    }
 }

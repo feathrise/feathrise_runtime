@@ -408,17 +408,16 @@ pub(super) fn finish_placement_candidate(
         );
         return; // 容器被外部删除时保留旧完整活动批次并发布可见失败。
     }
-    let pending = state.pending.as_ref().expect("候选根必须对应完整计划");
+    let pending = state.pending.as_mut().expect("候选根必须对应完整计划");
     if let Err(detail) = direct.adopt(commands, staging, pending) {
         fail_revision(state, status, detail);
         return;
     }
     let adopted_scene_id = pending.scene_id.clone();
     let staging = state.staging.take().expect("候选已经满足完整采用门");
-    state.terrain_patch_active = state
-        .pending
-        .as_ref()
-        .is_some_and(|pending| pending.terrain_patch_count > 0);
+    state.terrain_patch_active = pending.terrain_patch_count > 0;
+    // 通过所有候选门后再交接；旧载体随计划一起退役，主帧只交换容器。
+    std::mem::swap(&mut state.streamed_volumes, &mut pending.streamed_volumes);
     // 形状已在后台完成。洞口、查询和新容器在本帧共同发布，候选期间没有隐形地形碰撞。
     for &root in staging.terrain_roots.iter().chain(&staging.primitive_collision_roots) {
         commands

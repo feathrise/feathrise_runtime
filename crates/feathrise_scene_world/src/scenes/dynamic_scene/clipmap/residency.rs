@@ -8,7 +8,7 @@
 use feathrise_scene_core::residency::InstanceQuery; // 实例实体查询只借用当前来源域。
 use feathrise_scene_core::residency::{InstanceRes, InstanceResMut}; // 每个子场景借用独立状态，父图保留原资源。
 use std::collections::BTreeMap; // 固定页身份排序让依赖和测试结果保持确定。
-use std::sync::Arc; // AssetServer 块在碰撞与 GPU 页任务之间零深拷贝共享。
+use std::sync::{Arc, OnceLock, Weak}; // AssetServer 块在碰撞与 GPU 页任务之间零深拷贝共享。
 use std::time::{Duration, Instant}; // 登记等待按墙钟诊断；暖恢复前的休眠不计作GPU预热超时。
 #[cfg(test)]
 #[path = "height_domain_tests.rs"]
@@ -16,6 +16,9 @@ mod height_domain_tests; // 浮点作者高度超出旧量程时，完整页、�
 #[cfg(test)]
 #[path = "surface_frame_tests.rs"]
 mod surface_frame_tests; // 地表包装与保存热替换必须继承当前高度页来源框架。
+#[cfg(test)]
+#[path = "page_refresh_tests.rs"]
+mod page_refresh_tests;
 
 use bevy::asset::{AssetId, LoadState, RenderAssetUsages, UntypedAssetId}; // 候选来源、热更、身份与程序图片用途。
 use bevy::camera::visibility::NoFrustumCulling; // 离屏微缩预热仍需进入实际管线专门化。
@@ -54,7 +57,7 @@ use crate::scenes::dynamic_scene::sparse_runtime::{
 use crate::{DynamicSparseClipmapPrimitive, WaterGpuUploadQueue, WaterGpuUploadReceipts}; // 高度页与水面共享大候选登记额度及RenderApp回执。 // F12轨道焦点与显示编译计划共同决定真实常驻窗口。 // 角色承托门使用唯一已采用形状。
 
 use feathrise_scene_model::pages::{
-    BuiltPageSet, HeightPageJobs, PAGE_POINTS, PageDependency, PageSetIdentity, ResidentPageKey,
+    BuiltPageSet, HeightPageJobs, PAGE_POINTS, PageDemand, PageDependency, PageSetIdentity, ResidentPageKey,
 };
 #[cfg(test)]
 use feathrise_scene_content::SparseHeightTile;
@@ -111,6 +114,8 @@ impl DisplayCandidateMaterial {
 /// Mesh、完整页图集和匹配地表来源的材质已经登记，等待RenderApp连续两帧证据。
 struct SparseDisplayGpuTransaction {
     display_identity: crate::scenes::dynamic_scene::sparse_runtime::DisplayBuildIdentity,
+    display_revision: u64, // 失效后重新得到同一计划仍是新事务，不能沿用撤销前的预热回执。
+    candidate_discarded: bool, // 暂缺地表时事务可能跨越 A→B→A，旧材质仍引用已移除的图集。
     page_identity: PageSetIdentity,
     mesh: Handle<Mesh>,
     material: DisplayCandidateMaterial,
@@ -121,6 +126,35 @@ struct SparseDisplayGpuTransaction {
     started_at: Instant,
     active_wait: Duration, // 仅完整候选有采用资格且仍在等回执的真实帧推进。
     build_milliseconds: Option<f32>, // 新网格采用时发布；页窗口换代复用旧诊断。
+}
+
+impl SparseDisplayGpuTransaction {
+    /// 真正处理回执前仍逐值核对，禁止用同一代次替代完整的显示、分页和已登记网格身份。
+    fn matches_request(&self, clipmap: &SparseClipmapRuntime, pages: &SparseHeightPageRuntime) -> bool {
+        clipmap.desired.as_ref() == Some(&self.display_identity)
+            && pages.desired.as_ref() == Some(&self.page_identity)
+            && pages.candidate.as_ref().is_some_and(|c| c.identity == self.page_identity)
+            && (clipmap.applied.as_ref() == Some(&self.display_identity)
+                || clipmap.prepared.as_ref().is_some_and(|p| p.identity == self.display_identity))
+    }
+
+    /// 只撤销还没发布的离屏材质和回执。网格与高度页各自决定能否供下一次预热复用。
+    fn discard_warmup(
+        &self,
+        commands: &mut Commands,
+        uploads: Option<&mut WaterGpuUploadQueue>,
+        fallback: &mut Assets<ClipmapHeightMaterial>,
+        surfaces: &mut Assets<SparseClipmapSurfaceMaterial>,
+    ) {
+        if let (Some(ticket), Some(uploads)) = (self.ticket, uploads) {
+            uploads.retire(ticket);
+        }
+        commands.entity(self.warmup_entity).try_despawn();
+        match &self.material {
+            DisplayCandidateMaterial::Fallback(material) => { fallback.remove(material.id()); }
+            DisplayCandidateMaterial::Surface { material, .. } => { surfaces.remove(material.id()); }
+        }
+    }
 }
 
 /// 新正式版本至少再完成一次提取后才从Assets退役的旧显示资产。
@@ -143,13 +177,17 @@ pub(crate) struct SparseHeightPageRuntime {
     root: Option<Entity>,                                        // 当前目标根实体。
     path: Option<String>,                                        // 总清单声明的稀疏高度路径。
     manifest: Option<Handle<SparseHeightManifestAsset>>,         // 强句柄保持清单常驻。
-    manifest_revision: u64,                                      // 每次真实清单事件递增。
+    manifest_revision: u64,                                      // 清单变化、同号或回退的作者根替换时递增。
+    last_live_revision: Option<u64>, // 暂停或撤销期间保留最后来源，恢复时区分同号替换。
+    last_live_root: Option<Weak<dyn Send + Sync>>, // 只记实际作者根，不保留旧块，也不受同一实例表其他行写入影响。
     manifest_dirty: bool,                                        // 只在首载或事件边界重新验证。
     spec: Option<SparseHeightSpec>,                              // 当前 GPU 世界映射规格。
     pub(super) extension: Option<ClipmapHeightExtension>,        // Clipmap线框只读当前已采用绑定。
     pub(super) extension_revision: u64,                          // 页组或规格每次原子采用后递增。
     hole_revision: u64, // 洞口身份独立于页身份，不让权威页缓存误判为高度换代。
     desired: Option<PageSetIdentity>, // 当前相机真正需要的窗口。
+    demand: Option<PageDemand>, // 只缓存最近一次完整规划的输入，不持有页数组或作者快照。
+    demand_adopted: bool, // 每次规划及采用时核对完整身份，稳定帧不再遍历作者列表。
     loading: Option<PageLoadSet>, // 等待 AssetServer 的局部块集合。
     pending_io: Vec<Handle<SparseHeightTileAsset>>, // 换窗后未真正完成的IO仍持有槽，最多三个。
     task: Option<Task<Result<BuiltPageSet, String>>>, // 至多一个 CPU 页编码任务。
@@ -159,6 +197,7 @@ pub(crate) struct SparseHeightPageRuntime {
     candidate: Option<RegisteredPageCandidate>, // 已登记图片等待同票据Mesh、材质和RenderApp预热。
     atlas: Option<ClipmapHeightAtlas>, // 当前完整 GPU 页组的强句柄。
     resident_identity: Option<PageSetIdentity>, // 相机远离浅坑后仍可确认当前GPU视图已采用哪一修订。
+    resident_topology: OnceLock<u64>, // 同一已采用计划的查询共用作者档位摘要，不逐帧重扫列表。
     failed_identity: Option<PageSetIdentity>, // GPU或页构建失败后等待新窗口/修订，不稳定帧重试。
     pub(super) cpu: Option<Arc<super::ground::GroundPageBytes>>, // CPU与GPU在完整采用边界一起换代。
     retired_cpu: Vec<Arc<super::ground::GroundPageBytes>>, // 候选或旧正式量化页排队进入唯一后台释放槽。
@@ -264,7 +303,7 @@ impl SparseHeightPageRuntime {
             manifest: resident.manifest_revision,
             live: resident.live_revision,
             crater: resident.crater_revision,
-            topology: resident.display_plan.authored_lods.iter().fold(
+            topology: *self.resident_topology.get_or_init(|| resident.display_plan.authored_lods.iter().fold(
                 0xcbf2_9ce4_8422_2325_u64,
                 |mut hash, lod| {
                     for value in [
@@ -276,7 +315,7 @@ impl SparseHeightPageRuntime {
                     }
                     hash
                 },
-            ), // 只编码作者设定；相机派生精度/覆盖属于查询身份，不能触发树木重建和作者页失效。
+            )), // 只编码作者设定；相机派生精度/覆盖属于查询身份，不能触发树木重建和作者页失效。
         })
     }
 
@@ -446,6 +485,9 @@ impl SparseHeightPageRuntime {
     }
 
     pub(in crate::scenes::dynamic_scene) fn resident_window_is_current(&self) -> bool {
+        if self.demand.is_some() {
+            return self.demand_adopted;
+        }
         self.desired
             .as_ref()
             .is_some_and(|desired| self.resident_identity.as_ref() == Some(desired)) // 只有完整采用的同一窗口才能跳过后续页编码。
@@ -495,6 +537,9 @@ impl SparseHeightPageRuntime {
 
     fn discard_candidate(&mut self, images: &mut Assets<Image>) {
         if let Some(candidate) = self.candidate.take() {
+            if let Some(transaction) = self.transaction.as_mut() {
+                transaction.candidate_discarded = true;
+            }
             if let Some(atlas) = candidate.atlas {
                 images.remove(atlas.heights.id());
                 images.remove(atlas.page_table.id());
@@ -504,6 +549,53 @@ impl SparseHeightPageRuntime {
             }
         } // 当前正式atlas由self.atlas继续持有，不在失败路径误删。
     }
+
+    /// 清单缺席、失效或显示计划被撤销时，只撤销候选。旧 IO 及 CPU 仍占原槽，直到真实完成。
+    fn withdraw_request(&mut self, images: &mut Assets<Image>) {
+        self.desired = None;
+        self.demand = None;
+        self.demand_adopted = false;
+        self.loading = None;
+        self.building = None;
+        self.discard_candidate(images);
+        self.retire_cancelled_build();
+    }
+
+    fn observe_live_source(&mut self, live: &SparseHeightLiveOverride) -> u64 {
+        let revision = live.revision();
+        let root = live.root_identity();
+        if self.last_live_revision == Some(revision) && match (&self.last_live_root, &root) {
+            (None, None) => true,
+            (Some(old), Some(next)) => Weak::ptr_eq(old, next),
+            _ => false,
+        } {
+            return revision;
+        }
+        if self.last_live_revision.is_some_and(|old| old >= revision) {
+            // 正常笔划逐次推进 live_revision。撤销、同编号换稿须另推进来源代次，
+            // 使在途页、GPU 回执和已采用查询缓存都不能把新根当成原内容。
+            self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
+        }
+        self.last_live_revision = Some(revision);
+        self.last_live_root = root;
+        revision
+    }
+
+    fn retire_cancelled_build(&mut self) {
+        if self.release_task.is_some() {
+            return;
+        }
+        if let Some(prepared) = self.prepared.take() {
+            release_page_set_in_background(self, prepared);
+        } else if let Some(result) = self.task.as_mut().and_then(check_ready) {
+            self.task = None;
+            self.building = None;
+            if let Ok(built) = result {
+                release_page_set_in_background(self, built);
+            }
+        }
+    }
+
     pub(crate) fn spec_for(&self, scene_id: &SceneId) -> Option<&SparseHeightSpec> {
         (self.scene_id.as_ref() == Some(scene_id))
             .then_some(self.spec.as_ref())
@@ -579,6 +671,7 @@ impl SparseHeightPageRuntime {
         self.manifest = Some(handle);
         self.spec = Some(manifest.spec.clone());
         self.desired = Some(identity.clone());
+        self.resident_topology.take();
         self.resident_identity = Some(identity);
         self.set_raytracing_material_for_test(source);
     }
@@ -607,11 +700,14 @@ impl SparseHeightPageRuntime {
         self.path = Some(path);
         self.manifest = None;
         self.manifest_revision = self.manifest_revision.wrapping_add(1).max(1);
+        self.last_live_revision = None;
+        self.last_live_root = None;
         self.manifest_dirty = true;
         self.spec = None;
         self.extension = None;
         self.extension_revision = self.extension_revision.wrapping_add(1).max(1);
         self.desired = None;
+        self.demand = None;
         self.loading = None;
         // 在途任务继续占用唯一槽位，完成后按building身份拒收；调用方已把prepared交给后台释放。
         self.candidate = None; // 已登记但未采用图集的强句柄随候选一起释放。
@@ -620,6 +716,7 @@ impl SparseHeightPageRuntime {
             self.retired_cpu.push(cpu); // 切换场景不允许复用旧只读页，但大Vec仍经唯一后台槽释放。
         }
         self.resident_identity = None; // 新场景不得继承旧GPU页修订。
+        self.resident_topology.take();
         self.failed_identity = None;
         self.fallback_extension_revision = 0;
         self.wrapped_source = None;
@@ -635,6 +732,12 @@ fn poll_page_set_release(pages: &mut SparseHeightPageRuntime) {
         .is_some_and(|task| check_ready(task).is_some());
     if completed {
         pages.release_task = None;
+    }
+    // 子实例也经由此处回收旧 CPU 镜像。编码和待登记候选优先，避免与迟到结果争用释放槽。
+    if pages.release_task.is_none() && pages.task.is_none() && pages.prepared.is_none()
+        && let Some(cpu) = pages.retired_cpu.pop()
+    {
+        pages.release_task = Some(AsyncComputeTaskPool::get().spawn(async move { drop(cpu) }));
     }
 }
 
@@ -713,11 +816,22 @@ pub(crate) struct SparsePageAssets<'w> {
     uploads: Option<ResMut<'w, WaterGpuUploadQueue>>,
 }
 
+/// 返回尚未被新候选替换的旧窗口时也要恢复状态，但不能重复记录 GPU 采用。
+fn report_applied_display(status: &mut SceneTerrainDisplayLodStatus) {
+    if status.saved_lods.is_some() {
+        status.phase = SceneTerrainDisplayLodPhase::Applied;
+        status.detail = "显示LOD候选已完成GPU预热并原子采用".into();
+    } else {
+        status.phase = SceneTerrainDisplayLodPhase::LegacyAutomatic;
+        status.detail = "正在使用兼容自动显示LOD（64半格逐级翻倍）".into();
+    }
+}
+
 /// 观察清单、请求窗口块并准备完整GPU页组；真正发布由共享碰撞屏障完成。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_sparse_height_pages(
     asset_server: Res<AssetServer>,
-    jobs: Res<HeightPageJobs>,
+    jobs: Option<Res<HeightPageJobs>>,
     active_scene: InstanceRes<ActiveDynamicScene>,
     live: crate::scenes::dynamic_scene::author_sources::TerrainAuthorRes<SparseHeightLiveOverride>,
     craters: InstanceRes<SparseHeightSessionCrater>, // 技能浅坑绝不覆盖F12草稿本体。
@@ -746,23 +860,22 @@ pub(crate) fn drive_sparse_height_pages(
         mut uploads,
     } = assets;
     poll_page_set_release(&mut pages); // 清单未就绪时也持续归还有界释放槽位。
-    let (Some(scene_id), Some(root), Some(path)) = (
+    let (Some(scene_id), Some(root), Some(path), Some(jobs)) = (
         active_scene.scene_id.as_ref(),
         runtime.root,
-        runtime.sparse_height_path.clone(),
+        runtime.sparse_height_path.as_deref(),
+        jobs,
     ) else {
+        pages.withdraw_request(&mut images);
         return;
     };
     if pages.scene_id.as_ref() != Some(scene_id)
         || pages.root != Some(root)
-        || pages.path.as_deref() != Some(path.as_str())
+        || pages.path.as_deref() != Some(path)
     {
-        pages.discard_candidate(&mut images); // 切换场景不得把旧候选图片留在Assets等待误用。
-        if let Some(prepared) = pages.prepared.take() {
-            release_page_set_in_background(&mut pages, prepared); // 切换场景不在主线程析构完整上传缓冲。
-        }
-        pages.begin_target(scene_id.clone(), root, path.clone());
-        pages.manifest = Some(asset_server.load(path));
+        pages.withdraw_request(&mut images);
+        pages.begin_target(scene_id.clone(), root, path.to_owned());
+        pages.manifest = Some(asset_server.load(path.to_owned()));
     }
     let Some(manifest_handle) = pages.manifest.clone() else {
         return;
@@ -770,8 +883,7 @@ pub(crate) fn drive_sparse_height_pages(
     if terrain_asset_changed(&mut manifest_events, Some(manifest_handle.id())) {
         pages.manifest_revision = pages.manifest_revision.wrapping_add(1).max(1);
         pages.manifest_dirty = true;
-        pages.desired = None; // 文件移走或新清单尚未通过校验时，旧GPU回执不得接管，旧正式资源仍归resident持有。
-        pages.loading = None;
+        pages.withdraw_request(&mut images);
     }
     if replay.pending() {
         return;
@@ -782,12 +894,21 @@ pub(crate) fn drive_sparse_height_pages(
     ) {
         status.phase = DynamicSceneRuntimePhase::Failed;
         status.detail = format!("场景{scene_id}的 Clipmap 高度清单加载失败");
+        pages.withdraw_request(&mut images);
         return;
     }
     let Some(manifest_asset) = manifests.get(&manifest_handle) else {
+        pages.withdraw_request(&mut images);
         return;
     };
     let manifest = &manifest_asset.manifest;
+    // 显示域先消费同一清单的变更，校验所有索引后才公开计划。分页不再同步重扫整份目录。
+    let Some((display_plan, display_revision)) =
+        clipmap_runtime.desired_display_plan(scene_id, root, path, manifest_handle.id())
+    else {
+        pages.withdraw_request(&mut images);
+        return;
+    };
     if pages
         .spec
         .as_ref()
@@ -798,7 +919,7 @@ pub(crate) fn drive_sparse_height_pages(
         return; // 规格变化不得把新页表绑定到旧拓扑/Collider。
     }
     if pages.manifest_dirty {
-        if manifest.scene_id != *scene_id || manifest.validate().is_err() {
+        if manifest.scene_id != *scene_id {
             status.phase = DynamicSceneRuntimePhase::Failed;
             status.detail = format!("场景{scene_id}的 Clipmap 高度清单身份或格式无效");
             pages.manifest_dirty = false;
@@ -838,46 +959,55 @@ pub(crate) fn drive_sparse_height_pages(
     let Some(spec) = pages.spec.clone() else {
         return;
     };
-    let Some(display_plan) = clipmap_runtime.desired_display_plan(scene_id, root) else {
-        return; // 网格域未完成清单和预算预检前不得按旧固定窗口先行构建。
-    };
     let Ok(display_transform) = displays.single() else {
         return; // 组合Mesh尚未登记或旧根已离场时非阻塞重试。
     };
     let focus = clipmap_runtime.requested_focus.unwrap_or(display_transform.translation.xz()); // 候选先准备新视图页，完整采用后显示才移动。
-    let desired = match (jobs.plan)(
-        manifest,
-        root,
-        pages.manifest_revision,
-        focus_grid(&spec, focus),
-        display_plan,
-        Some(&live),
-        Some(&craters),
-    ) {
-        Ok(desired) => desired,
-        Err(error) => {
-            status.phase = DynamicSceneRuntimePhase::Failed;
-            status.detail = format!("场景{scene_id}规划 Clipmap 分层高度页失败：{error}");
-            return;
-        }
+    let live = &*live;
+    let craters = &*craters;
+    let live_revision = (live.scene_id() == Some(scene_id)).then(|| pages.observe_live_source(live));
+    let demand = PageDemand {
+        focus: focus_grid(&spec, focus),
+        display_revision,
+        manifest_revision: pages.manifest_revision,
+        live_revision,
+        crater_revision: (craters.scene_id() == Some(scene_id)).then(|| craters.revision()),
     };
-    if pages.desired.as_ref() != Some(&desired) {
-        pages.discard_candidate(&mut images); // 传送、保存或高度修订淘汰旧页候选，正式页集保持不变。
-        pages.desired = Some(desired.clone());
-        pages.failed_identity = None; // 新焦点、破坏或显示配置身份允许重试。
-        pages.loading = None;
-        if let Some(prepared) = pages.prepared.take() {
-            release_page_set_in_background(&mut pages, prepared); // 新视图或新破坏修订使旧待提交页失效。
+    if pages.demand.is_none_or(|old| (jobs.needs_pages)(&spec, display_plan, old, demand)) {
+        let desired = match (jobs.plan)(
+            manifest, root, pages.manifest_revision, demand.focus, display_plan, Some(live), Some(craters),
+        ) {
+            Ok(desired) => desired,
+            Err(error) => {
+                pages.withdraw_request(&mut images);
+                status.phase = DynamicSceneRuntimePhase::Failed;
+                status.detail = format!("场景{scene_id}规划 Clipmap 分层高度页失败：{error}");
+                return;
+            }
+        };
+        if pages.desired.as_ref() != Some(&desired) {
+            pages.discard_candidate(&mut images); // 新窗口或修订淘汰旧页候选，正式页集保持不变。
+            pages.demand_adopted = pages.resident_identity.as_ref() == Some(&desired);
+            pages.desired = Some(desired);
+            pages.failed_identity = None;
+            pages.loading = None;
+            pages.building = None; // A→B→A 也不能复活已经撤销的编码结果。
+            if let Some(prepared) = pages.prepared.take() {
+                release_page_set_in_background(&mut pages, prepared);
+            }
+            if pages.demand_adopted && clipmap_runtime.desired_applied {
+                report_applied_display(&mut display_status);
+            } else {
+                display_status.phase = SceneTerrainDisplayLodPhase::LoadingHeightPages;
+                display_status.detail = "显示LOD正在加载真实环带所需高度页".into();
+            }
         }
-        display_status.phase = feathrise_scene_content::SceneTerrainDisplayLodPhase::LoadingHeightPages;
-        display_status.detail = "显示LOD正在加载真实环带所需高度页".into(); // 旧页组仍保留为正式画面。
     }
-    if desired.pages.is_empty()
+    pages.demand = Some(demand); // 同窗移动后记住新焦点，停下时不再逐层检查边界。
+    if let Some(desired) = pages.desired.as_ref()
+        && desired.pages.is_empty()
         && !pages.resident_window_is_current()
-        && pages
-            .candidate
-            .as_ref()
-            .is_none_or(|candidate| candidate.identity != desired)
+        && pages.candidate.is_none() // 所有请求切换都先 discard_candidate，等待期间不反复扫描作者列表。
         && let Some(mut extension) = pages.extension.clone()
     {
         extension.clear_atlas(&fallback);
@@ -897,7 +1027,7 @@ pub(crate) fn drive_sparse_height_pages(
         pages.task = None;
         let building = pages.building.take(); // 错误结果同样必须与启动时身份绑定。
         match result {
-            Ok(built) if pages.desired.as_ref() == Some(&built.identity) => {
+            Ok(built) if building.is_some() && pages.desired.as_ref() == Some(&built.identity) => {
                 pages.prepared = Some(built); // 完整页组先验证身份，再一次切换材质。
                 display_status.phase = feathrise_scene_content::SceneTerrainDisplayLodPhase::Uploading;
                 display_status.detail = "显示LOD高度页已编码，等待共享GPU登记额度".into();
@@ -906,7 +1036,7 @@ pub(crate) fn drive_sparse_height_pages(
                 release_page_set_in_background(&mut pages, built); // 迟到窗口结果不得替换当前相机请求或在主线程析构。
             }
             Err(error) => {
-                if building.as_ref() == pages.desired.as_ref() {
+                if building.is_some() && building.as_ref() == pages.desired.as_ref() {
                     if pages.atlas.is_none()
                         && pages
                             .desired
@@ -948,7 +1078,7 @@ pub(crate) fn drive_sparse_height_pages(
     if pages.task.is_some()
         || pages.release_task.is_some() // 迟到结果析构完毕前不启动下一大编码，保持CPU峰值有界。
         || pages.prepared.as_ref().is_some_and(|built| pages.desired.as_ref() == Some(&built.identity)) // 完整页候选尚未采用时不重复编码。
-        || pages.candidate.as_ref().is_some_and(|candidate| pages.desired.as_ref() == Some(&candidate.identity)) // 已登记GPU候选等待联合预热时不重复加载。
+        || pages.candidate.is_some() // 已登记GPU候选与当前请求一起撤销，等待时不重复加载。
         || pages.resident_window_is_current() // 当前窗口已采用时不再每帧重新编码同一页组。
         || pages.desired == pages.failed_identity // 明确失败的同一身份不在稳定帧无限重试。
         || pages
@@ -958,15 +1088,12 @@ pub(crate) fn drive_sparse_height_pages(
     {
         return;
     }
-    let desired = pages
-        .desired
-        .clone()
-        .expect("非空 desired 已由前置条件确认");
     if pages
         .loading
         .as_ref()
-        .is_none_or(|loading| loading.identity != desired)
+        .is_none_or(|loading| pages.desired.as_ref() != Some(&loading.identity))
     {
+        let desired = pages.desired.as_ref().expect("非空 desired 已由前置条件确认");
         pages.loading = Some(PageLoadSet {
             identity: desired.clone(),
             handles: Vec::new(), // 只建立需求描述，下面逐帧按真实空闲IO槽提出请求。
@@ -1057,11 +1184,10 @@ pub(crate) fn drive_sparse_height_pages(
         }
         ready_pages.insert(reference.page, asset.tile.clone());
     }
-    let identity = loading.identity.clone();
-    let crater_tiles = loading.crater_tiles.clone(); // 本次页编码保留同一破坏修订的不可变笔印。
+    let PageLoadSet { identity, crater_tiles, .. } =
+        pages.loading.take().expect("同一页组所有依赖已受检");
     let spec = manifest.spec.clone();
     let live = live.snapshot(); // 常数捕获完整持久根；加载等待不持有大索引，取消IO也不引入主帧全树析构。
-    pages.loading = None;
     pages.building = Some(identity.clone()); // 先占身份槽，再把唯一任务交给计算池。
     let build = jobs.build;
     pages.task = Some(AsyncComputeTaskPool::get().spawn(async move {
@@ -1230,32 +1356,9 @@ pub(crate) fn reap_retired_sparse_height_pages(
         )
     }); // 最多三个旧IO租约。
     poll_page_set_release(&mut pages); // 大缓冲必须真实析构完成后才归还单飞槽。
-    if pages.release_task.is_none()
-        && let Some(prepared) = pages.prepared.take()
-    {
-        release_page_set_in_background(&mut pages, prepared); // 离场取消的已编码结果优先归还有界大缓冲。
-    } else if pages.release_task.is_none()
-        && let Some(cpu) = pages.retired_cpu.pop()
-    {
-        pages.release_task = Some(AsyncComputeTaskPool::get().spawn(async move {
-            drop(cpu); // 每次只释放一份量化页，稳定保持单飞。
-        }));
-    }
-    let retired_result = (pages.scene_id.is_none())
-        .then(|| pages.task.as_mut().and_then(check_ready))
-        .flatten(); // 活动场景结果仍由正常采用系统核验和处理。
-    if let Some(result) = retired_result {
-        pages.task = None;
-        pages.building = None;
-        if let Ok(built) = result {
-            if pages.release_task.is_none() {
-                release_page_set_in_background(&mut pages, built); // 离场完成值也不在主帧释放最多两份8MiB字节。
-            } else {
-                AsyncComputeTaskPool::get()
-                    .spawn(async move { drop(built) })
-                    .detach(); // 防御旧释放任务尚未结束；离场不再启动任何新构建。
-            }
-        }
+    if pages.scene_id.is_none() {
+        // 活动实例正等上传额度的整组页必须保留，只有离场后才由此处接管编码回收。
+        pages.retire_cancelled_build();
     }
 }
 
@@ -1340,6 +1443,12 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
         }
     }
     pages.retired = retained;
+    // 撤销不依赖新清单、地表或显示实体到达。先结清旧回执，避免缺席期间占用预热资源。
+    if pages.transaction.as_ref().is_some_and(|t| t.candidate_discarded) {
+        let transaction = pages.transaction.take().unwrap();
+        transaction.discard_warmup(&mut commands, uploads.as_deref_mut(), &mut fallback_materials, &mut surface_materials);
+        return;
+    }
     if replay.pending() || surface_replay.pending() || clipmap.manifest_dirty {
         return; // 仍可归还退役资源，不能用暖恢复前的请求与回执发布过期地表。
     }
@@ -1366,34 +1475,6 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
     };
 
     if let Some(mut transaction) = pages.transaction.take() {
-        let identities_current = clipmap.desired.as_ref() == Some(&transaction.display_identity)
-            && pages.desired.as_ref() == Some(&transaction.page_identity)
-            && pages
-                .candidate
-                .as_ref()
-                .is_some_and(|candidate| candidate.identity == transaction.page_identity)
-            && (clipmap.applied.as_ref() == Some(&transaction.display_identity)
-                || clipmap
-                    .prepared
-                    .as_ref()
-                    .is_some_and(|prepared| prepared.identity == transaction.display_identity));
-        if !identities_current || source != transaction.source {
-            if let Some(ticket) = transaction.ticket {
-                if let Some(uploads) = uploads.as_deref_mut() {
-                    uploads.retire(ticket);
-                }
-            }
-            commands.entity(transaction.warmup_entity).try_despawn();
-            match transaction.material {
-                DisplayCandidateMaterial::Fallback(material) => {
-                    fallback_materials.remove(material.id());
-                }
-                DisplayCandidateMaterial::Surface { material, .. } => {
-                    surface_materials.remove(material.id());
-                }
-            } // 地表换代只淘汰材质预热；匹配Mesh与页候选可由新来源重新组合。
-            return;
-        }
         transaction.observed_frames = transaction.observed_frames.saturating_add(1);
         let pipeline_failed = transaction.ticket.is_some_and(|ticket| {
             receipts
@@ -1412,21 +1493,19 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
             transaction.active_wait = transaction.active_wait.saturating_add(time.delta());
         }
         let timed_out = transaction.active_wait >= Duration::from_secs(30);
+        // 同倍率作者档位会合并成一个环带，但完整作者列表没有行数上限。
+        // 等待中只查来源和撤销信号。成功、失败和超时三种终态都先核对完整请求。
+        let mesh_present = (clipmap.applied.is_some() && installed_mesh.0.id() == transaction.mesh.id())
+            || clipmap.prepared.as_ref().is_some_and(|p| p.mesh.id() == transaction.mesh.id());
+        if source != transaction.source || clipmap.display_revision != transaction.display_revision
+            || clipmap.desired.is_none() || pages.candidate.is_none() || !mesh_present
+            || ((ready || pipeline_failed || timed_out) && !transaction.matches_request(&clipmap, &pages))
+        {
+            transaction.discard_warmup(&mut commands, uploads.as_deref_mut(), &mut fallback_materials, &mut surface_materials);
+            return;
+        }
         if pipeline_failed || timed_out {
-            if let Some(ticket) = transaction.ticket {
-                if let Some(uploads) = uploads.as_deref_mut() {
-                    uploads.retire(ticket);
-                }
-            }
-            commands.entity(transaction.warmup_entity).try_despawn();
-            match transaction.material {
-                DisplayCandidateMaterial::Fallback(material) => {
-                    fallback_materials.remove(material.id());
-                }
-                DisplayCandidateMaterial::Surface { material, .. } => {
-                    surface_materials.remove(material.id());
-                }
-            }
+            transaction.discard_warmup(&mut commands, uploads.as_deref_mut(), &mut fallback_materials, &mut surface_materials);
             pages.discard_candidate(&mut images);
             pages.failed_identity = Some(transaction.page_identity);
             if let Some(prepared) = clipmap.prepared.take() {
@@ -1456,11 +1535,20 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
             .take()
             .expect("事务身份已确认匹配的页候选存在");
         let old_cpu = std::mem::replace(&mut pages.cpu, page_candidate.cpu);
-        let old_atlas = std::mem::replace(&mut pages.atlas, page_candidate.atlas.clone());
+        let old_atlas = std::mem::replace(&mut pages.atlas, page_candidate.atlas);
         pages.extension = Some(page_candidate.extension);
-        pages.resident_identity = Some(page_candidate.identity.clone());
+        if !clipmap.desired_applied || pages.resident_identity.is_none() {
+            // 只换页窗口时网格计划原封不动，不重复复制作者列表或重算查询摘要。
+            pages.resident_topology.take();
+            let plan = &transaction.display_identity.plan;
+            display_status.applied_lods.clone_from(&plan.authored_lods);
+            display_status.actual_half_extents_meters.clone_from(&plan.actual_half_extents_meters);
+        }
+        display_status.resident_height_pages = page_candidate.identity.pages.len();
+        pages.resident_identity = Some(page_candidate.identity);
+        pages.demand_adopted = true;
         if let Some(boundary) = fall_boundary.as_deref_mut()
-            && let Some(bounds) = pages.adopted_height_bounds(&page_candidate.identity.scene_id) {
+            && let Some(bounds) = pages.adopted_height_bounds(&transaction.display_identity.scene_id) {
             let threshold = (f64::from(bounds[0]) - 16.0).max(-f64::from(f32::MAX)) as f32;
             boundary.set_for_scene(feathrise_scene_core::state::ScenePhase::Active, threshold);
         } // 深谷与地表同一次采用后才拓展合法落下空间，等待候选时不改旧版玩法界。
@@ -1529,7 +1617,6 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
             surface: old_surface,
             cpu: old_cpu,
         });
-        clipmap.applied = Some(transaction.display_identity.clone());
         clipmap.failed = None;
         if clipmap
             .prepared
@@ -1540,40 +1627,26 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
         }
         runtime.sparse_clipmap_ready = true;
         runtime.sparse_height_pages_ready = true;
-        display_status.applied_lods = transaction.display_identity.plan.authored_lods.clone();
-        display_status.actual_half_extents_meters = transaction
-            .display_identity
-            .plan
-            .actual_half_extents_meters
-            .clone();
         display_status.effective_band_count = transaction.display_identity.plan.bands.len();
-        display_status.resident_height_pages = page_candidate.identity.pages.len();
         display_status.vertex_count =
             usize::try_from(transaction.display_identity.plan.vertex_count).unwrap_or(usize::MAX);
         display_status.triangle_count =
             usize::try_from(transaction.display_identity.plan.index_count / 3)
                 .unwrap_or(usize::MAX);
         display_status.mesh_bytes = transaction.display_identity.plan.mesh_bytes;
+        clipmap.applied = Some(transaction.display_identity);
+        clipmap.desired_applied = true; // 上方已逐值核对完整计划与页组，稳定帧复用结论。
         if let Some(build_milliseconds) = transaction.build_milliseconds {
             display_status.build_milliseconds = build_milliseconds;
         } // 页窗口换代复用正式Mesh时保留上一次拓扑构建时间。
         display_status.upload_wait_milliseconds =
             transaction.started_at.elapsed().as_secs_f32() * 1000.0;
         display_status.work.display_adoptions = display_status.work.display_adoptions.saturating_add(1);
-        display_status.phase = if display_status.saved_lods.is_some() {
-            SceneTerrainDisplayLodPhase::Applied
-        } else {
-            SceneTerrainDisplayLodPhase::LegacyAutomatic
-        };
-        display_status.detail = if display_status.saved_lods.is_some() {
-            "显示LOD候选已完成GPU预热并原子采用".into()
-        } else {
-            "正在使用兼容自动显示LOD（64半格逐级翻倍）".into()
-        };
+        report_applied_display(&mut display_status);
         return;
     }
 
-    let Some(display_identity) = clipmap.desired.clone() else {
+    let Some(display_identity) = clipmap.desired.as_ref() else {
         return;
     };
     let Some(page_candidate) = pages.candidate.as_ref() else {
@@ -1585,13 +1658,13 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
         return;
     }
     let (mesh, mesh_registered_at, build_milliseconds) =
-        if clipmap.applied.as_ref() == Some(&display_identity) {
+        if clipmap.applied.as_ref() == Some(display_identity) {
             (installed_mesh.0.clone(), page_candidate.registered_at, None)
         } else {
             let Some(prepared) = clipmap
                 .prepared
                 .as_ref()
-                .filter(|prepared| prepared.identity == display_identity)
+                .filter(|prepared| &prepared.identity == display_identity)
             else {
                 return;
             };
@@ -1673,7 +1746,9 @@ pub(crate) fn drive_sparse_display_gpu_transaction(
         page_candidate.registered_at
     };
     pages.transaction = Some(SparseDisplayGpuTransaction {
-        display_identity,
+        display_identity: display_identity.clone(), // 只在生成实际事务时冻结，稳定帧不复制作者列表。
+        display_revision: clipmap.display_revision,
+        candidate_discarded: false,
         page_identity: page_candidate.identity.clone(),
         mesh,
         material,
@@ -1701,20 +1776,7 @@ pub(crate) fn clear_sparse_height_pages(
     displays: InstanceQuery<&Mesh3d, With<DynamicSparseClipmapPrimitive>>,
 ) {
     if let Some(transaction) = pages.transaction.take() {
-        commands.entity(transaction.warmup_entity).try_despawn();
-        if let Some(ticket) = transaction.ticket
-            && let Some(uploads) = uploads.as_deref_mut()
-        {
-            uploads.retire(ticket);
-        }
-        match transaction.material {
-            DisplayCandidateMaterial::Fallback(material) => {
-                fallback_materials.remove(material.id());
-            }
-            DisplayCandidateMaterial::Surface { material, .. } => {
-                surface_materials.remove(material.id());
-            }
-        }
+        transaction.discard_warmup(&mut commands, uploads.as_deref_mut(), &mut fallback_materials, &mut surface_materials);
     }
     pages.discard_candidate(&mut images);
     if let Some(atlas) = pages.atlas.take() {

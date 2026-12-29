@@ -63,7 +63,21 @@ impl PlacementPlanner for BatchPlanner {
             && advance.records_completed < PLACEMENT_PLAN_RECORD_BUDGET_PER_FRAME
         {
             let source = &document.placements[planning.next_record];
-            if !source.editor.participates() || !planning.terrain_filter.accepts(source) {
+            // 作者层包围矩形不是实际洞口。按同一输入逐条累计全图预算，不能让多个地形各自放过第 33 项。
+            let enabled = source.editor.participates();
+            if enabled && let Some(patch) = &source.terrain_patch {
+                planning.map_terrain_roots += 1;
+                if planning.map_terrain_roots > 32 {
+                    return Err("场景三维地形实例超过32项预算，请拆分场景内容".into());
+                }
+                if !patch.streamed_volume {
+                    planning.map_terrain_holes += patch.cutouts.len() + usize::from(patch.cutout.is_some());
+                    if planning.map_terrain_holes > feathrise_scene_content::MAX_TERRAIN_CUTOUTS {
+                        return Err("场景三维地形洞口超过32项预算".into());
+                    }
+                }
+            }
+            if !enabled || !planning.terrain_filter.accepts(source) {
                 planning.next_record += 1;
                 advance.records_completed += 1;
                 continue;
@@ -112,32 +126,19 @@ impl PlacementPlanner for BatchPlanner {
                 ); // 模型根Y不一定是地基Y，必须沿用建筑实际模型基准。
             }
             let holes = record.terrain_cutouts(planning.world_bounds)?;
-            if record
-                .terrain_patch
-                .as_ref()
-                .is_some_and(|p| p.streamed_volume)
-            {
-                // v3载体只记录作者包围范围。附近真实网格由流送域授信，不能整体开洞或实例化标记三角。
-                planning.terrain_patch_count += 1;
-                if planning.terrain_patch_count > 32 {
-                    return Err("场景三维地形作者层超过32项".into());
+            planning.terrain_patch_count += usize::from(record.terrain_patch.is_some());
+            if let Some(patch) = record.terrain_patch.as_ref().filter(|p| p.streamed_volume) {
+                // v3 作者根只声明一个包围矩形，驻留完成后才换成真实洞口列表。
+                // 若沿用旧单值格式或多个洞口，后台的版本根校验必失败，应在交接前拒绝整批。
+                if patch.cutout.is_some() || patch.cutouts.len() != 1 {
+                    return Err(format!("流送地形 {} 必须以 cutouts 声明一个作者包围矩形", record.id));
                 }
+                planning.streamed_volumes.push(record);
                 planning.next_record += 1;
                 advance.records_completed += 1;
                 continue;
             }
-            for hole in holes {
-                if planning.terrain_holes.len() >= feathrise_scene_content::MAX_TERRAIN_CUTOUTS {
-                    return Err("场景三维地形洞口超过32项预算".into());
-                }
-                planning.terrain_holes.push(hole);
-            }
-            if record.terrain_patch.is_some() {
-                planning.terrain_patch_count += 1;
-                if planning.terrain_patch_count > 32 {
-                    return Err("场景三维地形实例超过32项预算，请拆分场景内容".into());
-                }
-            }
+            planning.terrain_holes.extend(holes);
             let scene = load_assets(&record); // 每帧请求次数不超过记录预算。
             let scene_id = scene.id(); // 复用同一GLB的所有记录共享一个依赖身份。
             if !record.asset_target.is_builtin() && planning.scene_ids.insert(scene_id) {

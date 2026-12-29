@@ -1,7 +1,7 @@
 //! 固定各域输入，驱动真实实例协调器；只替换素材加载调度，不直接写批次计数、采用结果或等待提示。
 use super::*;
 use crate::{
-    DynamicVegetationPhase, DynamicVegetationStatus, ScenePlacementRuntimePhase,
+    DynamicVegetationPhase, DynamicVegetationStatus, ScenePlacementRuntimePhase, TerrainVolumeStreamStatus,
     ScenePlacementRuntimeStatus, ScenePortalRuntimeStatus,
     scenes::dynamic_scene::{DynamicScenePlugin, resources::DynamicSceneRuntimeState},
 };
@@ -24,6 +24,8 @@ fn terrain_candidate(app: &mut App, map: &SceneId, name: &str, revision: u64) ->
     });
     {
         let mut state = table_mut::<DynamicSceneRuntimeState>(world, entity);
+        state.active_scene_id = Some(map.clone());
+        state.root = Some(entity);
         state.sparse_height_path = Some("scenes/fixture/height.json".into());
         state.sparse_clipmap_ready = true;
         state.sparse_height_pages_ready = true;
@@ -31,7 +33,12 @@ fn terrain_candidate(app: &mut App, map: &SceneId, name: &str, revision: u64) ->
         state.surface_ready = true;
         state.boundary_ready = true;
     }
-    table_mut::<ScenePlacementRuntimeStatus>(world, entity).phase = ScenePlacementRuntimePhase::Ready;
+    *table_mut::<ScenePlacementRuntimeStatus>(world, entity) = ScenePlacementRuntimeStatus {
+        scene_id: Some(map.clone()), phase: ScenePlacementRuntimePhase::Ready, revision, ..default()
+    };
+    *table_mut::<TerrainVolumeStreamStatus>(world, entity) = TerrainVolumeStreamStatus {
+        scene_id: Some(map.clone()), root: Some(entity), placement_revision: Some(revision), ready: true, ..default()
+    };
     table_mut::<DynamicVegetationStatus>(world, entity).phase = DynamicVegetationPhase::Ready;
     entity
 }
@@ -178,6 +185,26 @@ fn vegetation(world: &mut World, entity: Entity, phase: DynamicVegetationPhase, 
     let mut vegetation = table_mut::<DynamicVegetationStatus>(world, entity);
     vegetation.phase = phase;
     vegetation.detail = detail.into();
+}
+
+#[test]
+fn terrain_readiness_rejects_missing_or_stale_volume_window() {
+    let (mut app, _, terrain) = active_terrain();
+    let world = app.world_mut();
+    let other = world.spawn_empty().id();
+    for (root, revision, ready) in [(terrain, 2, false), (other, 2, true), (terrain, 1, true)] {
+        {
+            let mut window = table_mut::<TerrainVolumeStreamStatus>(world, terrain);
+            window.root = Some(root);
+            window.placement_revision = Some(revision);
+            window.ready = ready;
+            window.detail = "等待驻留显示和碰撞".into();
+        }
+        assert!(!readiness::check_terrain(world, terrain).unwrap());
+        assert_eq!(readiness::waiting_detail(world, terrain), "等待驻留显示和碰撞");
+    }
+    table_mut::<DynamicSceneRuntimeState>(world, terrain).sparse_height_path = None;
+    assert!(readiness::check_terrain(world, terrain).unwrap(), "普通 GLB 不等待体积回执");
 }
 
 #[test]

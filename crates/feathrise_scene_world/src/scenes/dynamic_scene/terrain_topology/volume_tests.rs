@@ -255,7 +255,13 @@ fn volume_stream_layered_collision_handoff_survives_cancellation_and_removal() {
                 && w.resource::<TerrainVolumeStreamStatus>().ready
         });
         assert!(pending, "开洞和移除都须经过实际碰撞准备期");
-        app.world().resource::<TerrainVolumePreviewRequest>().adopted_root().unwrap()
+        // 开洞、隐藏和重入都须收到本图本根的回执，草稿采用不能替正式摆放放行首屏。
+        let world = app.world();
+        let stream = world.resource::<TerrainVolumeStreamStatus>();
+        let map = world.resource::<DynamicSceneRuntimeState>();
+        assert_eq!((&stream.scene_id, stream.root), (&map.active_scene_id, map.root));
+        assert!(stream.placement_revision.is_none() && !stream.ready_for(map, world.resource()));
+        world.resource::<TerrainVolumePreviewRequest>().adopted_root().unwrap()
     };
     let first = move_window(&mut app, 6., false);
     assert_ne!(first, cancelled);

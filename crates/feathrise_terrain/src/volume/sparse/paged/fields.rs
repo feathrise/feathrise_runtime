@@ -330,13 +330,13 @@ pub fn plan_surface_fields(
         }
     }
     // 平坦网格可被压成很少顶点，独立种植作者块仍必须覆盖精细驻留窗口内部。
-    for f in foci.iter().take(2) {
-        let center = (Vec3::from_array(*f) / volume.extent()).floor().as_ivec3();
+    for &focus in foci.iter().take(2) {
+        let [cx, cy, cz] = block(Vec3::from_array(focus), volume.cell_size);
         let r = radius.min(4) as i32 + 1;
         for z in -r..=r {
             for y in -r..=r {
                 for x in -r..=r {
-                    keys.insert((center + bevy::math::IVec3::new(x, y, z)).to_array());
+                    keys.insert([cx + x, cy + y, cz + z]);
                 }
             }
         }
@@ -348,9 +348,9 @@ pub fn plan_surface_fields(
             lo = lo.min(Vec3::from_array(p));
             hi = hi.max(Vec3::from_array(p));
         }
-        let lo = (lo / volume.extent()).floor().as_ivec3() - bevy::math::IVec3::ONE;
-        let hi = (hi / volume.extent()).floor().as_ivec3() + bevy::math::IVec3::ONE;
-        (lo.to_array(), hi.to_array())
+        let lo = block(lo, volume.cell_size).map(|v| v - 1);
+        let hi = block(hi, volume.cell_size).map(|v| v + 1);
+        (lo, hi)
     }); // 作者块独立于显示顶点；四角很远的平坦代理也不能丢失中部绘制和种植。
     VolumeFieldReadPlan {
         keys,

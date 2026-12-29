@@ -58,15 +58,13 @@ pub fn load_resident_volume_at_foci(
     }
     let mut requested: BTreeMap<[i32; 2], BTreeSet<i32>> = BTreeMap::new();
     for &focus in foci {
-        let center = (Vec3::from_array(focus) / volume.extent())
-            .floor()
-            .as_ivec3();
-        for z in center.z - radius..=center.z + radius {
-            for x in center.x - radius..=center.x + radius {
+        let [cx, cy, cz] = block(Vec3::from_array(focus), volume.cell_size);
+        for z in cz - radius..=cz + radius {
+            for x in cx - radius..=cx + radius {
                 requested
                     .entry([x, z])
                     .or_default()
-                    .extend(center.y - radius.max(2)..=center.y + radius.max(2));
+                    .extend(cy - radius.max(2)..=cy + radius.max(2));
             }
         }
     }

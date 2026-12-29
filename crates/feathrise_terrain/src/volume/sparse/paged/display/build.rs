@@ -91,7 +91,7 @@ pub(super) fn prepare<'a>(
                     blocks,
                     columns: Default::default(),
                     keys: Default::default(),
-                    extent: cell_size * 32.,
+                    extent: block_extent(cell_size),
                 };
                 let merged = match build_resident_volume(input) {
                     Ok(v) => v.mesh.unwrap_or(TerrainMeshInput {

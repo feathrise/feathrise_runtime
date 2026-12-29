@@ -121,3 +121,156 @@ fn camera_candidate_does_not_move_display_before_pages_are_adopted() {
     follow(world, None, SceneSourceFrame::default());
     assert_eq!(position(world, display), Vec3::ZERO, "新中心没有完整页组时必须保留原显示位置");
 }
+
+/// 从已显示的作者全档方案切入远处相机，真实网格任务仍由 drive_sparse_clipmap 派发。
+fn refresh_fixture() -> (App, Entity, Handle<SparseHeightManifestAsset>) {
+    refresh_fixture_with_spec(SparseHeightSpec::new([-64.; 2], [64.; 2], 0.25, -64., 128.).unwrap())
+}
+
+pub(in crate::scenes::dynamic_scene) fn refresh_fixture_with_spec(spec: SparseHeightSpec) -> (App, Entity, Handle<SparseHeightManifestAsset>) {
+    refresh_fixture_with_events(spec, false)
+}
+
+pub(in crate::scenes::dynamic_scene) fn refresh_fixture_with_events(spec: SparseHeightSpec, native: bool) -> (App, Entity, Handle<SparseHeightManifestAsset>) {
+    use feathrise_scene_content::{SceneContentHandles, SceneContentRegistry, SparseHeightManifest};
+    use feathrise_scene_terrain::pages::HEIGHT_PAGE_JOBS;
+
+    let mut app = fixture();
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>();
+    if native {
+        // 使用 Bevy 自身的 PostUpdate 派发，覆盖 get_mut 后尚未收到 Modified 的同一帧。
+        app.init_asset::<SceneManifestAsset>().init_asset::<SparseHeightManifestAsset>();
+        super::install_manifest_events(&mut app);
+        super::install_manifest_events(&mut app); // 组合插件重复装配，收口仍应只执行一次。
+    } else {
+        app.init_resource::<Assets<SceneManifestAsset>>()
+            .init_resource::<Assets<SparseHeightManifestAsset>>()
+            .add_message::<AssetEvent<SceneManifestAsset>>()
+            .add_message::<AssetEvent<SparseHeightManifestAsset>>();
+    }
+    app.init_resource::<feathrise_scene_content::SparseHeightLiveOverride>()
+        .init_resource::<DynamicSceneRuntimeStatus>()
+        .init_resource::<SceneTerrainDisplayLodStatus>()
+        .insert_resource(HEIGHT_PAGE_JOBS)
+        .add_systems(Update, drive_sparse_clipmap);
+    let world = app.world_mut();
+    let id = SceneId::parse("MAP-view-reload").unwrap();
+    let path = feathrise_scene_content::sparse_height_manifest_asset_path(&id);
+    let mut map: SceneManifestAsset = serde_json::from_value(serde_json::json!({
+        "schema_version": feathrise_scene_content::SCENE_SCHEMA_VERSION, "id": id,
+        "display_name": "视口热更", "runtime_scene": "data_driven",
+        "world_min": spec.world_min, "world_max": spec.world_max, "default_spawn": [0, 0, 0]
+    })).unwrap();
+    map.terrain.kind = SceneTerrainKind::SparseClipmap;
+    map.terrain.height_path = Some(path.clone());
+    map.terrain.base_height = spec.base_height;
+    map.terrain.height_scale = spec.height_scale;
+    map.terrain.resolution = spec.cells.map(|cells| cells as u32 + 1);
+    let manifest = world.resource_mut::<Assets<SceneManifestAsset>>().add(map);
+    let height = world.resource_mut::<Assets<SparseHeightManifestAsset>>().add(SparseHeightManifestAsset {
+        manifest: SparseHeightManifest::empty(id.clone(), spec.clone()).unwrap(),
+    });
+    world.insert_resource(SceneContentRegistry {
+        scenes: [(id.clone(), SceneContentHandles { manifest, placements: default(), portals: default(),
+            characters_path: None, surface: None, vegetation: None, water: None, boundaries: None })].into(),
+        ..default()
+    });
+    let root = world.spawn_empty().id();
+    let camera = world.spawn((
+        Camera3d::default(),
+        Camera { viewport: Some(bevy::camera::Viewport { physical_size: UVec2::splat(1024), ..default() }), ..default() },
+        GlobalTransform::from_translation(Vec3::Y * 640.),
+    )).id();
+    world.insert_resource(ActiveDynamicScene { scene_id: Some(id.clone()) });
+    world.insert_resource(DynamicSceneRuntimeState {
+        active_scene_id: Some(id.clone()), root: Some(root), camera: Some(camera),
+        sparse_height_path: Some(path.clone()), ..default()
+    });
+    let plan = (HEIGHT_PAGE_JOBS.authored)(&spec, None).unwrap();
+    let spacing = Vec2::from_array(spec.actual_spacing_meters.map(|value| value as f32));
+    let mesh = world.resource_mut::<Assets<Mesh>>().add(build_display_lod_mesh(&plan, spacing).unwrap());
+    let display = world.spawn((SparseClipmapDisplay, Mesh3d(mesh), Transform::IDENTITY, ChildOf(root))).id();
+    world.insert_resource(SparseClipmapRuntime {
+        scene_id: Some(id.clone()), root: Some(root), manifest: Some(height.clone()),
+        path: Some(path), manifest_dirty: true, display: Some(display),
+        applied: Some(DisplayBuildIdentity { scene_id: id, root, plan }),
+        ..default()
+    });
+    app.update();
+    (app, camera, height)
+}
+
+#[test]
+fn viewport_restored_after_reload_replaces_the_authored_fallback_even_at_the_same_camera_key() {
+    let (mut app, camera, height) = refresh_fixture();
+    let before = app.world().resource::<SparseClipmapRuntime>();
+    let far = before.desired.clone().unwrap();
+    assert_eq!(far.plan.bands.len(), 1);
+    let viewport = app.world_mut().get_mut::<Camera>(camera).unwrap().viewport.take();
+    app.world_mut().write_message(AssetEvent::<SparseHeightManifestAsset>::Modified { id: height.id() });
+    app.update();
+    let fallback = app.world().resource::<SparseClipmapRuntime>();
+    assert_eq!(fallback.desired, fallback.applied);
+    assert_ne!(fallback.desired.as_ref(), Some(&far));
+    let revision = fallback.display_revision;
+    app.world_mut().get_mut::<Camera>(camera).unwrap().viewport = viewport;
+    app.update();
+    let restored = app.world().resource::<SparseClipmapRuntime>();
+    let path = restored.path.as_deref().unwrap();
+    let (plan, next) = restored.desired_display_plan(&far.scene_id, far.root, path, height.id()).unwrap();
+    assert_eq!(plan, &far.plan);
+    assert_ne!(revision, next);
+    let other = app.world().resource::<Assets<SparseHeightManifestAsset>>().reserve_handle();
+    assert!(restored.desired_display_plan(&far.scene_id, far.root, path, other.id()).is_none());
+    app.update();
+    assert_eq!(app.world().resource::<SparseClipmapRuntime>().display_revision, next);
+}
+
+#[test]
+fn invalid_height_revision_retires_late_and_registered_meshes_before_repair() {
+    use std::time::Duration;
+    for registered in [false, true] {
+        let (mut app, _, height) = refresh_fixture();
+        let start = app.world().resource::<SparseClipmapRuntime>();
+        assert!(start.task.is_some());
+        let previous = start.applied.clone();
+        let expected = start.desired.clone();
+        let display = start.display.unwrap();
+        let mesh = app.world().get::<Mesh3d>(display).unwrap().0.id();
+        let wait = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.world().resource::<SparseClipmapRuntime>().background_busy() {
+                assert!(Instant::now() < deadline, "显示构建或退役任务未归还槽位");
+                std::thread::sleep(Duration::from_millis(1));
+                app.update();
+            }
+        };
+        if registered {
+            wait(&mut app);
+            assert!(app.world().resource::<SparseClipmapRuntime>().prepared.is_some());
+        }
+        // 同句柄改成非法高度界，既要拦下尚未轮询的任务，也要撤销已登记的候选。
+        let reload = |app: &mut App, bounds| {
+            app.world_mut().resource_mut::<Assets<SparseHeightManifestAsset>>()
+                .get_mut(&height).unwrap().manifest.height_bounds = Some(bounds);
+            app.world_mut().write_message(AssetEvent::<SparseHeightManifestAsset>::Modified { id: height.id() });
+            app.update();
+        };
+        reload(&mut app, [1., -1.]);
+        wait(&mut app);
+        let rejected = app.world().resource::<SparseClipmapRuntime>();
+        assert!(rejected.desired.is_none() && rejected.pending_cpu.is_none() && rejected.prepared.is_none());
+        assert_eq!(rejected.applied, previous);
+        let meshes = app.world().resource::<Assets<Mesh>>();
+        assert_eq!(meshes.len(), 1);
+        assert!(meshes.contains(mesh));
+        assert_eq!(app.world().get::<Mesh3d>(display).unwrap().0.id(), mesh);
+        reload(&mut app, [0., 0.]);
+        wait(&mut app);
+        let repaired = app.world().resource::<SparseClipmapRuntime>();
+        assert_eq!(repaired.prepared.as_ref().map(|p| &p.identity), expected.as_ref());
+        assert_eq!(repaired.applied, previous);
+    }
+}

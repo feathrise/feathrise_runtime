@@ -84,6 +84,8 @@ fn placement_epoch_retires_an_in_progress_outer_candidate_and_preserves_the_old_
 }
 mod asset_feedback_tests;
 mod terrain_readiness;
+mod volume_sources;
+mod volume_storage;
 
 #[test]
 fn startup_progress_reports_completed_instances_without_overwriting_later_stages() {
@@ -154,6 +156,10 @@ fn graph(
 }
 
 fn fixture() -> (App, SceneId) {
+    fixture_with(|_| {})
+}
+
+fn fixture_with(configure: impl FnOnce(&mut App)) -> (App, SceneId) {
     let map = SceneId::parse("MAP-context-scope").unwrap();
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
@@ -169,6 +175,7 @@ fn fixture() -> (App, SceneId) {
         .register_instance_resource::<super::super::super::resources::DynamicSceneRuntimeState>()
         .init_instance_resource::<ScenePuddleLiveOverride>()
         .init_instance_resource::<ScenePuddleSaveHandoff>();
+    configure(&mut app); // 首次创建批次刚体之前安装真实物理观察器。
     let manifest = app
         .world_mut()
         .resource_mut::<Assets<SceneManifestAsset>>()

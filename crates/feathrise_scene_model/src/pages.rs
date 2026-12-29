@@ -1,7 +1,7 @@
 //! 高度页的冻结请求和编码结果。世界核对来源及代次，计算端不触碰当前可见资源。
-use bevy::prelude::{Entity, Resource, UVec2};
+use bevy::prelude::{Entity, Resource, UVec2, Vec2, Vec3};
 use feathrise_scene_content::{
-    CompiledDisplayLodPlan, SceneId, SparseCraterTiles, SparseHeightLiveOverride, SparseHeightLiveSnapshot,
+    CompiledDisplayLodPlan, SceneId, SceneTerrainDisplayLod, SparseCraterTiles, SparseHeightLiveOverride, SparseHeightLiveSnapshot,
     SparseHeightManifest, SparseHeightSessionCrater, SparseHeightSpec, SparseHeightTile, SparseHeightTileKey,
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -38,7 +38,7 @@ pub struct PageDependency {
 pub struct PageSetIdentity {
     pub scene_id: SceneId,                        // 切换场景后旧任务必定失效。
     pub root: Entity,                         // 同图重建根也不复用旧结果。
-    pub manifest_revision: u64,               // 清单热更严格换代。
+    pub manifest_revision: u64,               // 清单热更、同号草稿替换均须刷新内容来源。
     pub live_revision: Option<u64>,           // F12 未保存块变化同样使迟到页任务失效。
     pub crater_revision: Option<u64>,         // 技能破坏与作者修订分别换代，不能复活旧GPU页。
     pub has_live_pages: bool,                 // 旧内容全图是否已有实时/浅坑页；只存标量，不持有旧高度或全图占用表。
@@ -67,9 +67,43 @@ pub struct GroundPageBytes {
     pub height_bounds: [f32; 2], // 同一worker实际采样界；新候选绝不改变旧CPU/GPU版本的包围范围。
 } // 采用后通过 Arc 交给只读查询。
 
+/// 固定大小的相机派生档位。平移没有越过覆盖包络时只移动焦点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewLodKey {
+    pub minimum_multiplier: u32,
+    pub coverage_cells: [u64; 2],
+}
+
+/// 视口交接时沿用旧请求。只有首载或清单换代时才以作者计划托底。
+pub enum DisplayRefresh {
+    Hold,
+    UseAuthored,
+    Follow(Vec2),
+    Rebuild {
+        focus: Vec2,
+        key: ViewLodKey,
+        plan: Result<CompiledDisplayLodPlan, String>,
+    },
+}
+
+/// 只用于跳过重复规划。场景和根换代由世界先撤销旧请求，采用仍核对完整 PageSetIdentity。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageDemand {
+    pub focus: [u64; 2],
+    pub display_revision: u64,
+    pub manifest_revision: u64, // 含同号换稿和草稿修订回退。
+    pub live_revision: Option<u64>,
+    pub crater_revision: Option<u64>,
+}
+
 /// 每个显示请求只调一次规划，每个完整页组只派一次编码。内层采样与量化不经过函数指针。
 #[derive(Resource, Clone, Copy)]
 pub struct HeightPageJobs {
+    pub authored: fn(&SparseHeightSpec, Option<&[SceneTerrainDisplayLod]>) -> Result<CompiledDisplayLodPlan, String>,
+    pub refresh: fn(
+        &SparseHeightSpec, &CompiledDisplayLodPlan, Option<Vec3>, [f32; 2], Option<ViewLodKey>, bool,
+    ) -> DisplayRefresh,
+    pub needs_pages: fn(&SparseHeightSpec, &CompiledDisplayLodPlan, PageDemand, PageDemand) -> bool,
     pub plan: fn(
         &SparseHeightManifest, Entity, u64, [u64; 2], &CompiledDisplayLodPlan,
         Option<&SparseHeightLiveOverride>, Option<&SparseHeightSessionCrater>,

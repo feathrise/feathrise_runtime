@@ -105,11 +105,19 @@ fn excluded_glb_and_cube_keep_records_without_preparing_runtime_instances() {
     assert_eq!(doc.placements.len(), 2);
 }
 
+fn volume_layer(index: usize, owner: Option<feathrise_scene_content::TerrainId>) -> ScenePlacementRecord {
+    let mut r = record(index);
+    r.terrain_patch = Some(serde_json::from_value(serde_json::json!({
+        "terrain_id": owner, "sculpted_volume": true, "streamed_volume": true, "volume_cell_size": 0.25,
+        "cutouts": [{"min": [0, 0], "max": [8, 8]}]
+    })).unwrap());
+    r
+}
+
 #[test]
 fn volume_stream_carrier_is_validated_without_loading_scene_or_cutting_author_bbox() {
     let id = SceneId::parse("MAP-stream-planning").unwrap();
-    let mut r = record(0);
-    r.terrain_patch=Some(serde_json::from_value(serde_json::json!({"sculpted_volume":true,"streamed_volume":true,"volume_cell_size":0.25,"cutouts":[{"min":[0,0],"max":[8,8]}]})).unwrap());
+    let mut r = volume_layer(0, None);
     let doc = ScenePlacementsAsset {
         schema_version: feathrise_scene_content::SCENE_SCHEMA_VERSION,
         scene_id: id.clone(),
@@ -139,6 +147,7 @@ fn volume_stream_carrier_is_validated_without_loading_scene_or_cutting_author_bb
     assert!(pending.plans.is_empty());
     assert!(pending.terrain_holes.is_empty());
     assert_eq!(pending.terrain_patch_count, 1);
+    assert_eq!(pending.streamed_volumes, doc.placements);
     assert!(tracker.scene_ids.is_empty());
     r.terrain_patch.as_mut().unwrap().volume_cell_size = None;
     let bad = ScenePlacementsAsset {
@@ -149,6 +158,113 @@ fn volume_stream_carrier_is_validated_without_loading_scene_or_cutting_author_bb
         planning::advance_planning(&mut begin(), &bad, &empty_building_registry(), &mut load)
             .is_err()
     );
+}
+
+fn plan_layers(
+    doc: &ScenePlacementsAsset,
+    owner: feathrise_scene_content::TerrainId,
+) -> Result<PendingPlacementRevision, String> {
+    use feathrise_scene_model::planning::TerrainPlacementFilter;
+
+    let mut work = planning::begin_planning(
+        1, 1, doc.scene_id.clone(), 1, TEST_BUILDING_PRESET_REVISION,
+        asset_id::<SceneManifestAsset>(1), asset_id::<ScenePlacementsAsset>(2),
+        Rect::from_corners(Vec2::splat(-10.), Vec2::splat(10.)), doc.placements.len(),
+    );
+    work.terrain_filter = TerrainPlacementFilter::Terrain(owner);
+    let result = planning::advance_planning(&mut work, doc, &empty_building_registry(), &mut |record| {
+        assert!(!record.terrain_patch.as_ref().unwrap().streamed_volume, "体积载体不得进入 Scene0 加载");
+        Handle::<WorldAsset>::default()
+    })?;
+    assert!(result.complete);
+    Ok(planning::finish_planning(work).0)
+}
+
+#[test]
+fn only_streamed_author_roots_require_one_bounding_rectangle_in_the_array() {
+    use feathrise_scene_content::TerrainId;
+    let mut doc = ScenePlacementsAsset {
+        scene_id: SceneId::parse("MAP-author-footprint").unwrap(),
+        placements: vec![volume_layer(0, None)],
+        ..default()
+    };
+    // v3 版本根只能用单元素数组表达作者包围，实际驻留形状的多个洞口在别处采用。
+    let patch = doc.placements[0].terrain_patch.as_mut().unwrap();
+    let bounds = patch.cutouts[0];
+    patch.cutouts.push(bounds);
+    assert!(plan_layers(&doc, TerrainId::legacy()).is_err());
+    let patch = doc.placements[0].terrain_patch.as_mut().unwrap();
+    patch.cutouts.clear();
+    patch.cutout = Some(bounds);
+    assert!(plan_layers(&doc, TerrainId::legacy()).is_err());
+    let patch = doc.placements[0].terrain_patch.as_mut().unwrap();
+    patch.streamed_volume = false;
+    patch.volume_cell_size = None;
+    let pending = plan_layers(&doc, TerrainId::legacy()).unwrap();
+    assert_eq!(pending.terrain_holes.as_ref(), &[bounds]);
+    assert!(pending.streamed_volumes.is_empty() && pending.plans.len() == 1);
+}
+
+#[test]
+fn volume_layers_share_the_scene_budget_but_use_only_their_own_bounds_and_stream() {
+    use feathrise_scene_content::TerrainId;
+    let a = TerrainId::parse("a").unwrap();
+    let b = TerrainId::parse("b").unwrap();
+    let mut rows = vec![volume_layer(0, None), volume_layer(1, Some(a.clone()))];
+    // 全图共享 32 个根。两个 ID 与无 ID 的旧记录完全重合，停用项不占预算。
+    rows.extend((2..=32).map(|index| volume_layer(index, Some(b.clone()))));
+    std::sync::Arc::make_mut(&mut rows[32].editor).set_participation(false);
+    let mut doc = ScenePlacementsAsset {
+        scene_id: SceneId::parse("MAP-shared-layers").unwrap(), placements: rows, ..default()
+    };
+    for (owner, range) in [(TerrainId::legacy(), 0..1), (a.clone(), 1..2), (b.clone(), 2..32)] {
+        let pending = plan_layers(&doc, owner).unwrap();
+        assert_eq!(pending.streamed_volumes, doc.placements[range]);
+        assert!(pending.plans.is_empty() && pending.terrain_holes.is_empty());
+    }
+    std::sync::Arc::make_mut(&mut doc.placements[32].editor).set_participation(true);
+    for owner in [TerrainId::legacy(), a.clone(), b.clone()] {
+        assert!(plan_layers(&doc, owner).is_err_and(|error| error.contains("32")));
+    }
+    doc.placements.pop();
+    doc.placements[2].translation[0] = 24.;
+    assert_eq!(plan_layers(&doc, a).unwrap().streamed_volumes, doc.placements[1..2]);
+    assert!(plan_layers(&doc, b).is_err());
+}
+
+#[test]
+fn volume_bounds_take_one_root_each_but_never_spend_real_hole_budget() {
+    use feathrise_scene_content::{SceneTerrainCutout, TerrainId};
+    let mut doc = ScenePlacementsAsset {
+        scene_id: SceneId::parse("MAP-volume-budget").unwrap(),
+        placements: (0..32).map(|index| volume_layer(index, None)).collect(),
+        ..default()
+    };
+    assert_eq!(plan_layers(&doc, TerrainId::legacy()).unwrap().streamed_volumes, doc.placements);
+    doc.placements.push(volume_layer(32, None));
+    assert!(plan_layers(&doc, TerrainId::legacy()).is_err_and(|error| error.contains("32")));
+    doc.placements.pop();
+
+    // 31 个载体与一个具有 32 个真实洞口的雕刻层并存，只有第 33 个真实洞口应被拒绝。
+    let patch = doc.placements[0].terrain_patch.as_mut().unwrap();
+    patch.streamed_volume = false;
+    patch.volume_cell_size = None;
+    patch.cutouts = (0..32).map(|i| {
+        let (x, z) = ((i % 8) as f32, (i / 8) as f32);
+        SceneTerrainCutout { min: [x, z], max: [x + 1., z + 1.] }
+    }).collect();
+    let pending = plan_layers(&doc, TerrainId::legacy()).unwrap();
+    assert_eq!(pending.streamed_volumes.len(), 31);
+    assert_eq!(pending.terrain_holes.len(), 32);
+    let next = doc.placements[1].terrain_patch.as_mut().unwrap();
+    next.streamed_volume = false;
+    next.volume_cell_size = None;
+    next.cutouts[0] = SceneTerrainCutout { min: [-1., -1.], max: [0., 0.] };
+    let other = TerrainId::parse("other").unwrap();
+    next.terrain_id = Some(other.clone());
+    for owner in [TerrainId::legacy(), other] {
+        assert!(plan_layers(&doc, owner).is_err_and(|error| error.contains("32")));
+    }
 }
 
 /// 构造一项已经完成校验、等待候选生成的强句柄计划。
@@ -468,6 +584,7 @@ fn adopted_large_candidate_moves_plans_and_ids_into_the_same_retirement_slot() {
         motion_clips: None,
         terrain_holes: Default::default(),
         terrain_patch_count: 0,
+        streamed_volumes: Vec::new(),
         generation: 9, // 候选代次仅作为固定大小壳保留。
         revision: 7,   // 候选修订仅作为固定大小壳保留。
         scene_id,        // 场景身份与计划同代退役。
@@ -548,6 +665,7 @@ fn plan_paths_and_ids_share_the_string_byte_budget() {
         motion_clips: None,
         terrain_holes: Default::default(),
         terrain_patch_count: 0,
+        streamed_volumes: Vec::new(),
         generation: 1,                                           // 测试代次。
         revision: 1,                                             // 测试修订。
         scene_id,                                                  // 测试场景。

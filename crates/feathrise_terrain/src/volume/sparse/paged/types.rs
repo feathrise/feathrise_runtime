@@ -1,4 +1,6 @@
 //! 持久根与一次有界写集；公开版本不持有密度、几何或整个块目录。
+use super::super::SPARSE_CHUNK_CELLS;
+use bevy::math::Vec3;
 use serde::{Deserialize, Serialize};
 
 pub(super) type Hash = [u8; 32];
@@ -6,6 +8,16 @@ pub(super) const EMPTY: Hash = [0; 32];
 pub(super) const COLUMN_BYTES: usize = 33 * 33 * 4;
 pub(super) const DENSITY_BYTES: usize = 32 * 32 * 32 * 2;
 pub(super) const MAX_IO_BYTES: usize = 32 * 1024 * 1024;
+
+pub(super) fn block_extent(cell_size: f32) -> f32 {
+    cell_size * SPARSE_CHUNK_CELLS as f32
+}
+
+/// 体积局部点按格距映射到驻留块。负坐标向下取整，选窗和读页使用相同边界。
+pub fn block(point: Vec3, cell_size: f32) -> [i32; 3] {
+    let extent = block_extent(cell_size);
+    (point / extent).floor().as_ivec3().to_array()
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,7 +50,7 @@ impl PagedVolume {
         Ok(volume)
     }
     pub fn extent(&self) -> f32 {
-        self.cell_size * 32.
+        block_extent(self.cell_size)
     }
     pub fn footprint(&self) -> Vec<[[f32; 2]; 2]> {
         self.bounds

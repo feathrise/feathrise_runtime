@@ -5,6 +5,8 @@ use crate::shared::placement_data::ScenePlacementRuntimeState;
 use crate::shared::placement_data::TerrainPatchColliderReady;
 use bevy::prelude::*;
 use feathrise_scene_content::{ActiveDynamicScene, SceneId, SceneTerrainCutout};
+use feathrise_scene_core::residency::{InstanceResourceTable, SceneInstanceOwner};
+use super::instances::{SubsceneActive, SubsceneInstance, TerrainVolumeAuthorPreviewRoot};
 use std::sync::Arc;
 
 /// 原始GlobalTransform与上下文同属上一传播代次；整体拖动不能变成内部拓扑变化。
@@ -12,8 +14,25 @@ use std::sync::Arc;
 pub(crate) struct TerrainTopologyFrame<'w, 's> {
     frame: feathrise_scene_core::residency::InstanceFrame<'w>,
     globals: Query<'w, 's, &'static GlobalTransform>,
+    authors: Query<'w, 's, (Option<&'static SceneInstanceOwner>, Option<&'static Transform>), With<TerrainVolumeAuthorPreviewRoot>>,
+    instances: Query<'w, 's, &'static SubsceneInstance>,
+    active: Query<'w, 's, (), With<SubsceneActive>>,
 }
 impl TerrainTopologyFrame<'_, '_> {
+    /// 作者预览可以跨代借用几何。只有持有实体的上下文能改变可见性、安装碰撞或销毁它。
+    fn owns(&self, root: Entity) -> bool {
+        self.authors.get(root).map_or(true, |(owner, _)| owner.map(|o| o.0) == self.frame.instance())
+    }
+
+    /// 作者根直接挂在地形下。候选可能换了整图姿态，不能以新实例的逆矩阵反解旧实例的世界坐标。
+    fn volume_matrix(&self) -> impl Fn(Entity, &GlobalTransform) -> Mat4 + Copy + '_ {
+        let inverse = self.inverse();
+        move |root, global| match self.authors.get(root) {
+            Ok((_, Some(local))) => local.to_matrix(),
+            _ => inverse * global.to_matrix(),
+        }
+    }
+
     fn inverse(&self) -> Mat4 {
         self.frame.instance().and_then(|entity| self.globals.get(entity).ok()).map_or(
             self.frame.frame().world_to_source, |global| global.to_matrix().inverse())
@@ -33,9 +52,69 @@ pub use resources::{
 };
 pub(crate) use volume_surface::sync_volume_surface;
 
+/// 已交给下一批的作者根，旧实例退役时不能再动它的物理代理。
+fn owned_window(world: &World, instance: Entity) -> Option<(Entity, bool)> {
+    let table = world.get_resource::<InstanceResourceTable<TerrainTopologyRuntime>>()?;
+    let volume = &table.values.get(&instance)?.volume;
+    let root = volume.active_root?;
+    (world.get::<SceneInstanceOwner>(root)?.0 == instance).then_some((root, volume.active_removal))
+}
+
+/// 复用批次已有的上下文循环，每个实例只触碰自己的单个体积窗口。
+pub(super) fn sync_volume_collision(world: &mut World, instance: Entity, active: bool) {
+    let Some((root, removal)) = owned_window(world, instance) else { return; };
+    if active && !removal {
+        let Some(batch) = world.get::<SubsceneInstance>(instance).map(|node| node.batch) else { return; };
+        install_volume(&mut world.commands(), root, instance, batch);
+    } else {
+        if active { world.commands().entity(root).try_insert(Visibility::Hidden); }
+        crate::shared::placement_data::suspend_terrain_collider(&mut world.commands(), root);
+    }
+}
+
+fn install_volume(commands: &mut Commands, root: Entity, instance: Entity, batch: Entity) {
+    use feathrise_scene_model::collision::TerrainColliderProxy;
+    commands.entity(root).try_insert((Visibility::Inherited, crate::shared::placement_data::InstallTerrainPatchCollider));
+    // 安装器按世界姿态烘焙，代理应挂恒等批次刚体。挂在已变换的地形下会重复位移；
+    // 仅转挂可见根则会让旧批次清理掉仍在承托的代理。
+    commands.queue(move |world: &mut World| {
+        if world.get::<SceneInstanceOwner>(root) == Some(&SceneInstanceOwner(instance))
+            && let Some(proxy) = world.get::<TerrainColliderProxy>(root).map(|proxy| proxy.0)
+            && let Ok(mut proxy) = world.get_entity_mut(proxy)
+        {
+            proxy.insert((ChildOf(batch), SceneInstanceOwner(instance)));
+            sync_volume_pose(world, instance);
+        }
+    });
+}
+
+/// 批次刚体不随单个地形移动。只在姿态变化和窗口安装时更新这一份已烘焙的形状。
+pub(super) fn sync_volume_pose(world: &mut World, instance: Entity) {
+    use avian3d::collision::collider::collider_transform::ColliderTransform;
+    use avian3d::prelude::{Position, Rotation};
+    use feathrise_scene_core::residency::SceneSourceFrame;
+    use feathrise_scene_model::collision::TerrainColliderProxy;
+
+    let Some((root, false)) = owned_window(world, instance) else { return; };
+    let (Some(frame), Some(local)) = (world.get::<SceneSourceFrame>(instance), world.get::<Transform>(root))
+        else { return; };
+    let matrix = frame.source_to_world * local.to_matrix();
+    let Some(mut cached) = world.get_mut::<TerrainColliderProxy>(root) else { return; };
+    if cached.1 == matrix { return; }
+    let (_, rotation, translation) = matrix.to_scale_rotation_translation();
+    let pose = Transform::from_translation(translation).with_rotation(rotation);
+    cached.1 = matrix;
+    let proxy = cached.0;
+    // 代理直接挂在恒等批次刚体下。首个物理步会用相对位姿回写世界位置，
+    // 换父后不能依赖祖先标记已传播；与渲染共用这次去除烘焙缩放的姿态。
+    world.entity_mut(proxy).insert((pose, GlobalTransform::from(pose), ColliderTransform::from(pose),
+        Position(translation), Rotation(rotation)));
+}
+
 /// 离场必须立即归还体积预览、查询及光追来源；不能等待下一次进入动态场景才轮询清理。
 pub(crate) fn clear_terrain_topology(
     mut commands: Commands,
+    frames: TerrainTopologyFrame,
     mut topology: feathrise_scene_core::residency::InstanceResMut<TerrainTopologyRuntime>,
     mut ray_sources: feathrise_scene_core::residency::InstanceResMut<StaticTerrainRaytracingSources>,
     mut garbage: Option<ResMut<crate::shared::placement_data::TerrainCollisionGarbage>>,
@@ -45,7 +124,7 @@ pub(crate) fn clear_terrain_topology(
     if let Some(state) = volume_surface.as_deref_mut() {
         *state = VolumeSurfaceState::default(); // 离场归还本图材质强句柄，不能带入下一场景。
     }
-    volume::reset_preview(&mut commands, &mut topology, garbage.as_deref_mut());
+    volume::reset_preview(&mut commands, &mut topology, garbage.as_deref_mut(), &frames);
     if let Some(garbage) = garbage.as_deref_mut() {
         for surface in topology.surfaces.iter() {
             garbage.retain_shape(&surface.shape);
@@ -95,7 +174,7 @@ pub(crate) fn collect_terrain_topology(
         map.active_scene_id.as_ref() == Some(*id) && map.sparse_height_path.is_some()
     });
     let Some((id, root)) = scope else {
-        volume::reset_preview(&mut commands, &mut topology, garbage.as_deref_mut());
+        volume::reset_preview(&mut commands, &mut topology, garbage.as_deref_mut(), &frames);
         if topology.scene_id.is_some()
             && let Some(garbage) = garbage.as_deref_mut()
         {
@@ -118,7 +197,7 @@ pub(crate) fn collect_terrain_topology(
         return;
     };
     if topology.scene_id.as_ref() != Some(id) || topology.root != Some(root) {
-        volume::reset_preview(&mut commands, &mut topology, garbage.as_deref_mut());
+        volume::reset_preview(&mut commands, &mut topology, garbage.as_deref_mut(), &frames);
         if let Some(garbage) = garbage.as_deref_mut() {
             for surface in topology.surfaces.iter() {
                 garbage.retain_shape(&surface.shape);
@@ -249,7 +328,7 @@ pub(crate) fn collect_terrain_topology(
                 &ray_sources,
                 &colliders,
                 garbage.as_deref_mut(),
-                frames.inverse(),
+                frames.volume_matrix(),
             )
             .unwrap_or_else(|| topology.applied.clone());
             topology.streamed_formal_ready = !topology.volume.force_refresh
@@ -268,7 +347,7 @@ pub(crate) fn collect_terrain_topology(
         &ray_sources,
         &colliders,
         garbage.as_deref_mut(),
-        frames.inverse(),
+        frames.volume_matrix(),
     ) {
         topology.retire_candidate(garbage.as_deref_mut());
         holes
@@ -416,7 +495,7 @@ pub(crate) fn publish_terrain_topology(
         topology.applied_candidate = Some((key, epoch));
         topology.revision = topology.revision.wrapping_add(1);
         if !streaming {
-            volume::finish_formal_publish(&mut commands, &mut topology, garbage.as_deref_mut());
+            volume::finish_formal_publish(&mut commands, &mut topology, garbage.as_deref_mut(), &frames);
         }
         if !streaming
             && (ray_sources.batches.len() != batches.len()
@@ -436,7 +515,7 @@ pub(crate) fn publish_terrain_topology(
         &mut ray_sources,
         garbage.as_deref_mut(),
         &colliders,
-        frames.inverse(),
+        &frames,
     );
     if let Some(preview) = preview.as_deref_mut() {
         preview.adopted = topology.volume.active_root;

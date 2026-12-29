@@ -17,6 +17,33 @@ fn brush(channel: VolumeFieldChannel, id: &str) -> VolumeFieldBrush {
 }
 
 #[test]
+fn resident_and_field_windows_share_negative_block_boundaries() {
+    let temp = Temp::new();
+    let mut volume = PagedVolume::new(0.125).unwrap();
+    let focus = [(-4.0_f32).next_down(), -4., 4.];
+    assert_eq!(volume.extent(), 4.);
+    let point = Vec3::from_array(focus);
+    assert_eq!(block(point, volume.cell_size), [-2, -1, 1]);
+
+    // 驻留半径为一时恰好读到左上角列。向零截断或套用默认格距都会漏掉它。
+    let mut store = Store::new(&temp.0);
+    let column = LeafWrite {
+        key: key([-3, 0, 2]).unwrap(),
+        bytes: vec![0; COLUMN_BYTES],
+    };
+    volume.columns = store.set(EMPTY, &column).unwrap();
+    volume.bounds = Some([[-3, 2], [-2, 3]]);
+    store.flush(&[volume.columns]).unwrap();
+    let page = super::super::load_resident_volume(&temp.0, &volume, focus, 1).unwrap();
+    assert_eq!(page.columns, BTreeSet::from([[-3, 2]]));
+
+    // 字段另多读一圈。两端角点同时约束三轴中心和窗口大小。
+    let fields = plan_surface_field_windows(&volume, &[focus], 1);
+    assert_eq!(fields.keys.first(), Some(&[-4, -3, -1]));
+    assert_eq!(fields.keys.last(), Some(&[0, 1, 3]));
+}
+
+#[test]
 fn one_spatial_cell_keeps_independent_parallel_and_opposite_surfaces_after_reload() {
     let temp=Temp::new(); let source=PagedVolume::new(0.5).unwrap();
     let mut top=brush(VolumeFieldChannel::Vegetation,"top-grass"); top.radius=0.1;

@@ -17,6 +17,8 @@ pub async fn build_volume_display(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod volume_storage_tests;
 
 // 旧场景入口与独立角色宿主共用类型身份，插件去重、资产句柄和系统集均跨入口生效。
 pub use feathrise_character::{animation_retarget, character_animation, wearables};
@@ -126,12 +128,20 @@ impl Plugin for GameScenePlugin {
                 u64::from(device.limits().max_storage_buffer_binding_size)
                     .min(device.limits().max_buffer_size)
             });
-        if let Some(mut stream) = app
-            .world_mut()
-            .get_resource_mut::<TerrainVolumeStreamControl>()
-        {
-            stream.gpu_storage_limit = limit;
+        // 冷场景会重新建立默认作者根。设备上限属于宿主，不随驻留快照和作者目标切换。
+        let Some(limit) = limit.or_else(|| {
+            app.world().get_resource::<TerrainVolumeStreamControl>()?.gpu_storage_limit
+        }) else {
+            return;
+        };
+        if let Some(mut stream) = app.world_mut().get_resource_mut::<TerrainVolumeStreamControl>() {
+            stream.gpu_storage_limit = Some(limit);
         }
+        app.add_observer(
+            move |_: On<Insert<TerrainVolumeStreamControl>>, mut stream: ResMut<TerrainVolumeStreamControl>| {
+                stream.gpu_storage_limit = Some(limit);
+            },
+        );
     }
 
     fn build(&self, app: &mut App) {

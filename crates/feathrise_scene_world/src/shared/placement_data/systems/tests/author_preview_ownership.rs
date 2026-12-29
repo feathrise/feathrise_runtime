@@ -49,6 +49,7 @@ fn install_followup_candidate(app: &mut App, map: &SceneId, record: &ScenePlacem
         motion_clips: None,
         terrain_holes: Default::default(),
         terrain_patch_count: 0,
+        streamed_volumes: Vec::new(),
         generation: 5,
         revision: 10,
         scene_id: map.clone(),

@@ -2,6 +2,7 @@
 use super::types::{Identity, Pending, Work};
 use bevy::{prelude::*, tasks::Task};
 use feathrise_scene_content::{SceneId, ScenePlacementRecord};
+use feathrise_scene_model::volume::VolumeCandidates;
 use feathrise_terrain::volume::sparse::paged::VolumeDisplayLod;
 use std::sync::Arc;
 
@@ -25,21 +26,40 @@ pub struct TerrainVolumeStreamControl {
 #[derive(Resource, Default)]
 pub struct TerrainVolumeStreamStatus {
     pub scene_id: Option<SceneId>,
+    pub root: Option<Entity>,
+    pub placement_revision: Option<u64>,
     pub ready: bool,
     pub detail: String,
+}
+
+impl TerrainVolumeStreamStatus {
+    /// 空层也需要同一场景根、同一正式摆放修订给出的明确回执。
+    pub(in crate::scenes::dynamic_scene) fn ready_for(
+        &self,
+        map: &super::super::resources::DynamicSceneRuntimeState,
+        placements: &crate::ScenePlacementRuntimeStatus,
+    ) -> bool {
+        self.ready
+            && self.root.is_some()
+            && self.root == map.root
+            && self.scene_id.is_some()
+            && self.scene_id == map.active_scene_id
+            && self.scene_id == placements.scene_id
+            && placements.phase == crate::ScenePlacementRuntimePhase::Ready
+            && self.placement_revision == Some(placements.revision)
+    }
 }
 
 #[derive(Resource, Default)]
 pub(super) struct Runtime {
     pub scope: Option<(SceneId, Entity)>,
-    pub revision: Option<u64>,
-    pub next: usize,
-    pub scanning: bool,
-    pub records: Vec<ScenePlacementRecord>,
+    pub candidates: VolumeCandidates,
     pub work: Option<Work>,
     pub pending: Option<Pending>,
     pub active: Option<Identity>,
-    pub observed_root: Option<Entity>,
+    // 同一实体的显示和撤销是两份不同的联合回执。
+    pub observed_root: Option<(Entity, bool)>,
+    pub borrowed_author: Option<(Entity, bool)>, // 仅隐藏批次跟随作者操作，不能反复覆盖自己的处理进度。
     pub failed: Option<Identity>,
     pub release: Option<Task<()>>,
     pub material: Option<Handle<StandardMaterial>>,

@@ -64,7 +64,10 @@ pub(super) fn begin_planning(
         terrain_filter: Default::default(),
         motion_tracks: None,
         motion_clips: None,
+        map_terrain_roots: 0,
+        map_terrain_holes: 0,
         terrain_patch_count: 0,
+        streamed_volumes: Vec::new(),
         terrain_holes: Vec::new(),
         generation,                      // 迟到规划必须同时匹配代次。
         revision,                        // 迟到规划必须同时匹配修订。
@@ -127,6 +130,7 @@ pub(super) fn finish_planning(
     let pending = PendingPlacementRevision {
         motion_clips: planning.motion_clips,
         terrain_patch_count: planning.terrain_patch_count,
+        streamed_volumes: planning.streamed_volumes,
         terrain_holes: Arc::from(planning.terrain_holes),
         generation: planning.generation, // 候选根继承规划代次。
         revision: planning.revision,     // 候选根继承规划修订。

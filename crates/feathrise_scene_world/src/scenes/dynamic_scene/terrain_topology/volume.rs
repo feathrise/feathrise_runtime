@@ -13,7 +13,7 @@ pub(super) fn collect_preview(
         &crate::ScenePlacementInstance,
     )>,
     mut garbage: Option<&mut crate::shared::placement_data::TerrainCollisionGarbage>,
-    source_inverse: Mat4,
+    matrix: impl Fn(Entity, &GlobalTransform) -> Mat4 + Copy,
 ) -> Option<Arc<[SceneTerrainCutout]>> {
     let target = request.and_then(|r| r.target.as_ref()).filter(|r| {
         topology.scene_id.as_ref() == Some(&r.scene_id) && topology.volume.ignored_root != Some(r.entity)
@@ -52,7 +52,7 @@ pub(super) fn collect_preview(
             && !topology.volume.force_refresh
             && pending.root == Some(target.entity)
             && pending.removal == target.removal
-            && candidate_valid(pending, roots, source_inverse)
+            && candidate_valid(pending, roots, matrix)
         {
             return Some(pending.holes.clone());
         }
@@ -64,14 +64,14 @@ pub(super) fn collect_preview(
                 topology.volume.active_proof.as_ref(),
                 Some(target.entity),
                 roots,
-                source_inverse,
+                matrix,
             )
             && collection_valid(
                 &topology.active_roots,
                 &topology.surfaces,
                 &rays.batches,
                 roots,
-                source_inverse,
+                matrix,
             )
         {
             return Some(topology.volume.active_holes.clone());
@@ -97,7 +97,7 @@ pub(super) fn collect_preview(
             };
             if instance.id() == target.record.id {
                 if let Some(patch) = instance.terrain_patch() {
-                    let offset = (source_inverse * global.to_matrix()).transform_point3(Vec3::ZERO).xz();
+                    let offset = matrix(root, global).transform_point3(Vec3::ZERO).xz();
                     replaced_holes.extend(patch.cutout.iter().chain(&patch.cutouts).map(|h| {
                         SceneTerrainCutout {
                             min: (Vec2::from_array(h.min) + offset).to_array(),
@@ -112,7 +112,7 @@ pub(super) fn collect_preview(
                 clear_pending(topology, garbage.as_deref_mut());
                 return Some(topology.volume.active_holes.clone());
             }
-            let Ok(query) = TerrainMeshQuery::new(ready.collider.clone(), source_inverse * global.to_matrix())
+            let Ok(query) = TerrainMeshQuery::new(ready.collider.clone(), matrix(root, global))
             else {
                 clear_pending(topology, garbage.as_deref_mut());
                 return Some(topology.volume.active_holes.clone());
@@ -134,7 +134,7 @@ pub(super) fn collect_preview(
             return Some(topology.volume.active_holes.clone());
         }
         let (ready, _, global, _) = roots.get(target.entity).unwrap();
-        let proof = TerrainMeshQuery::new(ready.collider.clone(), source_inverse * global.to_matrix()).unwrap();
+        let proof = TerrainMeshQuery::new(ready.collider.clone(), matrix(target.entity, global)).unwrap();
         if !target.removal {
             holes.extend(target_holes.unwrap());
             if holes.len() > feathrise_scene_content::MAX_TERRAIN_CUTOUTS {
@@ -166,7 +166,7 @@ pub(super) fn collect_preview(
     let base = topology.volume.base.as_ref()?;
     if let Some(pending) = &topology.volume.pending
         && pending.root.is_none()
-        && candidate_valid(pending, roots, source_inverse)
+        && candidate_valid(pending, roots, matrix)
     {
         return Some(pending.holes.clone());
     }
@@ -182,7 +182,7 @@ pub(super) fn collect_preview(
             clear_pending(topology, garbage.as_deref_mut());
             return Some(topology.volume.active_holes.clone());
         }
-        let Ok(query) = TerrainMeshQuery::new(ready.collider.clone(), source_inverse * global.to_matrix()) else {
+        let Ok(query) = TerrainMeshQuery::new(ready.collider.clone(), matrix(root, global)) else {
             clear_pending(topology, garbage.as_deref_mut());
             return Some(topology.volume.active_holes.clone());
         };
@@ -215,7 +215,7 @@ fn proof_valid(
         &GlobalTransform,
         &crate::ScenePlacementInstance,
     )>,
-    source_inverse: Mat4,
+    matrix: impl Fn(Entity, &GlobalTransform) -> Mat4 + Copy,
 ) -> bool {
     match (proof, root) {
         (Some(proof), Some(root)) => {
@@ -225,7 +225,7 @@ fn proof_valid(
                     ready.matches(request)
                         && ready.scale == global.scale()
                         && instance.is_active()
-                        && proof.matches(&ready.collider, source_inverse * global.to_matrix())
+                        && proof.matches(&ready.collider, matrix(root, global))
                 })
         }
         (None, None) => true,
@@ -242,7 +242,7 @@ fn collection_valid(
         &GlobalTransform,
         &crate::ScenePlacementInstance,
     )>,
-    source_inverse: Mat4,
+    matrix: impl Fn(Entity, &GlobalTransform) -> Mat4 + Copy,
 ) -> bool {
     ids.len() == surfaces.len()
         && ids.len() == batches.len()
@@ -253,7 +253,7 @@ fn collection_valid(
                     ready.matches(request)
                         && ready.scale == global.scale()
                         && instance.is_active()
-                        && surfaces[i].matches(&ready.collider, source_inverse * global.to_matrix())
+                        && surfaces[i].matches(&ready.collider, matrix(root, global))
                         && Arc::ptr_eq(&batches[i], &ready.meshes)
                 })
         })
@@ -266,15 +266,15 @@ fn candidate_valid(
         &GlobalTransform,
         &crate::ScenePlacementInstance,
     )>,
-    source_inverse: Mat4,
+    matrix: impl Fn(Entity, &GlobalTransform) -> Mat4 + Copy,
 ) -> bool {
-    proof_valid(candidate.proof.as_ref(), candidate.root, roots, source_inverse)
+    proof_valid(candidate.proof.as_ref(), candidate.root, roots, matrix)
         && collection_valid(
             &candidate.roots,
             &candidate.surfaces,
             &candidate.batches,
             roots,
-            source_inverse,
+            matrix,
         )
 }
 
@@ -289,13 +289,13 @@ pub(super) fn publish_preview(
         &GlobalTransform,
         &crate::ScenePlacementInstance,
     )>,
-    source_inverse: Mat4,
+    frames: &TerrainTopologyFrame,
 ) {
     if topology
         .volume
         .pending
         .as_ref()
-        .is_none_or(|p| p.holes != topology.applied || !candidate_valid(p, roots, source_inverse))
+        .is_none_or(|p| p.holes != topology.applied || !candidate_valid(p, roots, frames.volume_matrix()))
     {
         return;
     }
@@ -310,6 +310,7 @@ pub(super) fn publish_preview(
         .take()
         .filter(|r| Some(*r) != pending.root)
         && topology.volume.active_owned
+        && frames.owns(old)
     {
         commands.entity(old).try_despawn();
     }
@@ -319,12 +320,27 @@ pub(super) fn publish_preview(
     }
     if pending.removal
         && let Some(root) = pending.root
+        && frames.owns(root)
     {
         commands.entity(root).insert(Visibility::Hidden);
         crate::shared::placement_data::suspend_terrain_collider(commands, root);
     }
     // 另一块正式地形重新进入集合时也重装，不能留下上一个预览隐藏的正式根。
     for &root in &pending.roots {
+        if Some(root) == pending.root {
+            if !frames.owns(root) { continue; }
+            if let Some(instance) = frames.frame.instance()
+                && let Ok(node) = frames.instances.get(instance)
+            {
+                if frames.active.contains(node.batch) {
+                    install_volume(commands, root, instance, node.batch);
+                } else {
+                    // 父批次尚隐藏。预先装入射线树会让不参与刚体接触的候选也被拾取。
+                    commands.entity(root).try_insert(Visibility::Inherited);
+                }
+                continue;
+            }
+        }
         commands.entity(root).try_insert((
             Visibility::Inherited,
             crate::shared::placement_data::InstallTerrainPatchCollider,
@@ -350,10 +366,11 @@ pub(super) fn finish_formal_publish(
     commands: &mut Commands,
     topology: &mut TerrainTopologyRuntime,
     mut garbage: Option<&mut crate::shared::placement_data::TerrainCollisionGarbage>,
+    frames: &TerrainTopologyFrame,
 ) {
     if let Some(root) = topology.volume.active_root.take() {
         topology.volume.ignored_root = Some(root);
-        if topology.volume.active_owned {
+        if topology.volume.active_owned && frames.owns(root) {
             commands.entity(root).try_despawn();
         }
     }
@@ -370,7 +387,7 @@ pub(super) fn finish_formal_publish(
         }
         if let Some(root) = pending.root {
             topology.volume.ignored_root = Some(root);
-            if pending.owned {
+            if pending.owned && frames.owns(root) {
                 commands.entity(root).try_despawn();
             }
         }
@@ -384,8 +401,9 @@ pub(super) fn reset_preview(
     commands: &mut Commands,
     topology: &mut TerrainTopologyRuntime,
     garbage: Option<&mut crate::shared::placement_data::TerrainCollisionGarbage>,
+    frames: &TerrainTopologyFrame,
 ) {
-    finish_formal_publish(commands, topology, garbage);
+    finish_formal_publish(commands, topology, garbage, frames);
     topology.volume.ignored_root = None;
 }
 fn clear_pending(

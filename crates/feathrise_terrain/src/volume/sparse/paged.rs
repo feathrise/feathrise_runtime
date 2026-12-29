@@ -18,7 +18,7 @@ pub use edit::{load_edit_batch_window, load_edit_window, prepare_delta, write_de
 pub use residency::{ResidentVolume, build_resident_volume, load_resident_volume};
 pub use residency::{is_residency_budget_error, load_resident_volume_at_foci};
 pub use store::validate_roots;
-pub use types::{PagedVolume, VolumeDelta};
+pub use types::{PagedVolume, VolumeDelta, block};
 pub use lod::{VolumeDisplayLod, apply_display_lods};
 pub use fields::{field_paint_response, VolumeFieldBrush, VolumeFieldChannel, VolumeFieldSample, VolumeFieldSnapshot,
     VolumeFieldWindow, VolumeFieldDelta, load_surface_fields, load_field_window, prepare_field_paint, write_field_paint};

@@ -14,6 +14,32 @@ pub type MeshAssetVersions = AssetVersions<Mesh>;
 pub type WorldAssetVersions = AssetVersions<WorldAsset>;
 pub type GltfAssetVersions = AssetVersions<Gltf>;
 
+/// 为遵守 Bevy 变更通知的清单类资产安装现有收口。多个场景和实例共用一次 PostUpdate。
+pub fn install_notified<A: Asset>(app: &mut App) {
+    if !app.is_plugin_added::<NotifiedAssetVersions<A>>() {
+        app.add_plugins(NotifiedAssetVersions::<A>(std::marker::PhantomData));
+    }
+}
+
+struct NotifiedAssetVersions<A>(std::marker::PhantomData<A>);
+
+impl<A: Asset> Plugin for NotifiedAssetVersions<A> {
+    fn build(&self, app: &mut App) {
+        use bevy::asset::AssetEventSystems;
+        let present = |assets: Option<Res<Assets<A>>>, events: Option<Res<Messages<AssetEvent<A>>>>| {
+            assets.is_some() && events.is_some()
+        };
+        app.init_resource::<AssetVersions<A>>()
+            .add_systems(PostUpdate, shared::before_flush::<A>.before(AssetEventSystems).run_if(present))
+            .add_systems(PostUpdate, collect_notified::<A>.after(AssetEventSystems).run_if(present));
+    }
+}
+
+fn collect_notified<A: Asset>(versions: ResMut<AssetVersions<A>>, assets: Res<Assets<A>>,
+    messages: Res<Messages<AssetEvent<A>>>, events: MessageReader<AssetEvent<A>>) {
+    shared::collect(versions, assets, messages, events, true);
+}
+
 /// 场景和编辑器只安装一次同一事件屏障；原有 Mesh 系统身份不变。
 pub fn install(app: &mut App) {
     if !app.is_plugin_added::<MeshAssetVersionsPlugin>() { app.add_plugins(MeshAssetVersionsPlugin); }
