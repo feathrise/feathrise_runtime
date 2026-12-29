@@ -1,6 +1,7 @@
 //! 完整碰撞集合的预检和唯一原子发布点；失败前不发出任何ECS变更。
 use super::super::resources::DynamicSceneRuntimeState; // 场景首次就绪。
-use super::{planning, resources::*}; // 保留块与几何完整性预算，不再按固定源页数拒绝有效候选。
+use super::resources::*;
+use feathrise_scene_model::layered::{MAX_CHUNKS, chunk_bounds};
 use crate::components::DynamicSparseTerrainCollider;
 use avian3d::prelude::{CollisionLayers, RigidBody}; // 唯一公共地形层。
 use bevy::prelude::*; // 主世界组件写入。
@@ -14,13 +15,13 @@ fn validate_candidate(state: &LayeredCollisionRuntime, cooked: &Cooked) -> Resul
     if state.scene_id.as_ref() != Some(&request.scene_id) || state.root != Some(request.root) {
         return Err("碰撞候选场景或根身份已经失效".into());
     } // 防止跨会话采用。
-    if cooked.plans.len() > planning::MAX_CHUNKS
+    if cooked.plans.len() > MAX_CHUNKS
         || cooked.shapes.len() > cooked.plans.len()
         || cooked.bounds.len() != cooked.plans.len()
         || cooked.supported_polygon.len() > 4096
     // 圆弧细分硬预算与后台构建一致。
     {
-        return Err("碰撞候选集合或源页超过预算、不完整".into());
+        return Err("碰撞候选块或覆盖超出预算或不完整".into());
     } // 对后台完整性再验收。
     if cooked.plans.values().any(|plan| plan.cells.is_some())
         && cooked
@@ -51,7 +52,7 @@ fn validate_candidate(state: &LayeredCollisionRuntime, cooked: &Cooked) -> Resul
         {
             return Err("碰撞候选缺少新形状且不存在可复用的同版块".into());
         } // 不能把未构建区域标记成有承托。
-        let (a, b) = planning::chunk_bounds(&request.spec, *key); // 与真实网格同源。
+        let (a, b) = chunk_bounds(&request.spec, *key); // 与真实网格同源。
         if a[0] >= b[0] || a[1] >= b[1] {
             return Err("碰撞候选包含场景外或空块".into());
         } // 有限场景必须裁剪。
@@ -132,25 +133,27 @@ pub(super) fn adopt(
             entity // 记录新的实体身份。
         }; // 新旧形状不会在同一物理步并存。
         // 不覆盖 DebugRender：F1 沿用 Avian 原生绘制完整真实碰撞网格，不以自定义块轮廓替代。
-        state.resident.insert(
+        let replaced = state.resident.insert(
             plan.key,
             Resident {
                 entity,
                 plan,
-                stamp,
+                stamp: Arc::new(stamp),
             },
-        ); // 更新实际块缓存。
+        );
+        if let Some(old) = replaced {
+            state.retired.stamps.push(old.stamp);
+        }
     } // 接缝和主体已经全部排入同一命令提交。
     state.resident.retain(|key, resident| {
         if cooked.plans.contains_key(key) {
             true
         } else {
             commands.entity(resident.entity).try_despawn();
+            state.retired.stamps.push(resident.stamp.clone());
             false
         }
     }); // 撤销离开或被细分的父块。
-    state.retained_sources = cooked.sources; // 维持源身份直到下一代比较完成。
-    state.retained_craters = cooked.craters; // 会话源同理。
     state.applied = Some(Arc::clone(&request)); // 完整采用身份。
     if let Some(layout) = &cooked.layout {
         // 只有成功完整提交的布局可作为下一轮复用基线。
@@ -160,6 +163,7 @@ pub(super) fn adopt(
     } // 失败和迟到候选不会改写这些已采用统计。
     let old_layout = std::mem::replace(&mut state.applied_layout, cooked.layout); // 新完整快照原子成为下轮基线。
     super::retirement::applied(state, old_layout); // 旧版最后Arc不能在主帧递归释放规划组。
+    state.applied_pages = cooked.pages; // 失败或迟到的候选不能更新正式页缓存。
     feedback.request_to_adopt_milliseconds = state
         .request_started
         .map_or(0.0, |start| start.elapsed().as_secs_f32() * 1000.0); // 包含等待IO和任务调度的真实端到端时间。
@@ -183,7 +187,7 @@ pub(super) fn adopt(
             ]
         })
         .collect(); // 两轴真实格距不混同单块边长。
-    feedback.resident_source_pages = state.retained_sources.len(); // 隐式平地不伪造驻留页数。
+    feedback.resident_source_pages = state.applied_pages.sources.len(); // 隐式平地不伪造驻留页数。
     feedback.resident_blocks = state.resident.len(); // 实际驻留数。
     feedback.rebuilt_blocks = rebuilt; // 本次局部更新数。
     feedback.build_milliseconds = cooked.elapsed_ms; // 不将此值误称为总物理帧时。
@@ -194,7 +198,6 @@ pub(super) fn adopt(
 
 #[cfg(test)] // 完整性检查必须在任何ECS副作用之前拒绝坏批次。
 mod tests {
-    use super::super::types::{ChunkKey, ChunkPlan};
     use super::*; // 直接测试生产预检，不构造真实物理世界。
     use feathrise_scene_content::{SceneCollisionLod, SceneId, SparseHeightSpec}; // 正式身份合同。
     use std::collections::BTreeMap; // 小型固定测试集合。 // 单块有限覆盖夹具。
@@ -226,6 +229,7 @@ mod tests {
             spec: SparseHeightSpec::new([0.0; 2], [512.0; 2], 0.125, -128.0, 256.0).unwrap(), // 标准作者规格。
             manifest_revision: 1,  // 正式版本。
             live_revision: None,   // 无草稿。
+            live_root: None,
             crater_revision: None, // 无会话坑。
             lods: vec![SceneCollisionLod {
                 max_distance_meters: 16.0,
@@ -242,8 +246,7 @@ mod tests {
         let mut cooked = Cooked {
             shapes: Vec::new(),
             plans: BTreeMap::from([(key, plan.clone())]),
-            sources: BTreeMap::new(),
-            craters: BTreeMap::new(),
+            pages: PageBatch::default(),
             bounds: vec![(Vec2::ZERO, Vec2::splat(4.0))],
             supported_polygon: Vec::new(), // 旧完整矩形夹具无圆形裁切。
             supported_rows: None,          // 无显式单元的兼容夹具。
@@ -257,9 +260,9 @@ mod tests {
             Resident {
                 entity: Entity::from_bits(6),
                 plan,
-                stamp: SourceStamp {
+                stamp: Arc::new(SourceStamp {
                     sources: Vec::new(),
-                },
+                }),
             },
         ); // 模拟已经真实驻留的同版形状。
         assert!(validate_candidate(&state, &cooked).is_ok()); // 完整复用不要求重复构造。

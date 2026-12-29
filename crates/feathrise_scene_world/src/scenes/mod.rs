@@ -77,7 +77,6 @@ pub use self::dynamic_scene::{
     TerrainVolumeStreamControl,
     TerrainVolumeStreamStatus,
     TerrainVolumeStreamSystems,
-    validate_layered_collision_settings, // 新碰撞模式的后台配置预算检查。
 };
 #[cfg(test)]
 pub(crate) use self::dynamic_scene::{test_clipmap_water_material, test_clipmap_water_surface};

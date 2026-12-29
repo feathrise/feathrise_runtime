@@ -7,8 +7,7 @@ mod runtime_planning_cache_tests; // 不把单次纯算法等价冒充发布安�
 mod terrain_cutout_tests;
 use super::{
     build,
-    resources::{Request, SourceStamp},
-    types::ChunkKey,
+    resources::{ChunkKey, Request, SourceStamp},
 };
 use bevy::prelude::{Entity, Vec2}; // 小型身份与玩家中心。
 use feathrise_scene_content::sparse_height::{SparseHeightTile, SparseHeightTileKey}; // 唯一作者格点所有者。
@@ -30,6 +29,7 @@ fn request() -> Request {
         spec: SparseHeightSpec::new([0.0; 2], [512.0; 2], 0.125, -128.0, 256.0).unwrap(), // 最高四级父页。
         manifest_revision: 1,  // 正式版本。
         live_revision: None,   // 初始无编辑覆盖。
+        live_root: None,
         crater_revision: None, // 初始无技能浅坑。
         lods: vec![
             SceneCollisionLod {
@@ -209,7 +209,7 @@ fn wide_collision_coverage_exceeding_512_source_positions_cooks() {
             spacing_multiplier: multiplier,
         })
         .collect(); // 不缩小半径、不降低配置精度。
-    super::super::layered_collision::validate_layered_collision_settings(&input.spec, &input.lods)
+    feathrise_scene_terrain::layered::validate_layered_collision_settings(&input.spec, &input.lods)
         .unwrap(); // 保存侧相同配置能通过。
     let layout = build::prepare_layout(&input).unwrap(); // 重启侧布局也必须通过。
     assert!(layout.tiles.len() > 512); // 明确命中旧版拒绝条件。
@@ -224,7 +224,7 @@ fn wide_collision_coverage_exceeding_512_source_positions_cooks() {
     )
     .unwrap(); // 正式后台形状构建。
     assert!(!cooked.shapes.is_empty()); // 不是用空候选绕过报错。
-    assert!(cooked.sources.is_empty()); // 空白依赖位置不冒充驻留内存页。
+    assert!(cooked.pages.sources.is_empty()); // 空白依赖位置不冒充驻留内存页。
 } // 无磁盘写入、不改用户场景。
 
 #[test] // 全平场景也必须遵守有限碰撞覆盖。
@@ -248,7 +248,7 @@ fn flat_default_layout_cooks_only_bounded_window() {
     assert_eq!(cooked.shapes.len(), count); // 首次每块都必须得到完整形状。
     assert_eq!(cooked.plans.len(), count); // 发布集合没有丢块。
     assert_eq!(cooked.bounds.len(), count); // 活动门与同版真实几何保持一致。
-    assert!(cooked.sources.is_empty()); // 隐式平地没有伪造常驻页。
+    assert!(cooked.pages.sources.is_empty()); // 隐式平地没有伪造常驻页。
     assert!(
         cooked
             .bounds
@@ -364,7 +364,7 @@ fn source_snapshot_is_retained_and_missing_shape_identity_fails() {
         BTreeMap::new(),
     )
     .unwrap(); // 后台只浅克隆源。
-    assert!(Arc::ptr_eq(cooked.sources.get(&key).unwrap(), &source)); // 旧版源身份在采用后继续存活。
+    assert!(Arc::ptr_eq(cooked.pages.sources.get(&key).unwrap(), &source)); // 旧版源身份在采用后继续存活。
     assert_eq!(
         source.get([0, 0]),
         Some(request.spec.encode_height(3.0).unwrap())
@@ -620,7 +620,7 @@ fn circular_layout_keeps_small_configured_window() {
             spacing_multiplier: 8,
         },
     ]; // 用户截图配置。
-    let expected = super::planning::plan(&input.spec, &input.lods, input.anchor).unwrap(); // 不带隐藏余量的唯一基线。
+    let expected = feathrise_scene_terrain::layered::plan(&input.spec, &input.lods, input.anchor).unwrap(); // 不带隐藏余量的唯一基线。
     let layout = build::prepare_layout(&input).unwrap(); // 运行时正式入口。
     assert_eq!(
         layout.chunks.keys().copied().collect::<Vec<_>>(),

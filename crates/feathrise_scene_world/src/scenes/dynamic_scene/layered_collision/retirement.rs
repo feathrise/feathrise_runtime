@@ -8,6 +8,7 @@ pub(super) fn busy(state: &LayeredCollisionRuntime) -> bool {
     state.retire_task.is_some()
         || state.retired.applied.is_some()
         || state.retired.candidate.is_some()
+        || !state.retired.stamps.is_empty()
         || state.retired.completion.is_some() // 固定字段检查，与场景规模无关。
 } // 已完成CPU结果可以留在原单飞任务槽，不另建完成队列。
 
@@ -20,6 +21,7 @@ pub(super) fn applied(state: &mut LayeredCollisionRuntime, layout: Option<Arc<La
             "退役期间不得采用新的碰撞布局"
         ); // 生产背压保证唯一旧版。
         state.retired.applied = Some(layout); // O(1)转移，不遍历缓存组。
+        state.retired.applied_pages = std::mem::take(&mut state.applied_pages);
     } // 保留后台实际释放机会。
 } // 不影响仍有效的当前布局。
 
@@ -32,6 +34,7 @@ pub(super) fn candidate(state: &mut LayeredCollisionRuntime, layout: Option<Layo
             "退役期间不得生成新的碰撞候选"
         ); // 不以Vec隐藏积压。
         state.retired.candidate = Some(layout); // 只移动Map/Vec头及Arc。
+        state.retired.pages = std::mem::take(&mut state.pages);
     } // 真正析构由poll派发。
 } // 原CPU任务仍由旧槽持有。
 
@@ -51,7 +54,7 @@ pub(super) fn poll(state: &mut LayeredCollisionRuntime) {
     } // 空状态不初始化或访问全局池，兼容无窗口生命周期夹具。
 } // 运行时复用现有CPU池。
 
-fn poll_on_pool(state: &mut LayeredCollisionRuntime, pool: &TaskPool) {
+pub(super) fn poll_on_pool(state: &mut LayeredCollisionRuntime, pool: &TaskPool) {
     // 测试使用独立池验证固定槽，不改全局池。
     if state.retire_task.as_mut().and_then(check_ready).is_some() {
         state.retire_task = None;

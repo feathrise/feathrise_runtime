@@ -1,4 +1,7 @@
 //! 跨刷新规划快照的真实布局、采样和发布生命周期回归；不启动图形或物理步。
+#[path = "handoff_tests.rs"]
+mod handoff_tests; // 同根拼接变化贯穿布局、加载和实际碰撞发布。
+
 use super::super::super::resources::{DynamicSceneRuntimeState, DynamicSceneRuntimeStatus}; // 成功与失败发布状态。
 use super::super::{
     build, lifecycle, publication,

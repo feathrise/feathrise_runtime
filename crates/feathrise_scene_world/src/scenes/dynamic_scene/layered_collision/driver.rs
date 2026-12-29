@@ -4,7 +4,7 @@ use super::super::resources::{DynamicSceneRuntimeState, DynamicSceneRuntimeStatu
 use super::super::sparse_runtime::{TerrainManifestReplay, terrain_asset_changed};
 use super::{
     build,
-    lifecycle::{fail, reject_input, reset},
+    lifecycle::{cancel_pending, fail, reject_input, reset},
     publication::adopt,
     resources::*,
 }; // 分离阶段职责。
@@ -52,6 +52,7 @@ pub(crate) fn drive_layered_collision(
 ) {
     // Clipmap唯一碰撞写侧。
     super::retirement::poll(&mut state); // 包括输入未就绪的帧也推进后台释放，不阻塞玩家需求更新。
+    state.reap_unused_io(&assets.server); // 子场景只运行本驱动，不能依赖父图的离场回收系统。
     // 总清单可能先被移走又在几帧后恢复。已加载的高度清单仍必须记录这期间的修订。
     if terrain_asset_changed(&mut assets.events, state.manifest.as_ref().map(Handle::id)) {
         state.manifest_revision = state.manifest_revision.wrapping_add(1);
@@ -65,10 +66,13 @@ pub(crate) fn drive_layered_collision(
     else {
         if runtime.sparse_height_path.is_none() && (state.scene_id.is_some() || region.enabled) {
             super::lifecycle::deactivate(&mut commands, &mut state, &mut region, &mut feedback);
+        } else {
+            cancel_pending(&mut state);
         } // 同一动态场景内改用GLB也必须解除旧活动门，不能等待不存在的OnExit。
         return;
     }; // 地形根必须先就绪。
     if assets.active.scene_id.as_ref() != Some(&scene_id) {
+        cancel_pending(&mut state);
         return;
     } // 拒绝切换场景间隙。
     let Some(map) = assets
@@ -77,9 +81,12 @@ pub(crate) fn drive_layered_collision(
         .and_then(|registry| registry.handles(&scene_id))
         .and_then(|handles| assets.scenes.get(&handles.manifest))
     else {
+        cancel_pending(&mut state);
         return;
     }; // 只消费当前正式配置。
     if map.terrain.kind != SceneTerrainKind::SparseClipmap {
+        // 总清单可能早于运行时路径切换。间隙内保留已采用地面，旧候选不再有发布权。
+        cancel_pending(&mut state);
         return;
     } // 原始GLB地形不消费多层碰撞设置。
     if state.scene_id.as_ref() != Some(&scene_id)
@@ -106,7 +113,8 @@ pub(crate) fn drive_layered_collision(
     } // 同图保存仅换配置，不清空已采用块。
     let handle = state.manifest.as_ref().expect("新图已建立清单句柄").clone(); // 小句柄克隆。
     if assets.replay.pending() {
-        return; // 暖恢复先保留已采用碰撞，待本图清单补齐后再判定旧规划、烘焙和安装是否仍有效。
+        cancel_pending(&mut state);
+        return; // 暖恢复仅保留已采用碰撞，待本图清单补齐后重新冻结请求。
     }
     let center = players
         .iter()
@@ -140,24 +148,32 @@ pub(crate) fn drive_layered_collision(
         return;
     } // 缺源不冒充平地。
     let Some(manifest) = assets.manifests.get(&handle).map(|asset| &asset.manifest) else {
+        cancel_pending(&mut state);
         return;
     }; // 等待正式资产。
-    if manifest.scene_id != scene_id {
+    if manifest.scene_id != scene_id
+        || map.id != scene_id
+        || map.terrain.height_path.as_deref() != state.path.as_deref()
+        || !state.path.as_deref().is_some_and(|path| {
+            feathrise_scene_content::sparse_height_manifest_terrain_id(&scene_id, path)
+                .is_ok_and(|owner| owner == manifest.terrain_id)
+        })
+    {
         reject_input(
             &mut state,
             &mut feedback,
             &mut status,
-            "高度清单场景身份不一致".into(),
+            "高度清单与当前场景、路径或地形对象不一致".into(),
         );
         return;
     } // 内容必须属于当前场景。
-    let spec = &manifest.spec; // 独立物理不能依赖显示系统代验场景规格。
+    let spec = &manifest.spec;
     if spec.world_min != map.world_min
         || spec.world_max != map.world_max
         || spec.base_height != map.terrain.base_height
         || spec.height_scale != map.terrain.height_scale
-        || spec.cells[0] + 1 != u64::from(map.terrain.resolution[0])
-        || spec.cells[1] + 1 != u64::from(map.terrain.resolution[1])
+        || spec.cells[0].checked_add(1) != Some(u64::from(map.terrain.resolution[0]))
+        || spec.cells[1].checked_add(1) != Some(u64::from(map.terrain.resolution[1]))
     {
         reject_input(
             &mut state,
@@ -201,6 +217,7 @@ pub(crate) fn drive_layered_collision(
         spec: manifest.spec.clone(),
         manifest_revision: state.manifest_revision,
         live_revision: live.map(SparseHeightLiveOverride::revision),
+        live_root: live.and_then(SparseHeightLiveOverride::root_identity),
         crater_revision: craters.map(SparseHeightSessionCrater::revision),
         lods: map.terrain.collision_lods.clone(),
         anchor: center, // 先冻结完整内容身份，再按候选阶段选择稳定世界锚点。
@@ -304,10 +321,6 @@ pub(crate) fn drive_layered_collision(
         } // 外部坏配置撤回原值时恢复真实反馈，不留下错误锁定。
         return;
     } // 稳定帧没有页面或块遍历。
-    if let Err(error) = validate_collision_lods(&desired.lods, &desired.spec) {
-        fail(&mut state, &mut feedback, &mut status, error);
-        return;
-    } // 外部坏配置同样拒绝。
     let ticket = state.ticket; // 每个阶段冻结同一票据。
     let jobs = (*assets.jobs).clone();
     if state.layout.is_none() {

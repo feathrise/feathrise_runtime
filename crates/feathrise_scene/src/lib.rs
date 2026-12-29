@@ -94,9 +94,11 @@ pub use feathrise_scene_world::{
     set_builtin_placement_collision_enabled_world, spawn_painted_water_surface,
     spawn_staged_water_surface, spawn_staged_water_warmup, spawn_water_surface,
     stage_water_surface_assets, stage_water_surface_chunk, terrain_placement_collision,
-    validate_layered_collision_settings, volume_lod_signature,
+    volume_lod_signature,
     watch_scene_application_asset,
 };
+// 作者保存直接执行与运行时相同的纯规划，无需安装插件或创建 World。
+pub use feathrise_scene_terrain::layered::validate_layered_collision_settings;
 
 /// 旧三参接口也支持未安装场景插件的独立 World。每次请求复用同一显示网格实现。
 pub fn spawn_builtin_placement_visual(

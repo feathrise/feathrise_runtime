@@ -1,5 +1,7 @@
 //! 同一套几何、洞口、跨对象边界和高度烘焙供并行与精确预算回退路径使用。
 mod geometry;
+mod layout;
+mod planning;
 mod stitches;
 #[cfg(test)]
 mod tests;
@@ -16,8 +18,10 @@ use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 // 世界中的接缝回归用非平整源检查共享边。生产路径的采样全部在本库内完成。
 pub use geometry::build_chunk_grid;
+pub use layout::prepare_serial;
+pub use planning::{plan, validate_layered_collision_settings};
 pub const CHUNK_JOBS: LayeredChunkJobs<GpuBladeClipmapStitches, Collider> =
-    LayeredChunkJobs { layout: layout_chunk_with_holes, cook: cook_chunk };
+    LayeredChunkJobs { prepare: layout::prepare, layout: layout_chunk_with_holes, cook: cook_chunk };
 
 pub fn sample_corners(spec: &SparseHeightSpec, grid: [f64; 2]) -> [[u64; 2]; 4] {
     // 原始格点的唯一所有者。
