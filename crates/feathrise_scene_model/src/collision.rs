@@ -6,5 +6,7 @@ mod types;
 pub use components::{
     PartitionColliderBody, PlacementColliderOwner, TerrainColliderProxy, TerrainPhysicsProxy,
 };
-pub use resources::CollisionPreparation;
-pub use types::{CollisionLodCook, CollisionMode, PartitionBatch};
+pub use resources::{CollisionPreparation, GroupSourceMeshes};
+pub use types::{
+    CapturedMesh, CollisionLodCook, CollisionMode, PARRY_BVH_MAX_LEAVES, PartitionBatch,
+};

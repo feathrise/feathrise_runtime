@@ -162,6 +162,7 @@ pub use shared::mesh_lod::{MeshLodAuxiliary, MeshLodInspection, MeshLodInspectio
 /// 原场景入口按既有顺序穿插安装角色插件和模型观察器，不让世界实现反向依赖它们。
 pub mod registration {
     use super::*;
+    pub use super::shared::placement_data::source_mesh_properties::install as install_source_mesh_properties;
 
     pub fn install_context(app: &mut App) {
         collision_layers::install(app);

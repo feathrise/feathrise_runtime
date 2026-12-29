@@ -32,6 +32,11 @@ fn scene_and_character_share_one_controller_in_either_order() {
         }
         app.add_plugins(GameScenePlugin);
         assert!(app.world().contains_resource::<feathrise_scene_world::SourceGroundSolver>());
+        // 兼容入口必须安装真正的源节点组件，即使场景与角色插件的安装顺序交换。
+        let registry = app.world().resource::<bevy::ecs::reflect::AppTypeRegistry>();
+        assert!(registry.read().get_with_type_path(
+            "feathrise_scene::shared::placement_data::source_mesh_properties::SourceMeshProperties"
+        ).is_some());
         assert!(app.is_plugin_added::<AnimationControllerPlugin>());
         feathrise_character::character_animation::AnimationControllerPlugin::install(&mut app);
         assert_eq!(app.get_added_plugins::<AnimationControllerPlugin>().len(), 1);

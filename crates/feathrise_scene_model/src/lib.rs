@@ -3,6 +3,7 @@ pub mod collision;
 mod components;
 mod messages;
 pub mod planning;
+pub mod source_mesh_properties;
 mod resources;
 mod types;
 

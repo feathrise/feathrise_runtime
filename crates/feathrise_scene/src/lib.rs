@@ -151,6 +151,8 @@ impl Plugin for GameScenePlugin {
         if !app.is_plugin_added::<feathrise_scene_content_facade::SceneContentPlugin>() {
             app.add_plugins(feathrise_scene_content_facade::SceneContentPlugin);
         }
+        // 载入钩子归世界，节点策略由摆放库解码。所有实例和驻留子场景共用同一份注册。
+        registration::install_source_mesh_properties(app, feathrise_scene_placement::source_mesh_properties::from_extras);
         registration::install_domains(app);
         // 先登记实例、热更新和碰撞的正式观察器，再接入同一个 World 的模型绑定。
         app.add_observer(animation_controller::bind_ready_model);

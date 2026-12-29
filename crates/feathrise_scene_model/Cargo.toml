@@ -9,3 +9,4 @@ repository = "https://github.com/feathrise/feathrise_runtime"
 [dependencies]
 bevy = { workspace = true }
 feathrise_scene_content = { workspace = true }
+serde = { workspace = true }

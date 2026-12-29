@@ -4,6 +4,7 @@ use crate::shared::placement_data::source_mesh_properties::SourceMeshProperties;
 use bevy::{mesh::skinning::SkinnedMesh, prelude::*};
 use feathrise_environment::vegetation::{VegetationMeshBatchNode, VegetationMeshLodNode};
 use feathrise_scene_content::SceneTerrainKind;
+use feathrise_scene_model::source_mesh_properties::placement_lod;
 
 impl MeshLodRuntime {
     /// 登记、显示切换和摆放换源必须认同一套原件、分块组合和减面网格。
@@ -64,13 +65,9 @@ pub(super) fn owner(world: &World, entity: Entity) -> Option<Owner> {
             if instance.is_terrain_patch() {
                 return None;
             }
-            let mut policy = instance.mesh_lod_policy();
-            if let Some(display) = display {
-                policy.display = display;
-            }
             return Some(Owner {
                 root: cursor,
-                policy,
+                policy: placement_lod(instance.mesh_lod_policy(), display, None),
                 building: instance.is_building(),
                 active: active && instance.is_active(),
             });
