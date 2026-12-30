@@ -19,8 +19,8 @@
 | `blade` | 正式 GPU 叶片后端与 `GpuBlade*` 公共 API |
 | `mesh` | 通用多部件 PBR、阴影、距离LOD、固定公告板与逐视图GPU动态公告板后端 |
 | `mesh-wind` | 树木与灌木共用的具体 PBR 顶点风材质、噪声资源和保守 AABB 接口 |
-| `tree` | 树木领域入口；组件、旧根生成与 RenderApp 统计已内收，并依赖 `mesh-wind` |
-| `landscape` | 固定景观领域入口；实现已内收并按需启用Bevy PBR与Grounding |
+| `tree` | 树木组件、旧根生成与 RenderApp 统计，依赖 `mesh-wind` |
+| `landscape` | 固定景观，按需启用 Bevy PBR 与 Grounding |
 | `diagnostics` | 叶片异步 GPU 诊断 |
 | `terrain-surface` | 最多八层、两张RGBA权重图与二维PBR数组的通用地形地表材质及RenderApp预热证据 |
 | `full` | 启用以上全部能力 |
@@ -39,12 +39,9 @@ fn main() {
 }
 ```
 
-正式场景、F3 与 F1 已改从 `vegetation::blade::GpuBlade*` 读取叶片 API；P5.3b真实场景
-画面复验通过后，旧 `environment::grass / GpuGrass*` 兼容入口已经退役。树木与景观的
-专项验收也已完成。P5.5已把旧景观和树木package的职责分别完整内收至
-`environment::{landscape, tree}`并删除两个旧package；树木与灌木共用的具体风材质也已上提至
-`environment::mesh_wind`。底层材质/噪声类型、Shader、AABB公式、公开函数行为、Plugin顺序、
-旧根恢复和树木RenderApp统计均保持不变。默认构建与Devtools仅叶片构建不会引入树木、景观、
-Grounding或Feronia；`mesh-wind`可独立编译，`tree`显式依赖它。新增内容继续使用`vegetation`的
-层、竞争、足迹和通用后端API。地形地表则统一使用`environment::terrain_surface`；它不读取、
-统计或拥有草、麦、树等植被密度，场景适配层只负责提供权重纹理、层参数和失败时的白模策略。
+## 模块与兼容性
+
+- 启用 `blade` 后，通过 `feathrise_environment::vegetation::blade` 使用 `GpuBlade*` 类型。旧的 `grass` 模块和 `GpuGrass*` 别名已移除。新增种植内容可复用 `vegetation` 的层、竞争、足迹和通用后端。
+- 树木和固定景观分别由 `feathrise_environment::tree` 和 `feathrise_environment::landscape` 提供。树木与灌木共用 `feathrise_environment::mesh_wind`，可单独启用 `mesh-wind`。默认构建和仅启用 `blade` 时均不引入树木、景观、Grounding 或 Feronia。
+- 模块迁移保留了材质与噪声类型、Shader、AABB 公式、公开函数行为、插件顺序、旧根恢复和树木 RenderApp 统计。
+- 地形地表使用 `feathrise_environment::terrain_surface`，独立于草、麦、树等植被密度。场景适配层只需提供权重纹理、层参数和加载失败时的白模策略。

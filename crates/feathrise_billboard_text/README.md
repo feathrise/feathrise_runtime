@@ -1,17 +1,11 @@
 # feathrise_billboard_text
 
-通用「离屏烘焙文字 Billboard」插件，面向 [Bevy](https://bevyengine.org) 0.20.1。
+面向 [Bevy](https://bevyengine.org) 0.20.1 的 3D 文字插件，仅依赖 `bevy`。将文字烘焙到离屏纹理，可跟随实体或固定在世界坐标，始终朝向相机。
 
-把任意文字（可叠加彩色底盘装饰）烘焙到离屏纹理，再以**世界空间 3D Billboard** 显示在某个实体头顶或固定世界坐标：
-
-- **朝向相机**：始终正对摄像机，永远可读；
-- **近大远小**：可选距离缩放，远处自动缩小；
-- **距离裁剪**：超出最大距离自动隐藏；
-- **可选 TTL**：到时自动销毁，适合临时提示；
-- **复合徽标**：文字背后可叠放多层圆盘（底盘 + 描边圈 + 文字）；
-- **固定相机池**：默认仅4台离屏 `Camera2d`，大量名字通过 FIFO 队列分批烘焙；
-- **时间重建引导**：Deferred + Motion + TemporalJitter 主相机自动获得字形深度、GBuffer 与运动向量，抑制 DLSS RR 奔跑残影；
-- **完全解耦**：仅依赖 `bevy`，可独立使用（MIT OR Apache-2.0）。
+- 可按距离缩放，超出最大距离自动隐藏。临时提示可设置 TTL。
+- 文字背后可叠放多层彩色圆盘，组成底盘和描边圈。
+- 默认复用 4 台离屏 `Camera2d`，按 FIFO 顺序分批烘焙。
+- 支持时间重建引导，为主相机提供字形深度、GBuffer 和运动向量，减少 DLSS RR 运动残影。
 
 ## 原理
 
@@ -29,11 +23,13 @@ Text2d (+ 装饰圆盘 Mesh2d) ─┤
                             └─ AlphaMask Deferred 子层 ───────► GBuffer / Depth / Motion 引导
 ```
 
-相机槽位在插件启动时一次创建并长期复用；任务烘焙完成后只销毁短命 `Text2d`、描边和装饰源。完成条件是当前任务的字形、阴影、描边、装饰及最终 Image 输出均已进入真实渲染提交；CPU 排版和固定 Update 帧数不能作为成功依据。冷启动管线或字形图集未就绪时保持源与相机活跃，收到当前槽位代次的提交回执后才发布纹理并归还槽位；取消后迟到的旧回执不得完成复用后的新任务。回执仅检查固定四槽和各槽自身绘制项，不阻塞 GPU，也不在生产路径读回或扫描像素。排队与烘焙期间不计算 `ttl`，避免短命战斗文字尚未显示就过期。
+插件启动时创建相机池。排队和烘焙期间暂停 `ttl`。管线或字形图集未就绪时，文字源与相机保持活跃。
 
-宿主消失或 TTL 到期的清理在 `PostUpdate` 文字更新中执行；固定槽位退休必须排在它之后，并让延迟实体销毁先落地，再停用相机、切回长期占位图，最后进入 `CameraUpdateSystems`。Bevy 也会检查停用相机的目标元数据，不能仅靠 `is_active = false` 留下已回收的 Image 句柄。退休仍只检查固定4个槽位，不增加相机或纹理分配。
+字形、阴影、描边、装饰及最终 Image 都提交渲染后，插件才按当前槽位和代次发布纹理，释放 `Text2d`、描边与装饰源并归还槽位。CPU 排版、固定帧数和已取消任务的迟到回执均不触发发布。检查只涉及 4 个槽位及其绘制项，无需阻塞 GPU 或读回像素。
 
-最终文字继续使用原有 Blend 软边。只有唯一活动 `BillboardCamera` 同时具备 `DeferredPrepass`、`MotionVectorPrepass` 和 `TemporalJitter` 时，插件才显示共享网格/纹理的 AlphaMask 引导子层；该层使用独立 RenderLayer，不进入小场景、角色预览或其他 Forward 相机。时间链关闭后，插件会隐藏全部引导并精确归还主相机原有 RenderLayers。工程启用外部 WorldUI 分流时可把 `BillboardColorExtension` 切到 `BILLBOARD_PROJECTION_UNJITTERED`，让输出分辨率合成避免再次叠加时间抖动。
+跟随目标消失或 TTL 到期时，`PostUpdate` 先清理文字并应用延迟销毁，再停用相机并切回占位图。Bevy 的 `CameraUpdateSystems` 也会检查停用相机的目标，因此仅设置 `is_active = false` 仍可能访问已回收的 Image。回收只检查固定槽位，无需新建相机或纹理。
+
+文字使用 Blend 软边。唯一活动的 `BillboardCamera` 同时启用 `DeferredPrepass`、`MotionVectorPrepass` 和 `TemporalJitter` 时，插件显示共享网格与纹理的 AlphaMask 引导层。独立的 RenderLayer 将其与小场景、角色预览和其他 Forward 相机隔离。关闭时间重建后，插件隐藏引导层并恢复主相机原有 RenderLayers。外部 WorldUI 合成可将 `BillboardColorExtension` 设为 `BILLBOARD_PROJECTION_UNJITTERED`，避免在输出分辨率下重复叠加抖动。
 
 ## 快速开始
 
@@ -116,7 +112,7 @@ commands.spawn((
     BillboardText {
         text: "Quest Complete!".to_string(),
         follow: false,           // 固定在生成时的世界坐标
-        ttl: Some(2.0),          // 2 秒后自动销毁
+        ttl: Some(2.0),          // 烘焙就绪 2 秒后自动清理文字
         ..default()
     },
 ));
@@ -143,37 +139,30 @@ commands.entity(anchor).insert(BillboardText {
 });
 ```
 
-### 获取生成出的 Billboard 实体（用于销毁/重建）
+### 更新或移除名牌
 
-`BillboardText` 被消费后，插件会把 `BillboardTextHandle(billboard_entity)` 回写到承载请求的实体上：
+插件消费 `BillboardText` 后，会在承载请求的实体上写入 `BillboardTextHandle`。要更新名牌，在同一实体上重新插入 `BillboardText`，插件会清理旧名牌并重建。
+
+如果要保留 NPC 或独立锚点，只移除名牌，可通过句柄将名牌的剩余时间设为零。
 
 ```rust
+use bevy::prelude::*;
 use feathrise_billboard_text::{BillboardTextHandle, BillboardTextLink};
 
-fn despawn_billboard(
-    mut commands: Commands,
-    anchors: Query<&BillboardTextHandle>,
-    links: Query<&BillboardTextLink>,
+fn remove_nameplate(
     anchor: Entity,
+    handles: &Query<&BillboardTextHandle>,
+    links: &mut Query<&mut BillboardTextLink>,
 ) {
-    if let Ok(handle) = anchors.get(anchor) {
-        if let Ok(link) = links.get(handle.0) {
-            // 固定烘焙相机属于插件全局池，不得随单块 Billboard 销毁。
-            if let Some(text_entity) = link.text_entity {
-                commands.entity(text_entity).despawn();
-            }
-            for outline in &link.outline_entities {
-                commands.entity(*outline).despawn();
-            }
-            for d in &link.decoration_entities {
-                commands.entity(*d).despawn();
-            }
-            commands.entity(handle.0).despawn();
-        }
-        commands.entity(anchor).despawn();
+    if let Ok(handle) = handles.get(anchor)
+        && let Ok(mut link) = links.get_mut(handle.0)
+    {
+        link.ttl = Some(0.0);
     }
 }
 ```
+
+`anchor` 是最初接收请求的实体，直接挂名牌时就是 NPC。插件在烘焙就绪后的 `PostUpdate` 检查 TTL，统一释放文字、描边、装饰、时间重建引导和专用渲染资源，固定相机留在池中。`follow: true` 时，跟随目标消失也会触发清理。指定 `follow_target` 后，跟随目标与承载请求的实体可以不同。
 
 ## `BillboardText` 字段一览
 
@@ -184,6 +173,7 @@ fn despawn_billboard(
 | `font_size` | `80.0` | 烘焙字号（仅影响纹理清晰度） |
 | `color` | 白色 | 文字颜色 |
 | `shadow` | 黑色软阴影 | 可选文字阴影 |
+| `outline` | `None` | 可选文字描边，设置颜色和像素宽度 |
 | `texture_size` | `1024 × 128` | 离屏纹理尺寸（像素） |
 | `world_height` | `0.24` | 世界高度（米），宽度按文字像素宽推导 |
 | `y_offset` | `0.0` | 头顶/锚点 Y 偏移（米） |
@@ -193,7 +183,7 @@ fn despawn_billboard(
 | `distance_scaling` | `true` | 近大远小 |
 | `ref_distance` | `8.0` | 小于该距离不再放大 |
 | `max_distance` | `50.0` | 超过则隐藏 |
-| `ttl` | `None` | 存活秒数（`None` = 常驻） |
+| `ttl` | `None` | 从烘焙就绪开始计算的存活秒数（`None` = 常驻） |
 | `padding_px` | `24.0` | 水平内边距（像素），避免阴影被裁切 |
 | `decorations` | `[]` | 文字背后的装饰圆盘 |
 | `crop_to_text` | `true` | 按文字真实宽度裁切 / 整张方形纹理映射 |

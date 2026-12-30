@@ -1,56 +1,64 @@
 # 运行 SDK 示例
 
-检出 SDK 后进入源码目录。Cargo 按清单和锁获取固定版本的 Bevy 补丁。
+[官网指南](https://feathrise.github.io/api/0.4.0/)配套 SDK 标签 `0.4.0`，Cargo 按该版本的清单和锁文件获取补丁。运行第二个示例时只需替换目录名。
 
 ```powershell
-git clone https://github.com/feathrise/feathrise_runtime.git
-cd feathrise_runtime
+git clone --branch 0.4.0 https://github.com/feathrise/feathrise_runtime.git
+Set-Location feathrise_runtime/examples/minimal_project
+cargo run --locked
 ```
 
-进入下面任一示例工程目录，执行 `cargo run --locked`。
+联调同级 `feathrise_patches` 时，先在 SDK 根目录完成[本地配置](../README.md#使用本地源码)，再在同一 PowerShell 会话中运行示例。下文的特性和截图命令也用 `cargo @localCargo run` 替换 `cargo run`。
+
+```powershell
+Set-Location examples/minimal_project
+cargo @localCargo run --locked
+```
 
 | 工程目录 | 启动入口 | 装配方式 |
 | --- | --- | --- |
 | `examples/minimal_project/` | [`src/main.rs`](../examples/minimal_project/src/main.rs) | 调用 `feathrise_runtime::run`，由 SDK 装配 Bevy App，工程提供玩法插件。 |
 | `examples/minimal_project_plugin/` | [`src/main.rs`](../examples/minimal_project_plugin/src/main.rs) | 自建 `App`，调用 `prepare_project`，配置窗口后添加 `ProjectRuntimePlugin`。 |
 
-两个示例都显示地面、旋转方块和中文提示。按空格暂停或继续旋转，按 Esc 或关闭窗口退出。它们只依赖本 SDK 和 Bevy，使用程序生成的几何。首次构建需要 Rust 1.97.1 或更新版本、MSVC 工具链及 Cargo 依赖。图形运行需要适用驱动。
+两个示例只依赖 SDK 和 Bevy，程序生成地面和旋转方块，默认显示中文提示。空格暂停或继续，`Esc` 或关闭窗口退出。首次构建需 Rust 1.97.1 或更新版本、MSVC 和 Cargo 依赖，运行需兼容的显卡驱动。
 
-共用的演示插件在空场景里创建一个 `PrimarySceneView`。加载已保存场景的工程应初始化场景已有的主相机，避免叠加第二台窗口相机。[共用场景](../examples/support/mod.rs)
+[演示插件](../examples/support/mod.rs)在空场景中创建 `PrimarySceneView`。加载已保存场景时，请复用已有主相机，避免重复渲染。
 
-每个示例都有自己的 `Cargo.toml`、`feathrise.toml`、`src/` 和 `assets/`。各自的 `assets/` 包含空场景目录及建筑、院落、植被、地表、水体和世界环境的中性配置。两个示例共用 SDK 工作区的 `Cargo.lock` 和 `target/`。
+两个示例共用 SDK 工作区的锁和 `target/`，各自保留 `Cargo.toml`、`feathrise.toml`、`src/` 和 `assets/`。资产包括空场景目录及建筑、院落、植被、地表、水体和世界环境的中性配置。
 
 ## 默认字体与特性
 
-默认特性是 `raytracing` 与 `default_font`。前者编入光追能力，实际启用仍受设置与设备支持约束。后者提供运行时安装的 `DefaultFontPlugin` 与内嵌中文字体。工程自带的默认字体或显式字体句柄仍优先。
+默认启用 `raytracing` 和 `default_font`。光追还需设置和设备支持。`DefaultFontPlugin` 提供内嵌中文字体，工程默认字体和显式字体句柄优先。
 
-关闭默认光追能力、保留中文字体：
+保留中文字体，关闭默认光追。
 
 ```powershell
 cargo run --locked --no-default-features --features default_font
 ```
 
-完全关闭 SDK 默认特性：
+关闭 SDK 的全部默认特性。
 
 ```powershell
 cargo run --locked --no-default-features
 ```
 
-第二种使用 Bevy 自带字体，示例相应显示英文。`--no-default-features` 只关闭本 SDK 默认功能，不关闭整个 Bevy。FSR 与 DLSS 组合及其构建前提见 [README 功能特性](../README.md#功能特性)。
+此时 Bevy 仍保留默认功能，示例使用 Bevy 自带字体显示英文。FSR 和 DLSS 的组合与前提见[功能特性](../README.md#功能特性)。
 
-两个示例都接受 `--capture`，输出到已有目录中的新 PNG 文件。
+两个示例都可用 `--capture` 在已有目录中创建 PNG 文件，路径相对启动目录，文件名必须未被占用。
 
 ```powershell
 cargo run --locked -- --capture "$env:TEMP/feathrise-minimal.png"
 ```
 
-截图模式预热后请求真实窗口 GPU 回读，再保存并正常退出。45 秒内未收到回读会失败。输出路径以启动目录为基准，并要求新的文件名。
+窗口预热后请求 GPU 回读，保存截图并退出。回读超时为 45 秒。
 
 ## 在自己的工程使用
 
-用 Feathrise 创建场景工程时，将 `sdk-source.toml` 指向配套 SDK 与补丁源码。编辑器会生成根依赖、补丁、空资产目录及工程描述，工程只编译 SDK 和自身代码。
+编辑器新建工程时生成依赖、补丁配置、空资产目录和工程描述。源码版继承 `.cargo/local-dev.toml` 中启用的本地路径，否则使用 `templates/empty` 的来源和锁文件。单文件版使用内嵌模板和锁文件。
 
-联调当前 Bevy 0.20.1 源码时，在工程根的 `Cargo.toml` 使用路径依赖，并按[本地修改](crates-io.md#本地修改)载入同级补丁配置。
+编辑器源码根目录或 EXE 旁的 [`sdk-source.toml`](https://feathrise.github.io/docs/next/config.html#sdk-来源) 只覆盖新工程来源。已有工程沿用自己的 `Cargo.toml` 和锁文件，只编译 SDK 和工程代码。
+
+手动接入 Bevy 0.20.1 时，在工程的 `Cargo.toml` 添加路径依赖，加载[同级补丁配置](crates-io.md#本地修改)。
 
 ```toml
 [dependencies]
@@ -58,9 +66,9 @@ bevy = "=0.20.1"
 feathrise_runtime = { version = "0.2.0", path = "../feathrise_runtime", default-features = false, features = ["default_font"] }
 ```
 
-Cargo 补丁配置写入消费工程根清单。首次生成锁文件后，再用 `cargo check --locked` 复验。
+补丁可写入工作区根清单或显式加载。仅当新工程没有锁文件时，将 SDK 的 `Cargo.lock` 复制到工程根目录。用 `cargo check` 更新工程锁，再用相同配置执行 `cargo check --locked`。
 
-编辑器创建的工程入口使用实际 `ProjectContext::load`，例如：
+编辑器生成的工程通过 `ProjectContext::load` 读取清单。
 
 ```rust
 use bevy::prelude::*;
@@ -83,11 +91,11 @@ fn main() -> Result<(), String> {
 
 `load` 从工程的 Cargo 清单目录向上最多查找 16 层 `feathrise.toml`，验证 `format=2`、`game_entry={"kind":"saved-world","version":1}`、匹配的 `package` 和 `cargo_manifest`，以及 1～16 个真实资产目录与独立 `editor_data` 路径。SDK 仍可读取尚未经过编辑器迁移的旧 `editor-project.json`，但新工程和示例只使用 `feathrise.toml`。路径不能跳出工程或经过符号链接；`name`、`id` 也必须有效。`run` 随后读取主资产根的 `scenes/catalog.scene_catalog.json`：空目录允许空世界；工程根的 startup.scene.json 保存可选启动场景。未设置时采用首个已发布场景。
 
-两个仓内示例都通过 `ProjectContext::load` 从启动目录读取各自的工程清单。`CARGO_PKG_NAME` 在工程源码中展开，用于校验清单的 `package`。显式构造上下文的工程需要自行提供有效、规范化的工程根、非空资产根及公共目录文件。
+两个示例均从启动目录读取清单，用工程的 `CARGO_PKG_NAME` 校验 `package`。自行构造上下文时，需提供规范化的工程根、非空资产根和公共目录文件。
 
 ### 工程自行装配 Bevy App
 
-独立运行的工程可以在 `main` 中用下面的代码替换 `run(project, MyGame)`。`prepare_project` 校验启动场景和资产根，在 Bevy 初始化 `AssetPlugin` 前把资产源注册到这个 `App`。宿主可以修改返回的 `AssetPlugin`，也可以配置 `WindowPlugin`、`RenderPlugin` 和任务池。
+独立运行时，可在 `main` 中用下列代码替换 `run(project, MyGame)`。`prepare_project` 校验启动场景和资产根，在 `AssetPlugin` 初始化前注册资产源。宿主可调整返回的 `AssetPlugin` 及 `WindowPlugin`、`RenderPlugin` 和任务池。
 
 ```rust
 use feathrise_runtime::{ProjectRuntimePlugin, prepare_project};
@@ -108,7 +116,7 @@ match app.run() {
 }
 ```
 
-运行时插件复用宿主已安装的 Avian 物理和 Hanabi 粒子插件，需要时安装 SDK 的默认组合。自定义物理组合用于场景热重载时，应保留对 `ColliderCachePlugin` 的禁用，避免用旧碰撞形状替代重新加载的模型。此入口的主窗口呈现模式由宿主管理。编辑器管理的预览进程继续使用 `run(project, plugin)`，由它处理启动参数和窗口交接。
+运行时复用已有的 Avian 物理和 Hanabi 粒子插件，缺少时安装默认组合。自定义物理组合用于场景热重载时，保持 `ColliderCachePlugin` 禁用，避免重载后沿用旧碰撞形状。自建宿主管理主窗口呈现模式。编辑器预览仍用 `run(project, plugin)` 处理启动参数和窗口交接。
 
 #### 直接接入地形子库
 
@@ -124,7 +132,7 @@ match app.run() {
 
 #### 独立接入角色动画
 
-使用包含 `feathrise_character` 的 SDK 源码时，独立角色预览工具可以直接依赖角色库，无需装配 `ProjectRuntimePlugin` 或地图插件。工具的 `Cargo.toml` 沿用上文的本地补丁配置，并声明以下依赖。
+独立角色预览只需 `feathrise_character`，无需 `ProjectRuntimePlugin` 或地图插件。沿用上文补丁配置，在工具的 `Cargo.toml` 中声明依赖。
 
 ```toml
 [dependencies]
@@ -168,7 +176,7 @@ wearables::WearablesPlugin::install(&mut app); // 需要换装时安装。
 
 运行时在 `PoseStep::Grip` 后使用当前身体姿势做离散点接触，只有 `PoseStep::Commit` 成功后才发布运动历史。通过 `PoseWrites::committed(actor)` 查询本帧提交结果。目标挂点或其祖先换源时只重置相关弹簧。将该行权重设为零可回到关键帧，重新启用从当前目标起步。暂停用 `rig.paused` 保持速度，换落点时在下一次主骨求解前调用 `rig.reset()`。直接使用离线求解器时分别传 `Clock::Paused`、`Clock::Advance(dt)` 或 `Clock::Reset`。这些碰撞体不参与玩法物理，也不做衣料面片或帧间扫掠检测。
 
-使用 `feathrise_scene::GameScenePlugin` 的工程已自动安装控制器，并为配置了控制器的场景摆放绑定播放器。`feathrise_scene` 和 `feathrise_runtime` 下原有的 `character_animation`、`wearables` 模块仍导出相同类型。在同一个 `App` 上重复调用 `install` 会复用已安装的插件。
+`feathrise_scene::GameScenePlugin` 自动安装控制器并为配置了控制器的摆放绑定播放器。`feathrise_scene` 与 `feathrise_runtime` 中的 `character_animation`、`wearables` 导出相同类型。同一 `App` 重复调用 `install` 会复用插件。
 
 控制器准备外部 GLB 动作时会读取目标文件保存的人形映射。自建动画图也可使用 `feathrise_character::animation_retarget`。原先调用 `detect_anim_root_name` 和 `retarget_clip` 的工程改用 `adapt_clip(clip, source, target, rig.targets(), false)`。从来源 GLB 的场景资产调用 `Skeleton::from_asset` 取得 `source`。用 `character_animation::ControllerRig::try_capture` 捕获当前播放器，从 `rig.skeleton()` 取得目标静置快照 `target`，由 `rig.targets()` 提供实际路径和 `AnimationTargetId`。同文件动作保留原变换。跨骨架适配只转移原地旋转，使用目标自身的骨长。找不到唯一目标或缺少必要部位时返回错误，调用方应保留上一份可用的图。
 

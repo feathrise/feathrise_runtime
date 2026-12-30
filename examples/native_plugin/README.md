@@ -1,14 +1,16 @@
 # 独立作者插件示例
 
-只使用 feathrise_plugin_api，不依赖 Bevy、RPG 或编辑器源码。它增加会话计数工具，不保存数据，也不提供工程运行逻辑。
+每点一次「增加一次」，当前会话的计数加一。示例不保存数据，也不提供工程运行逻辑。只依赖 `feathrise_plugin_api`，无需 Bevy、RPG 或编辑器源码。
 
-本仓联调在 SDK 根目录执行，沿用现有 target：
+在 SDK 根目录独立构建示例，与检查器共用 `target`。联调时先完成[本地配置](../../README.md#使用本地源码)，使用配套发布版锁文件时省略 `@localCargo`。
 
-    cargo build --manifest-path examples/native_plugin/Cargo.toml --target-dir target --lib
-    cargo run --locked -p feathrise_plugin_api --features reader --bin feathrise-plugin-meta -- inspect target/debug/feathrise_example_author_plugin.dll --json
+```powershell
+cargo build --manifest-path examples/native_plugin/Cargo.toml --target-dir target --lib
+cargo @localCargo run --locked -p feathrise_plugin_api --features reader --bin feathrise-plugin-meta -- inspect 'target/debug/feathrise_example_author_plugin.dll' --json
+```
 
-Linux／macOS 分别使用对应的 .so／.dylib。编译成功不表示各平台加载和真实编辑器交互已经验收。
+Linux 和 macOS 分别换用对应的 `.so` 和 `.dylib`。加载和交互须在目标平台实测。
 
-在自己的工程中开发场景版插件时，将两个依赖的 `path` 都指向配套 SDK 的 `crates/feathrise_plugin_api`。插件启用其他运行能力时，按相应 crate 的说明配置补丁。
+自建插件时，将两个依赖的 `path` 都指向配套 SDK 的 `crates/feathrise_plugin_api`。其他运行库按需配置补丁。
 
-通过已安装编辑器的插件管理器安装本平台产物。未打开工程时，全局安装在后台事务完成后直接生效，打开工程才加载作者工具；已有工程内的变更需重新打开工程。编辑器程序用于实际加载和交互测试；插件编译不读取编辑器源码或 target。
+通过编辑器插件管理器安装。未打开工程时，全局安装在后台完成后生效，打开工程才加载插件。已有工程需重新打开。

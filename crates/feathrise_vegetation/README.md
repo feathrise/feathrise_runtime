@@ -16,9 +16,9 @@
 
 默认 feature 为空。`blade` 保留既有 208 字节叶片窗口、16 字节紧凑实例、四档 LOD
 和每批四个外观槽，三份 WGSL 直接随本包内嵌；层数超过四种外观时拆分多个渲染
-批次即可。叶片专业 API 统一使用 `GpuBlade*` 命名；P2.4已经退役独立
-`bevy_learn5_grass`包装包，P5.3b真实场景画面复验通过后又删除
-`feathrise_environment::grass`、`grass-compat`及全部`GpuGrass*`公开别名。
+批次即可。启用 `blade` 后，从 `feathrise_vegetation::blade` 导入 `GpuBlade*` 类型。
+旧的独立草地包装包、`feathrise_environment::grass`、`grass-compat` 和
+`GpuGrass*` 别名已移除。
 
 `mesh` 提供通用多部件 PBR 与距离 LOD。固定公告板继续使用原材质和作者姿态；动态
 `Cylindrical / Spherical` 模式需同时安装 `VegetationMeshBillboardPlugin`，并绑定由
@@ -36,10 +36,7 @@ ECS `Transform`。动态平面可通过`culling_aabb`提供覆盖全部朝向的
 局部路径与整图路径使用相同的八位量化和整数box average，并在采用前异步回读全部
 RGBA字节对照CPU参考。布局处理中、Shader或资源等待、字节差异、超时及安全尺寸
 校验失败时，窗口继续使用上一有效版本；布局稳定时不会重建图片或重复执行层竞争。
-`VegetationBladeAdoptionStatus`在Update延迟组件写入后的PostUpdate发布活动revision、
-可见绑定层数及已采用/绑定窗口分子分母，并通过`VegetationBladeAdoptionPhase`区分
-未绑定、安全托底、候选校验中、当前布局全部采用与拒绝托底；该资源只提供观察证据，
-不会替工程改变迁移状态或画面验收结论。
+`VegetationBladeAdoptionStatus` 在 `Update` 的延迟写入生效后，于 `PostUpdate` 发布当前 revision、绑定层数及可见窗口的采用数和绑定数。`VegetationBladeAdoptionPhase` 区分未绑定、安全托底、候选校验中、当前布局全部采用和拒绝托底。两者仅供查询。
 
 同组多个目标层共享一次未决输入编码和同票据GPU缓冲。当前叶片后端固定单竞争组
 最多32层、每个输入存储缓冲不超过128 MiB，并继续核对设备实际绑定上限；公共核心
@@ -100,5 +97,4 @@ cargo run -p feathrise_vegetation --example procedural_blades --features blade
 外部工程的 GLB、PNG 或仓库全局 shader。设置
 `VEGETATION_BLADE_PUBLIC_SMOKE_SECONDS` 可让隐藏窗口在指定秒数后自动成功退出。
 
-当前正式支持 Windows DX12/Vulkan；Linux 和 macOS 只保证编译并视为实验性，不支持
-WASM。当前 Cargo 清单允许发布到 crates.io；本地源码和发布版本使用相同的功能边界。
+支持 Windows DX12 和 Vulkan。Linux 和 macOS 仅保证编译，仍属实验性支持。暂不支持 WASM。本包可发布到 crates.io，源码版与发布版支持相同的功能。

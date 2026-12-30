@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- P2.4将严格GPU验证入口迁为`rpg_vegetation::blade::GpuBlade*`并退役独立
-  `bevy_learn5_grass`包装package；P5.3b真实场景画面复验通过后继续删除
-  `rpg_environment::grass`、`grass-compat`及全部`GpuGrass*`公开别名。
+- GPU 叶片接口统一为 `feathrise_vegetation::blade::GpuBlade*`。使用环境库时可从
+  `feathrise_environment::vegetation::blade` 导入。旧的独立草地包装包、
+  `feathrise_environment::grass`、`grass-compat` 和 `GpuGrass*` 公开别名已移除。
 - 增加`VegetationClaimSampling`与独立`claim_density`，允许优先覆盖按源采样单元
   相交声明空间所有权，同时保持本层实际密度逐点采样。
 - 增加`VegetationFootprintScale`，区分继承实例Transform的实际轮廓与固定世界米制

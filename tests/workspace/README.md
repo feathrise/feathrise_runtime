@@ -1,13 +1,13 @@
 # SDK 仓库级集成测试
 
-本包只属于完整 SDK 源码仓库，`publish = false`，不参与任何生产依赖。它集中核对植被、风、地表、Clipmap、水面之间的真实 Shader 接线，不复制生产 WGSL，也不为测试增加运行时公开接口。
+测试包设有 `publish = false`，仅在 SDK 工作区中使用。测试直接读取植被、风、地表、Clipmap 和水面的生产 WGSL，检查跨包着色器接口。
 
-补丁仓与 SDK 同级检出后，在 SDK 根执行：
+在 SDK 根目录完成[本地配置](../../README.md#使用本地源码)，再在同一 PowerShell 会话中运行测试。
 
 ```powershell
-cargo test --locked -p feathrise_sdk_workspace_tests --lib
+cargo @localCargo test --locked -p feathrise_sdk_workspace_tests --lib
 ```
 
-测试复用 SDK 工作区的锁文件、profile 和既有 `target/`。默认执行四项无 GPU 的生产 Shader 契约；地表根图／实例预热仍为显式忽略的真实 GPU 专项，单独执行需要相应显卡环境，不把普通测试通过计为该专项通过。
+测试复用工作区的锁文件、profile 和 `target/`。默认运行四项无 GPU 测试。地表根图与实例预热测试需要真实 GPU，默认跳过。
 
-每个发布子包自己的测试只能读取该包内的输入。发包前应核对实际归档的文件集合，包括 `cfg(test)` 与默认忽略的测试源码。
+各子库的测试只能读取包内输入。发布前核对归档是否包含 `cfg(test)` 和默认跳过的测试所需文件。

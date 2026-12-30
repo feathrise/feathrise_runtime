@@ -2,50 +2,59 @@
 
 [简体中文](README.md) · **English**
 
-**The Bevy runtime SDK shared by the Feathrise editor and Rust projects.** It loads saved scenes, terrain, vegetation, water, and models, and handles rendering, collision, project rules, and cinematics. Project plugins supply character controls, gameplay, UI, and save policies.
+**The Bevy runtime SDK for Feathrise and Rust projects.** It loads scenes, terrain, vegetation, water and models, and handles rendering, collision, rules and cinematics. Project plugins provide controls, gameplay, UI and save policies.
 
 [Run an example](#getting-started-and-public-api) · [Integrate the SDK](#integrate-the-sdk-into-your-project) · [Trigger a cinematic](#trigger-a-cinematic-with-a-keypress) · [Scene format](#scene-project-format) · [Cargo features](#cargo-features) · [Build requirements](#build-and-runtime-requirements)
 
+The [SDK guides](https://feathrise.github.io/en/api/0.4.0/) and [Rust API reference](https://feathrise.github.io/en/api/0.4.0/reference.html) cover tag `0.4.0`. APIs in this checkout may differ.
+
 ## Getting Started and Public API
 
-From the SDK root, enter either example directory below and run `cargo run --locked`. Both use the [same demo plugin](examples/support/mod.rs) to show a ground plane and a rotating cube. Press Space to pause or resume rotation and `Esc` to exit. [Quick start and screenshots](docs/quickstart.md)
+- **SDK tag `0.4.0`** — Run `cargo run --locked` from either example directory.
+- **Local development** — Complete the [local setup](#using-local-sources) at the SDK root, then run `cargo @localCargo run --locked` from either example directory.
+
+The [shared demo plugin](examples/support/mod.rs) displays a ground plane and a spinning cube. Press Space to pause or resume, and `Esc` to exit. [Quick start and screenshots](docs/quickstart.md)
 
 | Example | When to use it | Startup sequence |
 | --- | --- | --- |
-| [`examples/minimal_project`](examples/minimal_project/src/main.rs) | A new project or an editor-managed preview | Call `feathrise_runtime::run(project, game)`. The SDK creates the Bevy app and handles launch arguments and preview windows. |
-| [`examples/minimal_project_plugin`](examples/minimal_project_plugin/src/main.rs) | An existing Bevy `App` with its own window, renderer, or task pools | Call `prepare_project` before installing the asset plugin. Pass its return value to `DefaultPlugins.set(assets)`, then add `ProjectRuntimePlugin` and your game plugin. |
+| [`examples/minimal_project`](examples/minimal_project/src/main.rs) | New project or editor-managed preview | `feathrise_runtime::run(project, game)` creates the Bevy app and handles launch arguments and preview windows. |
+| [`examples/minimal_project_plugin`](examples/minimal_project_plugin/src/main.rs) | Existing Bevy `App` with custom window, renderer or task pools | Call `prepare_project` once before installing `AssetPlugin`. Pass the result to `DefaultPlugins.set(assets)`, then add `ProjectRuntimePlugin` and your game plugin. |
 
 ### Integrate the SDK into Your Project
 
-When starting from the project directory, use `ProjectContext::load(&directory, env!("CARGO_PKG_NAME"))` to read `feathrise.toml` and validate the package name and asset roots. Both entry points use the same scene loader. If you create the `App`, call `app.run()` yourself. [Complete startup code](docs/quickstart.md#在自己的工程使用)
+Both entry points share a scene loader. From the project directory, call `ProjectContext::load(&directory, env!("CARGO_PKG_NAME"))` to read `feathrise.toml` and validate the package name and asset roots. If you create the `App`, call `app.run()`. [Startup code](docs/quickstart.md#在自己的工程使用)
 
-- **Characters and camera.** When loading a saved scene, attach controls to its existing `project::PrimarySceneView` camera. `project::ProjectViewOrigin` provides the initial view reference. `project::SceneRuntimeObserver` anchors nearby physics and streaming. `GameView` describes the initial 3D perspective. Your project creates the player and handles movement.
-- **Project 3D preview.** When using `run`, put movement and AI systems in the `project::embedded::ProjectGameplay` set in `Update` and `FixedUpdate`, or use the `project_simulation_active` condition. These systems pause during editing and window transitions and resume during play. The editor and project have separate Bevy worlds. Preview and Return reuse the running project's world.
-- **Display settings.** Configure rendering through `RenderSettings`, `SceneDisplaySettings`, and `EnvironmentPreviewSettings`. Your project owns configuration and persistence and can use the shared FPS panel and LOD statistics.
+- **Characters and camera.** Attach controls to the saved scene's `project::PrimarySceneView` camera. `project::ProjectViewOrigin` gives the initial viewpoint. `project::SceneRuntimeObserver` anchors local physics and streaming. `GameView` sets the initial 3D view. Your project creates and moves the player.
+- **Project 3D preview.** With `run`, put movement and AI systems in `project::embedded::ProjectGameplay` in `Update` and `FixedUpdate`, or use `project_simulation_active`. They pause during editing and window transitions and resume during play. Preview and Return reuse the project's `World`, separate from the editor's.
+- **Display settings.** Your project reads and saves `RenderSettings`, `SceneDisplaySettings` and `EnvironmentPreviewSettings`. It can use the shared FPS panel and LOD statistics.
 
-To extend the editor, use the standalone `feathrise_plugin_api` package. Its native authoring plugin interface works independently of Bevy and the editor source. [Plugin development](docs/native-plugins.md) · [Counter example](examples/native_plugin/README.md)
+Build native editor tools with `feathrise_plugin_api` independently of Bevy and the editor source. [Plugin development](docs/native-plugins.md) · [Counter example](examples/native_plugin/README.md)
 
 ### Launch modes and custom scene loading
 
-Each call to `run` selects one launch mode. Standalone runs and saved play read the startup scene from the project directory. The embedded viewport uses snapshots from the editor. Author preview loads the content requested for the current session. The two preview modes are mutually exclusive, and a new project session rejects messages from earlier sessions.
+`run` reads the startup scene from the project directory for standalone runs and saved playtests. The embedded viewport uses editor snapshots. Author preview loads the requested content. These preview modes are mutually exclusive. Switching projects invalidates earlier session messages.
 
-If you create the `App`, call `prepare_project` once before installing `AssetPlugin`. You can install Avian physics and `HanabiPlugin` before adding `ProjectRuntimePlugin`. The SDK reuses an existing physics schedule, particle plugin, `SceneContentPlugin`, `SceneLoadingPlugin`, and `GameScenePlugin`. `ProjectRuntimePlugin` grants permission to load the scene and binds an empty critical asset list if the current request has none.
+A custom `App` may install Avian and `HanabiPlugin` before `ProjectRuntimePlugin`. The SDK reuses the existing physics schedule, particle plugin, `SceneContentPlugin`, `SceneLoadingPlugin` and `GameScenePlugin`. `ProjectRuntimePlugin` authorizes loading and supplies an empty critical asset list if needed.
 
-If your host uses `game_plugins::SceneRuntimePlugin` directly and controls scene transitions, bind the critical asset list to the current request with `CriticalSceneAssets::for_transition` in [`SceneLoadingSet::Prepare`](src/app/scene_loading/mod.rs) during `Update`, even for an empty list. Start each preparation frame with `SceneLoadingPrerequisites::block_application` and call `allow_transition` when ready. Create a new request when switching maps or starting a new game. Call `with_fresh_world()` on the new request to discard the resident world when starting a new game. Keep the existing request when only the display name changes. In `Last`, use `scene_loading_complete` as the run condition for dismissing the loading screen before `SceneLoadingSet::Finish`.
+When managing transitions directly with `game_plugins::SceneRuntimePlugin`, follow these steps.
+
+1. Create a request for each map change or new game. Use `with_fresh_world()` to discard the resident world on restart. Keep the request for display name changes.
+2. In `Update`, use [`SceneLoadingSet::Prepare`](src/app/scene_loading/mod.rs) to bind the asset list with `CriticalSceneAssets::for_transition`, even if empty. Call `SceneLoadingPrerequisites::block_application` each frame, then `allow_transition` when ready.
+3. In `Last`, dismiss the loading screen before `SceneLoadingSet::Finish` using `scene_loading_complete` as the run condition.
 
 ### Add Project Components to Scene Objects
 
-Import `feathrise_runtime::EditorComponentAppExt` and call `app.register_editor_component_as::<TreasureChest>("example.TreasureChest")` in your plugin’s `build` method. Connect Project 3D through `run`, select a placement, and use **Inspector → Custom Components** (自定义组件). Apply the fields and save the scene. Each placement stores its own values. Query the registered component on active placement roots at runtime. [Treasure chest example](examples/support/treasure_chest.rs)
+Import `feathrise_runtime::EditorComponentAppExt` and call `app.register_editor_component_as::<TreasureChest>("example.TreasureChest")` in your plugin's `build` method. Connect Project 3D via `run`, select a placement, edit **Inspector → Custom Components** and save. Query each placement's values on its active root at runtime. [Treasure chest](examples/support/treasure_chest.rs) · [Registration and field types](docs/editor-components.md)
 
 ### Play character animations without a map
 
-For a standalone character preview, depend on [`feathrise_character`](crates/feathrise_character/src/lib.rs). After adding Bevy's asset and animation plugins and before loading the first model, call `character_animation::AnimationControllerPlugin::install(app)`. For clothing, also call `wearables::WearablesPlugin::install(app)`. Both plugins share glTF node identity. Each call reuses an existing plugin, including one installed through the SDK or the original `feathrise_scene` exports.
+For standalone previews, use [`feathrise_character`](crates/feathrise_character/src/lib.rs). After installing Bevy's asset and animation plugins, call `character_animation::AnimationControllerPlugin::install(app)` before loading the first model. For clothing, also call `wearables::WearablesPlugin::install(app)`. Both share glTF node identity and reuse installed plugins.
 
-Once the model instance is ready, use `character_animation::resolve_controller_player` to find its player and `ControllerBinding::new` to bind the controller asset. Scene placements handle this automatically.
+Once the model is ready, find its player with `character_animation::resolve_controller_player` and bind the controller asset with `ControllerBinding::new`. Full scenes install the controller and bind placements automatically. The SDK root and `feathrise_scene` export the same types.
 
 ### Read animation events and set a 1D blend parameter
 
-The editor stores points and intervals in the GLB's `animations[i].extras.feathriseEvents`. Projects using the character animation controller plugin can read notifications from states contributing to the pose after the controller update.
+The editor stores point and interval events in `animations[i].extras.feathriseEvents` in the GLB. Read notifications after the controller update. Only states contributing to the pose emit events.
 
 ```rust
 use bevy::prelude::*;
@@ -62,17 +71,33 @@ fn install(app: &mut App) {
 }
 ```
 
-`event.marker.params` holds the author's JSON. Handle `Point`, `Begin`, `End` and `Interrupted`. A stop or a lost contribution can interrupt an active interval. During reverse playback, `Begin` still means entering an interval. Use `repetitions` to account for multiple loops in a single update. Direct playback through Bevy's `AnimationPlayer` does not emit these messages.
+`event.marker.params` holds the author's JSON. Handle `Point`, `Begin`, `End` and `Interrupted`. Stopping or losing pose contribution interrupts an interval. `Begin` means entry even in reverse. `repetitions` counts loops crossed in one update. Direct Bevy `AnimationPlayer` playback emits none of these events.
 
-For a 1D blend rule with a float parameter named `speed`, set the walk and run thresholds to 2 and 6. When both states participate over the same region, calling `inputs.set_float("speed", 3.0)` on the actor's `ControllerInputs` gives 75% walk and 25% run in `ControllerStatus::blend_samples`. Import both components from `feathrise_runtime::character_animation`.
+For a 1D float parameter `speed`, set walk and run thresholds to 2 and 6. With both states active in the same region, `inputs.set_float("speed", 3.0)` on `ControllerInputs` yields 75% walk and 25% run in `ControllerStatus::blend_samples`. Import both components from `feathrise_runtime::character_animation`.
 
-`ControllerStatus::active_mixing_rules` lists the IDs of rules contributing to the pose. IDs may repeat across layers. To distinguish them, use `active_mixing_rule_indices` to look up entries in the active controller definition's `groups` array. Read the indices again whenever the definition changes.
+`ControllerStatus::active_mixing_rules` lists active IDs. IDs may repeat across layers. Use `active_mixing_rule_indices` to locate rules in the active definition's `groups` array. Refresh indices when the definition changes.
 
-Existing controller JSON without `blend_space` keeps fixed weights. When constructing `StateGroup` directly in Rust, use `blend_space: None` for fixed weights. For a 1D group, use `Some(BlendSpace1D { parameter, thresholds })` with one threshold per member in the same order.
+Older JSON without `blend_space` keeps fixed weights. In Rust, construct `StateGroup` with `blend_space: None` for fixed weights or `Some(BlendSpace1D { parameter, thresholds, ..Default::default() })` for 1D blending. Supply one threshold per member in order.
+
+### Attach clothing and held items
+
+Install `feathrise_runtime::wearables::WearablesPlugin` before loading the body. Author preview already installs it. Check with `app.is_plugin_added`. Add `Wearables(vec!["clothes/jacket.glb".into()])` to the body's `WorldAssetRoot` using paths relative to the project's asset directory. Edit the list to change outfits. Clearing it or removing the component detaches all parts. `WearablesStatus` reports `target`, `ready` and `error`. `active` and `parts` identify the current outfit.
+
+Only skinned nodes marked with `nodes[i].extras.feathriseGarment` in the garment's `Scene0` attach to the body. An empty object preserves color. `{"hide":["Torso"],"tint":[1,0.5,0.25,1]}` hides the body's `Torso` node and multiplies the garment's sRGB channels. Joint rest poses must match. For differing bone names, set `extras.feathriseJoint` on both models. The runtime reuses body joints and preserves bone names and animation paths.
+
+Parent the weapon root to the node returned by `sockets::resolve`. Add `sockets::AlignGrip(Transform::IDENTITY)` to align `Socket_Grip` on load. A missing grip uses the supplied local transform. Read the tip and secondary grip from `sockets::WeaponSockets` on the root. Your game handles socket changes, trails and two-handed grips.
+
+Omitting `garments` in older preview messages gives an empty outfit. In Rust, set `garments: Vec::new()` on `AuthorPrefab` or list part paths in dressing order.
+
+### Seek a project preview from the timeline
+
+Set `Timeline.preview_revision` to `Some(runtime.revision)` from the same workbench snapshot to send playback state and time in seconds to the displayed project. In `Update`, read `Option<Res<AuthorRuntimePreviewClock>>`, check `revision` and `kind`, and seek to `cursor`. Hold the pose while paused.
+
+Sample sockets or trajectories in `PostUpdate` before `AuthorRuntimePreviewCapture`. Return each frame with the sampled `timeline_sequence`. Resubmitting or clearing the preview removes the clock. Use `preview_revision: None` for independent playback. Older JSON may omit it.
 
 ### Trigger a Cinematic with a Keypress
 
-The `minimal_project` example includes a three-second [studio camera shot](examples/minimal_project/assets/cinematics/studio.cinematic.json). To play it with `C`, create `examples/minimal_project/assets/project_rules.json` with the following contents. If the file exists, append the rule to its `rules` array.
+To play the three-second [studio shot](examples/minimal_project/assets/cinematics/studio.cinematic.json) with `C`, save this configuration in `examples/minimal_project/assets/project_rules.json`. If the file exists, append the new rule to `rules`.
 
 ```json
 {
@@ -99,7 +124,7 @@ fn play_studio(keys: Res<ButtonInput<KeyCode>>, vars: Res<ProjectVariables>) {
 }
 ```
 
-Restart `minimal_project` and press `C`. The project emits an event, the rule matches the event and target, and the SDK plays the shot through the main camera. To play it when entering a location, change the trigger to `location.entered` and the location ID. Scenes can override project variables and rules. Use `cinematic.finished` to start the next sequence. Your project integrates quests, inventory, and Yarn dialogue.
+Restart `minimal_project` and press `C`. The rule matches the event and target, then the SDK plays the shot through the main camera. For a location trigger, use `location.entered` and a location ID. Scenes can override project variables and rules. Chain sequences with `cinematic.finished`. Your project handles quests, inventory and Yarn dialogue.
 
 [Project variables and triggers](docs/project-rules.md) · [Camera, character, object, and dialogue tracks](docs/cinematics.md)
 
@@ -116,7 +141,7 @@ The catalog, manifests, legacy placements, portals, vegetation, water, and bound
 
 **Terrain and environment.** Height terrain adjusts detail with camera distance. Local voxel terrain supports caves and overhangs. Scenes can combine GPU vegetation, still water, rivers, weather, and a day/night cycle.
 
-**Model instances and hot reload.** Instances can share a GLB while using different transforms, display LOD, and collision LOD. When an unchanged placement qualifies for reuse, switching the source of a directly attached mesh or primitive preserves its entities, attached children, and project material overrides. The new meshes and materials take effect together once ready. Cancellation or an external mesh replacement leaves the current state intact. Replacing a full GLB scene or rebuilding static collision prepares a new batch before switching.
+**Model instances and hot reload.** Instances can share a GLB with independent transforms, display LOD and collision LOD. On source updates, reusable meshes and primitives keep their entities, children and custom materials. New meshes and materials take effect together. Cancellation or an external mesh replacement preserves the current state. Full scene replacements and static collision rebuilds also prepare the next batch before switching.
 
 **Scene loading.** `game_plugins::SceneRuntimePlugin` sets up the scene, environment, and renderer. During normal startup and saved-scene playtests, the runtime waits for the main camera's opaque and alpha-masked color pipelines before presenting the scene. Loading and asynchronous compilation continue in the meantime.
 
@@ -136,50 +161,57 @@ The catalog, manifests, legacy placements, portals, vegetation, water, and bound
 | `physics_debug`, `initial_items` | Retain compatibility with older feature names. |
 | `validation` | Enables project validation and reporting. |
 
-Enable `feathrise_runtime/validation` in project builds that need validation reports. The root crate's `project` and `app` modules share this flag for project startup and shared runtime setup, respectively.
+The `feathrise_runtime/validation` flag enables reports across project startup (`project`) and runtime setup (`app`).
 
-The editor enables `feathrise_runtime/asset_pak` or `feathrise_runtime/embedded_assets` for the selected export mode. External assets need neither feature. Both modes verify and extract a complete snapshot into the system temporary directory before Bevy starts, then reuse the existing file asset source. First launch requires writable cache space for that snapshot. Projects pinned to an older Git revision must update both the SDK revision and their Cargo lockfile. Adding a build flag alone is insufficient.
+The editor selects `feathrise_runtime/asset_pak` or `feathrise_runtime/embedded_assets` on export. Both verify and extract the snapshot to the system temporary directory before Bevy starts, then use the existing file asset source. Reserve writable cache space for the full snapshot. External assets need neither feature. Projects pinned to older revisions must update both the SDK revision and lockfile.
 
-With `default_font` enabled, the runtime depends on the `feathrise_font` package from crates.io. That package reconstructs the original font at compile time and verifies its SHA-256 hash. The original OFL text ships with the font package and the runtime. Install `DefaultFontPlugin` after Bevy's `DefaultPlugins`. It replaces only Bevy's built-in default font and respects project-provided defaults and fonts set explicitly on widgets. The font is embedded in the executable and available independently of the source directory. Projects that supply their own font can set `default-features = false` and then enable features such as `raytracing` as needed.
+`default_font` uses the crates.io package `feathrise_font` to reconstruct the font, check its SHA-256 and embed it at build time. Both packages include the OFL text. Install `DefaultFontPlugin` after `DefaultPlugins`. It replaces Bevy's built-in font while preserving project defaults and explicit widget fonts. Projects with their own fonts can set `default-features = false` and enable features such as `raytracing` as needed.
 
 ## Build and Runtime Requirements
 
-This source tree uses Bevy 0.20.1, wgpu 30.0.1, and Rust 1.97.1 or later. Windows builds use MSVC. The package version in `Cargo.toml` is `0.2.0`. Check the actual source revision and matching patches selected by your project. [Published releases](docs/crates-io.md) · [Windows CI](docs/ci.md)
+This checkout uses Bevy 0.20.1, wgpu 30.0.1 and Rust 1.97.1 or later. Windows uses MSVC. `Cargo.toml` lists package version `0.2.0`. Check the SDK revision and matching patches. [Published releases](docs/crates-io.md) · [Windows CI](docs/ci.md)
 
 ### Using Local Sources
 
-Projects created in the editor already include a root `Cargo.toml` and lockfile. To add a sibling SDK checkout to an existing project by hand, use a path dependency.
+Editor-created projects use their own `Cargo.toml` and lockfile. For a sibling SDK checkout, add a path dependency.
 
 ```toml
 [dependencies]
 feathrise_runtime = { path = "../feathrise_runtime" }
 ```
 
-Cargo reads patches from the consuming workspace's root manifest or an explicit configuration. For a path dependency, configure the matching patches for `avian3d`, `bevy_anti_alias`, `bevy_core_pipeline`, `bevy_extract`, `bevy_render`, `dlss_wgpu`, `wgpu-ffx`, and `wgpu-hal` in your workspace.
+Use your workspace root manifest or explicit Cargo configuration to patch `avian3d`, `bevy_anti_alias`, `bevy_core_pipeline`, `bevy_extract`, `bevy_render`, `dlss_wgpu`, `wgpu-ffx` and `wgpu-hal`.
 
-When working on the SDK and a sibling `feathrise_patches` checkout, run the following in `feathrise_runtime/` to use local patches and a separate lockfile. The repository's root `Cargo.lock` stays unchanged.
+With `feathrise_patches` next to the SDK, run these commands in `feathrise_runtime/`. The separate lockfile keeps the root `Cargo.lock` intact.
 
 ```powershell
-$localCargo = @('--config', '../feathrise_patches/.cargo/config.toml', '--config', "resolver.lockfile-path='.local/sdk/Cargo.lock'")
+$patch = (Resolve-Path -LiteralPath '../feathrise_patches/.cargo/config.toml').Path
+$lock = Join-Path $PWD '.local/sdk/Cargo.lock'
+if (-not (Test-Path -LiteralPath $lock)) {
+    New-Item -ItemType Directory -Path '.local/sdk' -Force | Out-Null
+    Copy-Item -LiteralPath 'Cargo.lock' -Destination $lock
+}
+$localCargo = @('--config', $patch, '--config', "resolver.lockfile-path='$lock'")
 cargo @localCargo fetch
 cargo @localCargo check --locked -p feathrise_runtime
 ```
 
-When also developing the editor, configure `.cargo/local-dev.toml` in `feathrise/` to use the sibling `feathrise_runtime/` and `feathrise_patches/` trees. [Local SDK development](docs/crates-io.md#本地修改) · [Editor configuration](https://github.com/feathrise/feathrise#本地源码联调)
+For editor development, point `feathrise/.cargo/local-dev.toml` at both sibling checkouts. [Local SDK development](docs/crates-io.md#本地修改) · [Editor setup](https://github.com/feathrise/feathrise#本地源码联调)
 
 ### Optional Graphics Components
 
-For FSR Frame Generation, set `FEATHRISE_FSR3_PACKAGE` to an existing local ZIP. The build verifies and extracts it, then links the patched DLL and static bridge library. This path works without the AMD or Vulkan SDKs, CMake, or compiling C++ for FSR. If you lack a prebuilt native package, use the scripts in the public package to build it from source with the required SDKs and native build tools. The machine running it needs a suitable Vulkan graphics driver and the Microsoft Visual C++ 2015–2022 x64 Redistributable. FSR remains experimental. Full GPU and visual validation goes beyond compilation checks. Optional DLSS builds require the DLSS SDK, LLVM/Clang, Vulkan, and MSVC, with Streamline also required for frame generation. [FSR Package Setup](crates/feathrise_fsr3_frame_generation/prebuilt/README.md) · [DLSS Build Requirements](crates/feathrise_frame_generation/README.md)
+- **[FSR Frame Generation](crates/feathrise_fsr3_frame_generation/prebuilt/README.md)** (experimental). Set `FEATHRISE_FSR3_PACKAGE` to a local ZIP. The build verifies, extracts and links the patched DLL and static bridge without the AMD or Vulkan SDKs, CMake or C++ compilation. The bundled scripts can also build from source with the SDKs and native tools. Runtime requires a compatible Vulkan driver and Microsoft Visual C++ 2015–2022 x64 Redistributable. Test GPU output separately.
+- **[DLSS](crates/feathrise_frame_generation/README.md)** requires the DLSS SDK, LLVM/Clang, Vulkan and MSVC. Frame generation also requires Streamline.
 
 ## Package and Workspace Integration Tests
 
-Each package tests its own files. Cross-crate shader tests live in `tests/workspace`. From the SDK root, run the following in the same PowerShell session as the [local setup](#using-local-sources).
+Each package tests its own files. Run the cross-crate shader tests in `tests/workspace` from the SDK root in the [local setup](#using-local-sources) PowerShell session.
 
 ```powershell
 cargo @localCargo test --locked -p feathrise_sdk_workspace_tests --lib
 ```
 
-This command runs GPU-free shader integration tests by default. Specialized tests that use a real GPU are marked as ignored and can be run explicitly. The SDK authoring viewport tests write screenshots to `target/validation/author-view-window-msaa/` by default. Set `FEATHRISE_AUTHOR_VIEW_GPU_DIR` to override that path. [Workspace Integration Tests](tests/workspace/README.md)
+[Integration tests](tests/workspace/README.md) run without a GPU by default. Run ignored GPU tests explicitly. Authoring viewport screenshots go to `target/validation/author-view-window-msaa/` unless you set `FEATHRISE_AUTHOR_VIEW_GPU_DIR`.
 
 ## Repository Layout
 
@@ -196,9 +228,13 @@ feathrise_runtime/
     native_plugin/             Editor native plugin example
   crates/
     feathrise_scene_core/      Scene state, views, input, and instance residency
-    feathrise_scene_content/   Scene formats, GLB placements, and asset definitions
+    feathrise_scene_content/   Asset loading, hot reload, and re-exports of the next three crates
+    feathrise_scene_data/      Scene formats and asset definitions
+    feathrise_scene_glb/       GLB placement and authored mesh I/O
+    feathrise_scene_save/      Scene save transactions and sparse height data
     feathrise_character/       Animation controllers, retargeting, clothing, and sockets
-    feathrise_scene/           Instances, subscenes, collision, LOD, and hot reload
+    feathrise_scene/           Setup for scenes, character controllers, and mesh builders
+    feathrise_scene_world/     Instances, subscenes, collision, LOD, and hot reload
     feathrise_project_rules/   Variables, location events, and triggers
     feathrise_cinematic/       Timelines, playback, and frame capture contracts
     feathrise_editor_protocol/ Communication between project and editor
@@ -207,13 +243,13 @@ feathrise_runtime/
       build.rs                Cargo build entry point
       scripts/                Helpers for explicit source rebuilds
       prebuilt/               Native package lock and usage instructions
-  docs/                       Minimal usage examples and CI documentation
+  docs/                       Quick start, technical guides, CI, and publishing
   THIRD_PARTY_NOTICES.md       Third-party license information for the source
 ```
 
 ## Upgrade Compatibility
 
-Projects upgrading from removed APIs such as `PlayerInitData`, `controls`, or `player` must migrate their source and dependencies. Projects that used `player_start.player_start.json` must now implement character creation in their own plugins. Pinned native packages retain the C ABI, filenames, and identity protocol documented for each package.
+Migrate source and dependencies that use the removed `PlayerInitData`, `controls` or `player` APIs. Project plugins now create characters previously defined in `player_start.player_start.json`. Pinned native packages retain their documented C ABI, filenames and identity protocol.
 
 ## License
 
