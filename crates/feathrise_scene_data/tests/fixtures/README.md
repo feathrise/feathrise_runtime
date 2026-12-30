@@ -1,9 +1,7 @@
 # 公共内容测试夹具
 
-这些文件是独立合成的测试输入。
+`vegetation_presets.json` 包含七个稳定 ID，分别对应四种 Blade 和三种 Mesh，每种各有四档。默认工程目录为空。
 
-`vegetation_presets.json`保留测试使用的七个稳定技术ID，声明四种四档Blade和三种四档Mesh。默认工程目录为空。`gltf/fixture_vegetation.gltf`只有内嵌152字节数据的四面体和中性材质，供正式GLTF加载、异步失败恢复、近场碰撞和目录换代回归使用。
-
-此处的合成几何与目录用于验证公共协议和执行链。
+`gltf/fixture_vegetation.gltf` 是带中性材质的合成四面体，内嵌 152 字节数据，用于测试 glTF 加载、异步失败恢复、近场碰撞和目录换代。
 
 夹具通过 `#Material0/std` 加载 Bevy 生成的 `StandardMaterial`。`#Material0` 指向原始 glTF 材质描述。场景回归使用真实的 `PbrPlugin` 进行转换，并核对生成材质的颜色和粗糙度。

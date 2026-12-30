@@ -1,14 +1,10 @@
 # crates.io 接入与本地开发
 
-自有源码及各子包采用 MIT OR Apache-2.0，第三方组件保留原许可。
-
 场景工程使用[配套源码与补丁](quickstart.md)。当前 Cargo 包版本为 `0.2.0`，配套 Bevy 0.20.1 和 wgpu 30.0.1。下文的 crates.io 配方仅供历史工程使用。
 
 SDK 工作区有 41 个成员。根包和 37 个子库可发布。集成测试包和两个最小工程设有 `publish = false`，原生插件示例使用独立工作区。字体总包与三个分片单独发布。
 
-- 根包的 `project` 负责工程启动，`app` 负责运行装配。`feathrise_scene_core` 提供 `constants`、`view`、`state`、`input` 和 `residency`。场景数据、GLB 读写与保存事务的分工见[目录](../README.md#目录)。
-- `feathrise_project_rules` 提供工程变量和触发规则。编辑器和帧生成包共用无依赖的 `feathrise_runtime_manifest` 识别原生运行库。
-- 作者插件通过路径依赖 `feathrise_plugin_api`，按需添加运行库和补丁。作者工具与进程通信协议各自独立。[插件开发](native-plugins.md)
+[SDK 目录与模块职责](../README.md#目录) · [作者插件开发](native-plugins.md) · [源码与第三方许可](../THIRD_PARTY_NOTICES.md)
 
 ## 发布前检查
 

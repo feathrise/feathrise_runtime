@@ -2,23 +2,23 @@
 
 **简体中文** · [English](README.en.md)
 
-**Feathrise 编辑器与 Rust 工程共用的 Bevy 运行时 SDK。** 负责场景、地形、植被、水域和模型加载，以及渲染、碰撞、触发规则与剧情演出。工程插件提供角色控制、玩法、界面和存档策略。
+**在你的 Bevy 工程里直接运行 [Feathrise 编辑器](https://github.com/feathrise/feathrise) 保存的场景。** 编辑器和 Rust 工程共用这套运行时 SDK。它加载地形、植被、水域和模型，处理渲染、碰撞、触发规则与剧情演出。角色控制、玩法、界面和存档由你用 Bevy 插件实现。
 
-[运行示例](#使用与入口) · [接入工程](#接入自己的工程) · [触发一段演出](#用按键触发一段演出) · [场景格式](#场景工程格式) · [Cargo 特性](#功能特性) · [构建要求](#构建与运行前提)
+[运行示例](#使用与入口) · [接入工程](#接入自己的工程) · [自定义宝箱](#给场景对象添加工程组件) · [触发演出](#用按键触发一段演出) · [场景格式](#场景工程格式) · [Cargo 特性](#功能特性) · [构建要求](#构建与运行前提)
 
 官网的 [SDK 接入指南](https://feathrise.github.io/api/0.4.0/) 和 [Rust API 速查](https://feathrise.github.io/api/0.4.0/reference.html) 对应标签 `0.4.0`，接口可能与当前源码不同。
 
 ## 使用与入口
 
-- **SDK 标签 `0.4.0`**　进入任一示例目录，运行 `cargo run --locked`。
-- **本地联调**　在 SDK 根目录完成[本地配置](#使用本地源码)，再进入示例目录运行 `cargo @localCargo run --locked`。
-
-两个示例共用[演示插件](examples/support/mod.rs)，显示地面和旋转方块。空格暂停或继续旋转，`Esc` 退出。[快速开始与截图](docs/quickstart.md)
-
 | 示例 | 适合的工程 | 接入顺序 |
 | --- | --- | --- |
 | [`examples/minimal_project`](examples/minimal_project/src/main.rs) | 新建工程或由编辑器管理试玩 | 调用 `feathrise_runtime::run(project, game)`。SDK 创建 Bevy 应用，处理启动参数和预览窗口。 |
 | [`examples/minimal_project_plugin`](examples/minimal_project_plugin/src/main.rs) | 已有 Bevy `App`，需自配窗口、渲染或任务池 | 安装 `AssetPlugin` 前调用一次 `prepare_project`，将返回值传给 `DefaultPlugins.set(assets)`，再添加 `ProjectRuntimePlugin` 和工程插件。 |
+
+- **SDK 标签 `0.4.0`**　进入任一示例目录，运行 `cargo run --locked`。
+- **本地联调**　在 SDK 根目录完成[本地配置](#使用本地源码)，再进入示例目录运行 `cargo @localCargo run --locked`。
+
+运行后，你会看到一个方块在地面上方旋转。按空格暂停或继续，按 `Esc` 退出。[演示插件](examples/support/mod.rs) · [快速开始与截图](docs/quickstart.md)
 
 ### 接入自己的工程
 
@@ -29,6 +29,45 @@
 - **画面与设置**　工程读写 `RenderSettings`、`SceneDisplaySettings` 和 `EnvironmentPreviewSettings`，可接入公共 FPS 面板与 LOD 统计。
 
 编辑器工具可单独依赖 `feathrise_plugin_api`，无需 Bevy 或编辑器源码。[插件开发](docs/native-plugins.md) · [计数器示例](examples/native_plugin/README.md)
+
+### 给场景对象添加工程组件
+
+在 Rust 里注册一次 [`TreasureChest`](examples/support/treasure_chest.rs)，场景作者就能把同一个宝箱模型摆两次，一个放 5 枚金币，另一个放 20 枚。
+
+引入 `feathrise_runtime::EditorComponentAppExt`，在工程插件的 `build` 中调用 `app.register_editor_component_as::<TreasureChest>("example.TreasureChest")`。用 `run` 连接「工程 3D」后，选中宝箱，在属性栏「自定义组件」中添加组件、编辑并保存。运行时通过 Bevy 查询读取各自的值。[注册与字段类型](docs/editor-components.md)
+
+### 用按键触发一段演出
+
+要按 `C` 播放 `minimal_project` 的 3 秒[工作室镜头](examples/minimal_project/assets/cinematics/studio.cinematic.json)，将以下配置写入 `examples/minimal_project/assets/project_rules.json`。已有规则时，只向 `rules` 数组追加新条目。
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "play_studio",
+      "when": { "event": "demo.camera", "target": "studio" },
+      "actions": [{ "request": "cinematic.play", "target": "minimal.studio" }]
+    }
+  ]
+}
+```
+
+在 [`examples/support/mod.rs`](examples/support/mod.rs) 中加入下列系统。文件已导入 `bevy::prelude::*`。在 `MinimalProjectPlugin::build` 中用 `app.add_systems(Update, play_studio.in_set(ProjectGameplay));` 注册它。
+
+```rust
+use feathrise_runtime::{project::embedded::ProjectGameplay, project_rules::ProjectVariables};
+
+fn play_studio(keys: Res<ButtonInput<KeyCode>>, vars: Res<ProjectVariables>) {
+    if keys.just_pressed(KeyCode::KeyC) {
+        vars.event("demo.camera", "studio");
+    }
+}
+```
+
+重启 `minimal_project` 并按 `C`。规则匹配工程发出的事件和目标后，SDK 通过主相机播放演出。要在进入地点时播放，将触发条件改为 `location.entered` 和地点 ID。场景可覆盖工程变量和规则，用 `cinematic.finished` 衔接下一段。任务、背包和 Yarn 对白由工程接入。
+
+[工程变量与触发规则](docs/project-rules.md) · [镜头、角色、物件与对白](docs/cinematics.md)
 
 ### 启动模式与自定义场景加载
 
@@ -41,10 +80,6 @@
 1. 切换地图或重新开局时创建新请求。新局需丢弃驻留世界时调用 `with_fresh_world()`。仅改显示名称时复用原请求。
 2. 在 `Update` 的 [`SceneLoadingSet::Prepare`](src/app/scene_loading/mod.rs) 中，用 `CriticalSceneAssets::for_transition` 为当前请求绑定清单，空清单也要绑定。每帧先调用 `SceneLoadingPrerequisites::block_application`，就绪后调用 `allow_transition`。
 3. 在 `Last` 中以 `scene_loading_complete` 为条件，在 `SceneLoadingSet::Finish` 前关闭加载界面。
-
-### 给场景对象添加工程组件
-
-引入 `feathrise_runtime::EditorComponentAppExt`，在工程插件的 `build` 中调用 `app.register_editor_component_as::<TreasureChest>("example.TreasureChest")`。用 `run` 连接「工程 3D」后，选中摆放，在属性栏「自定义组件」中添加、编辑并保存。每个摆放独立存值，运行时通过 Bevy 查询读取。[宝箱示例](examples/support/treasure_chest.rs) · [注册与字段类型](docs/editor-components.md)
 
 ### 独立使用角色动画
 
@@ -95,39 +130,6 @@ fn install(app: &mut App) {
 
 在 `PostUpdate` 的 `AuthorRuntimePreviewCapture` 前采样最终挂点或轨迹，回传帧携带采样时的 `timeline_sequence`。重新提交或清空预览会移除旧时钟。独立播放用 `preview_revision: None`，旧 JSON 可省略此字段。
 
-### 用按键触发一段演出
-
-要按 `C` 播放 `minimal_project` 的 3 秒[工作室镜头](examples/minimal_project/assets/cinematics/studio.cinematic.json)，将以下配置写入 `examples/minimal_project/assets/project_rules.json`。已有规则时，只向 `rules` 数组追加新条目。
-
-```json
-{
-  "version": 1,
-  "rules": [
-    {
-      "id": "play_studio",
-      "when": { "event": "demo.camera", "target": "studio" },
-      "actions": [{ "request": "cinematic.play", "target": "minimal.studio" }]
-    }
-  ]
-}
-```
-
-在 [`examples/support/mod.rs`](examples/support/mod.rs) 中加入下列系统。文件已导入 `bevy::prelude::*`。在 `MinimalProjectPlugin::build` 中用 `app.add_systems(Update, play_studio.in_set(ProjectGameplay));` 注册它。
-
-```rust
-use feathrise_runtime::{project::embedded::ProjectGameplay, project_rules::ProjectVariables};
-
-fn play_studio(keys: Res<ButtonInput<KeyCode>>, vars: Res<ProjectVariables>) {
-    if keys.just_pressed(KeyCode::KeyC) {
-        vars.event("demo.camera", "studio");
-    }
-}
-```
-
-重启 `minimal_project` 并按 `C`。规则匹配工程发出的事件和目标后，SDK 通过主相机播放演出。要在进入地点时播放，将触发条件改为 `location.entered` 和地点 ID。场景可覆盖工程变量和规则，用 `cinematic.finished` 衔接下一段。任务、背包和 Yarn 对白由工程接入。
-
-[工程变量与触发规则](docs/project-rules.md) · [镜头、角色、物件与对白](docs/cinematics.md)
-
 ## 场景工程格式
 
 | 文件 | 运行时如何使用 |
@@ -154,22 +156,20 @@ fn play_studio(keys: Res<ButtonInput<KeyCode>>, vars: Res<ProjectVariables>) {
 | `asset_pak` | 读取编辑器导出的 PAK 基础包及增量资产快照 |
 | `embedded_assets` | 通过 `bevy_embedded_assets` 将本次导出资产编入程序，同时启用 `asset_pak` |
 | `dlss`、`dlss_frame_generation`、`rtx_rendering` | DLSS、Vulkan 与光追集成组合，[构建前提](crates/feathrise_frame_generation/README.md)分别覆盖 NGX 与 Streamline |
-| `fsr`、`fsr3_upscaling`、`fsr3_frame_generation` | FSR 超分和帧生成组合。帧生成需显式提供原生 ZIP，或用包内脚本显式源码准备 |
+| `fsr`、`fsr3_upscaling`、`fsr3_frame_generation` | FSR 超分和帧生成。帧生成需[提供原生 ZIP 或从源码构建](#可选的图形组件) |
 | `function_hotpatch` | 接入 DX 的函数体热更新。支持兼容 Debug 工程在编辑态更新已登记的无参纯数值函数 |
 | `dynamic_linking` | 启用 Bevy 开发动态链接 |
 | `test_panel` | 为工程调试面板引入光追相关依赖，具体界面由工程提供 |
 | `physics_debug`、`initial_items` | 兼容旧特性名 |
-| `validation` | 启用工程验收及报告 |
-
-启用 `feathrise_runtime/validation` 可生成验收报告。工程启动模块 `project` 与运行装配模块 `app` 共用此开关。
+| `validation` | 启用工程验收与报告，`project` 和 `app` 共用此开关 |
 
 导出时，编辑器按需启用 `feathrise_runtime/asset_pak` 或 `feathrise_runtime/embedded_assets`。两者都在 Bevy 启动前校验快照，解包到系统临时目录，再从文件加载。首次启动需预留可写缓存和完整快照的空间。外置资产无需额外特性。固定旧 Git 修订的工程须同时更新 SDK 提交和工程锁文件。
 
-`default_font` 通过 crates.io 的 `feathrise_font` 在编译时拼回原始字体、校验 SHA-256 并嵌入程序，运行时无需源码目录。字体包与运行库均附 OFL 原文。`DefaultFontPlugin` 在 `DefaultPlugins` 后安装，只替换 Bevy 自带字体，保留工程默认字体和控件指定字体。自带字体的工程可设 `default-features = false`，再按需开启 `raytracing` 等特性。
+`DefaultFontPlugin` 在 `DefaultPlugins` 后安装，只替换 Bevy 内置字体。工程默认字体和控件指定字体优先。自带字体的工程可设 `default-features = false`，再按需开启 `raytracing` 等特性。`feathrise_font` 在编译时组装字体、校验 SHA-256 并嵌入程序。字体包和 SDK 均附 OFL 原文。
 
 ## 构建与运行前提
 
-当前源码使用 Bevy 0.20.1、wgpu 30.0.1 和 Rust 1.97.1 或更新版本，Windows 使用 MSVC。`Cargo.toml` 中的包版本为 `0.2.0`，选用 SDK 时请核对源码修订与配套补丁。[已发布版本接入](docs/crates-io.md) · [Windows CI](docs/ci.md)
+当前源码使用 Bevy 0.20.1、wgpu 30.0.1 和 Rust 1.97.1 或更新版本，Windows 使用 MSVC。`Cargo.toml` 中的包版本为 `0.2.0`，选用 SDK 时请核对源码修订与配套补丁。[旧工程的 crates.io 配置](docs/crates-io.md#外部工程) · [Windows CI](docs/ci.md)
 
 ### 使用本地源码
 
@@ -196,56 +196,35 @@ cargo @localCargo fetch
 cargo @localCargo check --locked -p feathrise_runtime
 ```
 
-联调编辑器时，让 `feathrise/.cargo/local-dev.toml` 指向同级 SDK 和补丁。[本地修改](docs/crates-io.md#本地修改) · [编辑器联调](https://github.com/feathrise/feathrise#本地源码联调)
+[联调编辑器](https://github.com/feathrise/feathrise#本地源码联调)时，让 `feathrise/.cargo/local-dev.toml` 指向同级 SDK 和补丁。
 
 ### 可选的图形组件
 
-- **[FSR 帧生成](crates/feathrise_fsr3_frame_generation/prebuilt/README.md)**（实验性）　将 `FEATHRISE_FSR3_PACKAGE` 指向本地 ZIP，构建时校验、解包并链接修订 DLL 和桥接静态库，无需 AMD/Vulkan SDK、CMake 或 C++ 编译。也可用包内脚本配合厂商 SDK 和原生工具链从源码构建。运行需兼容的 Vulkan 驱动和 Microsoft Visual C++ 2015–2022 x64 运行库。GPU 运行与画面需单独验证。
+- **[FSR 帧生成](crates/feathrise_fsr3_frame_generation/prebuilt/README.md)**（实验性）　将 `FEATHRISE_FSR3_PACKAGE` 设为原生 ZIP 的绝对路径。构建时会校验并链接预编译库，无需 AMD 或 Vulkan SDK、CMake，也不用另行编译 C++。也可用包内脚本配合厂商 SDK 和原生工具链从源码构建。运行需兼容的 Vulkan 驱动和 Microsoft Visual C++ 2015–2022 x64 运行库。
 - **[DLSS](crates/feathrise_frame_generation/README.md)**　需要 DLSS SDK、LLVM／Clang、Vulkan 和 MSVC，帧生成另需 Streamline。
 
 ## 单包与仓库集成测试
 
-各包测试只读取包内文件。完成[本地配置](#使用本地源码)后，在同一 PowerShell 会话中从 SDK 根目录运行 `tests/workspace` 的跨包着色器测试。
+在 SDK 根目录完成[本地配置](#使用本地源码)后，在同一 PowerShell 会话中运行[跨包着色器测试](tests/workspace/README.md)。默认测试无需 GPU，真实 GPU 专项单独运行。
 
 ```powershell
 cargo @localCargo test --locked -p feathrise_sdk_workspace_tests --lib
 ```
 
-[集成测试](tests/workspace/README.md)默认无需 GPU，真实 GPU 专项单独运行。作者视图截图默认保存到 `target/validation/author-view-window-msaa/`，可用 `FEATHRISE_AUTHOR_VIEW_GPU_DIR` 覆盖。
+[作者视图 GPU 测试](crates/feathrise_scene_world/src/author_view/gpu_tests.rs)的截图默认保存到 `target/validation/author-view-window-msaa/`，可用 `FEATHRISE_AUTHOR_VIEW_GPU_DIR` 覆盖。
 
 ## 目录
 
-```text
-feathrise_runtime/
-  Cargo.toml、Cargo.lock       工作区与统一入口
-  src/                        公共 API、工程启动与运行装配
-    project/                  工程上下文、启动、预览和编辑器通信
-    app/                      公共场景装配、字体和呈现保护
-  examples/
-    minimal_project/           通过 run 启动的工程
-    minimal_project_plugin/    自建 App 并加入运行时插件的工程
-    support/                   共用演示代码与发布包验收素材
-    native_plugin/             编辑器原生插件示例
-  crates/
-    feathrise_scene_core/      场景状态、视图、输入与实例驻留
-    feathrise_scene_content/   场景资产加载、热更新与下列三个子库的统一入口
-    feathrise_scene_data/      场景文件格式与资源定义
-    feathrise_scene_glb/       GLB 摆放与作者网格读写
-    feathrise_scene_save/      场景保存事务与稀疏高度保存
-    feathrise_character/       动画控制器、重定向、服装与骨骼挂点
-    feathrise_scene/           场景、角色控制器与网格生成器的装配入口
-    feathrise_scene_world/     实例加载、子场景、碰撞、LOD 与热更新
-    feathrise_project_rules/   工程变量、地点事件与触发规则
-    feathrise_cinematic/       演出时间轴、播放与定帧摄影协议
-    feathrise_editor_protocol/ 工程预览与编辑器进程通信
-    feathrise_plugin_api/      原生作者插件接口
-    feathrise_fsr3_frame_generation/
-      build.rs                Cargo 构建入口
-      scripts/                显式源码重建辅助脚本
-      prebuilt/               原生包锁与消费说明
-  docs/                       快速开始、专题参考、CI 与发布说明
-  THIRD_PARTY_NOTICES.md       随源码使用的第三方许可入口
-```
+| 功能 | 源码与文档 |
+| --- | --- |
+| 工程 | [工作区](Cargo.toml) · [锁文件](Cargo.lock) · [公共 API](src/lib.rs) · [启动、预览与编辑器通信](src/project/) · [场景装配、字体与呈现保护](src/app/) |
+| 示例 | [`run`](examples/minimal_project/) · [自建 `App`](examples/minimal_project_plugin/) · [共用代码与测试素材](examples/support/) · [原生插件](examples/native_plugin/) |
+| 场景运行 | [状态、视图、输入与实例驻留](crates/feathrise_scene_core/) · [场景、角色与网格装配](crates/feathrise_scene/) · [子场景、实例、碰撞、LOD 与热更新](crates/feathrise_scene_world/) |
+| 场景文件 | [资产加载与热更新入口](crates/feathrise_scene_content/) · [格式与资源定义](crates/feathrise_scene_data/) · [GLB 摆放与网格读写](crates/feathrise_scene_glb/) · [保存事务与稀疏高度](crates/feathrise_scene_save/) |
+| 角色与演出 | [动画控制器、重定向、服装与挂点](crates/feathrise_character/) · [变量、地点与触发规则](crates/feathrise_project_rules/) · [时间轴、播放与定帧摄影](crates/feathrise_cinematic/) |
+| 编辑器接入 | [工程预览与进程通信](crates/feathrise_editor_protocol/) · [作者插件接口](crates/feathrise_plugin_api/) · [原生运行库清单](crates/feathrise_runtime_manifest/) |
+| FSR 帧生成 | [构建入口](crates/feathrise_fsr3_frame_generation/build.rs) · [源码重建脚本](crates/feathrise_fsr3_frame_generation/scripts/) · [原生包锁与用法](crates/feathrise_fsr3_frame_generation/prebuilt/) |
+| 开发文档 | [快速开始](docs/quickstart.md) · [专题参考](docs/) · [Windows CI](docs/ci.md) · [发布](docs/crates-io.md) |
 
 ## 升级兼容
 
@@ -253,4 +232,4 @@ feathrise_runtime/
 
 ## 许可
 
-自有源码采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)，由使用者任选其一。第三方组件继续遵循 [各自原许可](THIRD_PARTY_NOTICES.md)。
+自有源码采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。[第三方与资源说明](THIRD_PARTY_NOTICES.md)

@@ -54,9 +54,7 @@ cargo run --locked -- --capture "$env:TEMP/feathrise-minimal.png"
 
 ## 在自己的工程使用
 
-编辑器新建工程时生成依赖、补丁配置、空资产目录和工程描述。源码版继承 `.cargo/local-dev.toml` 中启用的本地路径，否则使用 `templates/empty` 的来源和锁文件。单文件版使用内嵌模板和锁文件。
-
-编辑器源码根目录或 EXE 旁的 [`sdk-source.toml`](https://feathrise.github.io/docs/next/config.html#sdk-来源) 只覆盖新工程来源。已有工程沿用自己的 `Cargo.toml` 和锁文件，只编译 SDK 和工程代码。
+编辑器新建工程时会生成依赖、补丁配置、空资产目录和工程描述。[`sdk-source.toml`](https://feathrise.github.io/docs/next/config.html#sdk-来源) 只影响以后新建的工程。已有工程沿用自己的 `Cargo.toml` 和锁文件。
 
 手动接入 Bevy 0.20.1 时，在工程的 `Cargo.toml` 添加路径依赖，加载[同级补丁配置](crates-io.md#本地修改)。
 
@@ -118,7 +116,7 @@ match app.run() {
 
 运行时复用已有的 Avian 物理和 Hanabi 粒子插件，缺少时安装默认组合。自定义物理组合用于场景热重载时，保持 `ColliderCachePlugin` 禁用，避免重载后沿用旧碰撞形状。自建宿主管理主窗口呈现模式。编辑器预览仍用 `run(project, plugin)` 处理启动参数和窗口交接。
 
-#### 直接接入地形子库
+## 直接接入地形子库
 
 使用当前源码的 `GameScenePlugin` 会装配地形规划、分页和体积流送。只需在工具里检查保存配置时，可直接调用 `feathrise_scene::validate_layered_collision_settings`，无需创建 Bevy 应用。原来从 `feathrise_scene_world` 导入该函数的代码请改用上述入口，或直接使用 [`feathrise_scene_terrain::layered::validate_layered_collision_settings`](../crates/feathrise_scene_terrain/src/layered/planning.rs)。完整规划可能随地形规模增长，请在保存任务中执行。
 
@@ -130,7 +128,7 @@ match app.run() {
 | `HeightPageJobs` | `pages::HEIGHT_PAGE_JOBS` | `authored`、`refresh`、`needs_pages` |
 | `VolumeJobs` | `volume::VOLUME_JOBS` | `focus`、`demand` |
 
-#### 独立接入角色动画
+## 独立接入角色动画
 
 独立角色预览只需 `feathrise_character`，无需 `ProjectRuntimePlugin` 或地图插件。沿用上文补丁配置，在工具的 `Cargo.toml` 中声明依赖。
 
@@ -180,13 +178,13 @@ wearables::WearablesPlugin::install(&mut app); // 需要换装时安装。
 
 控制器准备外部 GLB 动作时会读取目标文件保存的人形映射。自建动画图也可使用 `feathrise_character::animation_retarget`。原先调用 `detect_anim_root_name` 和 `retarget_clip` 的工程改用 `adapt_clip(clip, source, target, rig.targets(), false)`。从来源 GLB 的场景资产调用 `Skeleton::from_asset` 取得 `source`。用 `character_animation::ControllerRig::try_capture` 捕获当前播放器，从 `rig.skeleton()` 取得目标静置快照 `target`，由 `rig.targets()` 提供实际路径和 `AnimationTargetId`。同文件动作保留原变换。跨骨架适配只转移原地旋转，使用目标自身的骨长。找不到唯一目标或缺少必要部位时返回错误，调用方应保留上一份可用的图。
 
-##### 按手脚末端修正人形姿势
+### 按手脚末端修正人形姿势
 
 开发版的 `feathrise_scene_content::humanoid::retarget::contact` 提供模型空间的末端校正。调用方加载角色、武器和动作，建立 `Mapping` 后按各自模型的节点编号调用 `Limb::bind`。输入上臂、前臂、手腕或大腿、膝、踝的三个关节和可选挂点名。用 `Limb::mount` 取得当前末端矩阵。把当前帧局部变换、目标变换和关节限位函数传给 `Limb::solve`，读取返回的实际末端矩阵 `after`、残差 `residual`、骨长边界 `clamped` 和限位 `limited`。
 
 将武器 Scene0 的节点名和模型空间静置矩阵传给 `Grip::read`。主手求解后调用 `grip.off_hand(result.after)`，用返回的变换解副手。主握把 `Socket_Grip` 必须唯一。没有 `Socket_OffHand` 时返回 `Ok(None)`，可保留原副手姿势。若分阶段调用 `rig::Pose::solve`，在同一帧的 `Phase::Primary` 后修正手脚，再执行 `Phase::Secondary`，全部成功后才发布历史。接触接口自身不播放动作，也不安装运行时系统。
 
-##### 速度、方向和落脚同步
+### 速度、方向和落脚同步
 
 在控制器定义中为二维混合规则设置两个不同的浮点参数 ID。速度采样值非负，每档可用多个方向，零速最多一个待机点。角度相对角色朝向，正前方为 0°，向右为正，−22.5° 与 337.5° 等价。先让规则成员同时播放，例如用 `ControllerInputs::set_next` 指定主体状态，再用 `set_overlays` 传入其余成员的层与状态 ID。在绑定实体的 `ControllerInputs` 上按实际参数 ID 更新输入。
 
@@ -203,7 +201,7 @@ fn update_movement(inputs: &mut ControllerInputs, speed: f32, heading_degrees: f
 
 原有一维 JSON 仍使用 `parameter` 和 `thresholds`，可省略 `direction` 和 `sync`。`BlendSpace1D` 保留为 `BlendSpace` 的类型别名。原先仅写两个字段的 Rust 结构体字面量须补上 `..Default::default()` 或显式填写这两个可选字段。
 
-##### 复用姿势混合图
+### 复用姿势混合图
 
 混合图和规则都保存在同一份 `ControllerDefinition` 中。使用 `feathrise_character::character_animation` 下的类型。加载控制器后在 `ControllerAsset::definition()` 取得定义，用 `definition.blend_graph(rule)` 查询某条 `StateGroup` 绑定的输出图。若主体规则 ID 为 `ensemble`，在绑定实体的 `ControllerInputs` 上调用 `set_next("ensemble")` 点播。也可以让成员同时播放，按原有规则优先级匹配。读取 `ControllerStatus::active_mixing_rule_indices` 时在本次采用的定义里查 `groups`。
 
@@ -213,7 +211,7 @@ fn update_movement(inputs: &mut ControllerInputs, speed: f32, heading_degrees: f
 
 旧 JSON 可省略 `blend_graphs`，空图列表写回时省略。带图的文件需要支持该字段的 SDK。旧 Rust 代码构造 `ControllerDefinition` 时补 `blend_graphs: Vec::new()`，也可用 `..ControllerDefinition::empty()` 补齐缺省字段。手写 `BlendSampleStatus` 时须填写 `additive`，普通样本填 `false`。
 
-### 生成网格和检查蒙皮属性
+## 生成网格和检查蒙皮属性
 
 当前源码可用 `use feathrise_runtime::mesh;` 导入网格工具，无需注册场景插件。直接接入子包时，几何校验、面角展开和蒙皮检查只需 `feathrise_mesh_core`。需要生成 Bevy `Mesh` 时使用 `feathrise_mesh`，它也导出同一套基础接口。使用发行版时，请先确认所用版本提供相应模块或子包。处理 GLB 时，工程需自行加载文件，从 `Assets<Mesh>` 取得网格，并按需装配材质、骨架和场景实例。
 
