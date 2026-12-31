@@ -31,6 +31,12 @@ fn triangle_glb() -> Vec<u8> {
     bytes
 }
 
+const FROZEN_MODEL: &str = "feathrise/source-handoff-frozen/Tree #1.glb";
+
+fn frozen_path() -> bevy::asset::AssetPath<'static> {
+    bevy::asset::AssetPath::from_path(std::path::Path::new(FROZEN_MODEL)).with_source("embedded")
+}
+
 fn source_app() -> (App, Handle<WorldAsset>, Handle<WorldAsset>) {
     let mut app = candidate_app();
     app.add_plugins(GltfPlugin::default())
@@ -48,13 +54,14 @@ fn source_app() -> (App, Handle<WorldAsset>, Handle<WorldAsset>) {
     app.cleanup();
     let bytes = triangle_glb();
     let registry = app.world().resource::<EmbeddedAssetRegistry>();
-    for name in ["old", "frozen"] {
-        let path = std::path::PathBuf::from(format!("feathrise/source-handoff-{name}/model.glb"));
+    // 冻结来源同时含独立资产源和文件名内的 #，图元和材质标签都必须单独附加。
+    for path in ["feathrise/source-handoff-old/model.glb", FROZEN_MODEL] {
+        let path = std::path::PathBuf::from(path);
         registry.insert_asset(path.clone(), &path, bytes.clone());
     }
     let server = app.world().resource::<AssetServer>();
     let old: Handle<WorldAsset> = server.load("embedded://feathrise/source-handoff-old/model.glb#Scene0");
-    let frozen: Handle<WorldAsset> = server.load("embedded://feathrise/source-handoff-frozen/model.glb#Scene0");
+    let frozen: Handle<WorldAsset> = server.load(frozen_path().with_label("Scene0"));
     (app, old, frozen)
 }
 
@@ -140,7 +147,7 @@ fn frozen_source_switch_preserves_the_real_root_and_attached_runtime_state() {
     let (mut app, old, frozen) = source_app();
     let frozen_scene_id = frozen.id();
     let frozen_mesh: Handle<Mesh> = app.world().resource::<AssetServer>()
-        .load("embedded://feathrise/source-handoff-frozen/model.glb#Mesh0/Primitive0");
+        .load(frozen_path().with_label("Mesh0/Primitive0"));
     let target = ScenePlacementAssetTarget::Primitive {
         mesh: 0, primitive: 0, material: None, collision: false,
     };
@@ -191,8 +198,8 @@ fn full_mesh_switches_both_source_materials_and_can_return_to_the_original() {
     for (index, label) in ["DefaultMaterial/std", "Material0/std"].into_iter().enumerate() {
         let (visual, mesh, material) = &current.visuals[index];
         assert_eq!(*visual, original.visuals[index].0);
-        assert_eq!(*mesh, server.load::<Mesh>(format!("embedded://feathrise/source-handoff-frozen/model.glb#Mesh0/Primitive{index}")));
-        assert_eq!(*material, server.load::<StandardMaterial>(format!("embedded://feathrise/source-handoff-frozen/model.glb#{label}")));
+        assert_eq!(*mesh, server.load::<Mesh>(frozen_path().with_label(format!("Mesh0/Primitive{index}"))));
+        assert_eq!(*material, server.load::<StandardMaterial>(frozen_path().with_label(label)));
     }
 
     begin_source(&mut app, &old, full_mesh(), false);

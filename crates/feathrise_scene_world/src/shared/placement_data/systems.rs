@@ -70,7 +70,7 @@ fn placement_scene_source(server: &AssetServer, previews: Option<&SceneSourcePre
     record: &ScenePlacementRecord) -> Handle<bevy::world_serialization::WorldAsset> {
     if record.asset_target.is_builtin() { return Handle::default(); }
     previews.and_then(|previews| previews.source(scene, &record.asset_path)).cloned().unwrap_or_else(||
-        server.load(GltfAssetLabel::Scene(0).from_asset(record.asset_path.clone())))
+        server.load(GltfAssetLabel::Scene(0).from_asset(std::path::PathBuf::from(&record.asset_path))))
 }
 
 /// 为一次已经取得完整输入或确定失败的候选分配公开尝试修订。

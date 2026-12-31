@@ -1,6 +1,6 @@
 //! 场景正式实例和作者预览共用的有界直接网格构建器。
 
-use bevy::asset::{DependencyLoadState, LoadState, RecursiveDependencyLoadState};
+use bevy::asset::{AssetPath, DependencyLoadState, LoadState, RecursiveDependencyLoadState};
 use bevy::prelude::*;
 use feathrise_scene_content::{
     SceneMeshMaterials, ScenePlacementAssetTarget, ScenePlacementRecord, mesh::has_complete_skinning_attributes,
@@ -33,7 +33,7 @@ enum Source {
 #[derive(Component, Debug)]
 pub struct SceneDirectMeshBuilder {
     id: String,
-    path: String,
+    path: AssetPath<'static>,
     mesh: u32,
     source: Source,
     next: usize,
@@ -58,7 +58,7 @@ impl SceneDirectMeshBuilder {
                 (*mesh, Source::Mesh(materials.clone())),
             _ => return None,
         };
-        Some(Self { id: record.id.clone(), path: record.asset_path.clone(), mesh,
+        Some(Self { id: record.id.clone(), path: std::path::PathBuf::from(&record.asset_path).into(), mesh,
             source, next: 0, waiting: None, preview_visuals: default() })
     }
 
@@ -66,7 +66,7 @@ impl SceneDirectMeshBuilder {
     pub(super) fn for_scene_asset(record: &ScenePlacementRecord,
         scene: &Handle<bevy::world_serialization::WorldAsset>) -> Option<Self> {
         let mut builder = Self::for_record(record)?;
-        if let Some(path) = scene.path() { builder.path = path.without_label().to_string(); }
+        if let Some(path) = scene.path() { builder.path = path.without_label().clone_owned(); }
         Some(builder)
     }
 
@@ -90,6 +90,16 @@ impl SceneDirectMeshBuilder {
         Ok(progress)
     }
 
+    /// 副本换源不生成实体。每步返回是否完成和本次刚通过核对的网格，供调用方保活并监听至采用。
+    pub fn validate_next(&mut self, server: &AssetServer, meshes: &Assets<Mesh>) -> Result<(bool, Option<Handle<Mesh>>), String> {
+        let mut checked = None;
+        let progress = self.advance_with(server, meshes, |_, _, _, _, asset| {
+            checked = Some(asset.mesh);
+            Ok(())
+        })?;
+        Ok((progress == SceneDirectMeshAdvance::Finished, checked))
+    }
+
     /// 预览、新实例和原地换源共用同一套标签解析、依赖等待与蒙皮检查。
     pub(super) fn advance_with(
         &mut self, asset_server: &AssetServer, meshes: &Assets<Mesh>,
@@ -107,14 +117,14 @@ impl SceneDirectMeshBuilder {
         if self.next >= count { return Ok(SceneDirectMeshAdvance::Finished); }
         let requested = self.waiting.is_none();
         if requested {
-            let path = &self.path;
+            // 不把来源和标签拼回字符串。预览可能使用独立资产源，文件名也可以包含井号。
             let mesh = self.mesh;
             self.waiting = Some(PendingPlacementPrimitive {
-                mesh: asset_server.load(format!("{path}#Mesh{mesh}/Primitive{primitive}")),
-                material: asset_server.load(match material {
-                    Some(index) => format!("{path}#Material{index}/std"),
-                    None => format!("{path}#DefaultMaterial/std"),
-                }),
+                mesh: asset_server.load(self.path.clone().with_label(format!("Mesh{mesh}/Primitive{primitive}"))),
+                material: asset_server.load(self.path.clone().with_label(match material {
+                    Some(index) => format!("Material{index}/std"),
+                    None => "DefaultMaterial/std".to_owned(),
+                })),
             });
         }
         let asset = self.waiting.as_ref().expect("图元句柄已请求");
