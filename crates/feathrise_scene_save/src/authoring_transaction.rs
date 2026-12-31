@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use atomic::{atomic_replace, atomic_replace_checked};
 pub use feathrise_scene_data::authoring_transaction::{
-    PreparedWrite, TransactionFailure, encode_json_bytes,
+    FailurePhase, PreparedWrite, TransactionFailure, encode_json_bytes,
 };
 use staging::{StagedWrite, cleanup_stages, prepare_staged_targets, stage_one};
 
@@ -58,8 +58,7 @@ where
 {
     let transaction_id = SAVE_TRANSACTION_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tag = format!("{}-{transaction_id}", std::process::id()); // 进程号便于人工识别异常退出遗留物。
-    let mut staged =
-        prepare_staged_targets(&writes, &tag).map_err(TransactionFailure::before_publish)?; // 只计算内部路径，不创建任何文件。
+    let mut staged = prepare_staged_targets(&writes, &tag)?; // 只计算内部路径，不创建任何文件。
 
     for (index, write) in writes.into_iter().enumerate() {
         // 只借用预检时按同一词法键解析出的较早 stage，避免路径别名二次查找失配。
@@ -68,7 +67,8 @@ where
         let source = current.source.map(|i| earlier[i].stage.as_path());
         if let Err(error) = stage_one(write, current, source) {
             cleanup_stages(&staged); // 编码或staging失败时正式目标从未改变。
-            return Err(TransactionFailure::before_publish(error));
+            return Err(TransactionFailure::before_publish(error)
+                .at(FailurePhase::Stage, &staged[index].target, Vec::new()));
         }
     }
 
@@ -81,11 +81,14 @@ where
                 .collect(); // 回滚前冻结确实可能已被AssetServer读到的新正式路径。
             let rollback_errors = rollback_all(&mut staged);
             let rollback_complete = rollback_errors.is_empty(); // 混合磁盘版本绝不能进入“旧资源已恢复”交接门。
+            // rollback_all 仅在恢复成功时撤回 published。保留精确子集，不把部分回滚等同于整批失败。
+            let unrestored = staged.iter().filter(|item| item.published)
+                .map(|item| item.target.clone()).collect();
             return Err(TransactionFailure::after_rollback(
                 append_rollback_errors(error, rollback_errors),
                 rollback_targets,
                 rollback_complete,
-            ));
+            ).at(FailurePhase::Replace, &staged[index].target, unrestored));
         }
     }
 

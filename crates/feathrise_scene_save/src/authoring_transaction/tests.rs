@@ -59,6 +59,8 @@ fn later_dependency_fails_before_any_encoder_or_stage() {
         PreparedWrite::new(later, vec![1]),
     ];
     let error = commit_prepared_writes(writes).unwrap_err();
+    assert_eq!(error.phase(), Some(FailurePhase::Preflight));
+    assert_eq!(error.failed_target(), Some(dir.0.join("copy").as_path()));
     assert!(error.rollback_complete());
     assert!(error.rollback_targets().is_empty());
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
@@ -85,8 +87,51 @@ fn failed_third_replace_restores_old_file_and_removes_new_file() {
     }).unwrap_err();
     assert!(error.rollback_complete());
     assert_eq!(error.rollback_targets(), &[first.clone(), second.clone()]);
+    assert_eq!(error.phase(), Some(FailurePhase::Replace));
+    assert_eq!(error.failed_target(), Some(third.as_path()));
+    assert!(error.unrestored_targets().is_empty());
     assert_eq!(fs::read(first).unwrap(), b"before");
     assert!(!second.exists());
     assert_eq!(fs::read(third).unwrap(), b"preserved");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+}
+
+#[test]
+fn stage_failure_identifies_only_the_rejected_output() {
+    let dir = Fixture::new();
+    let first = dir.0.join("first");
+    let second = dir.0.join("second");
+    fs::write(&first, b"old").unwrap();
+    let error = commit_prepared_writes(vec![
+        PreparedWrite::new(first.clone(), vec![1]),
+        PreparedWrite::deferred(second.clone(), || Err("fixture".into())),
+        PreparedWrite::deferred(dir.0.join("third"), || panic!("后续生产器不应再运行")),
+    ]).unwrap_err();
+    assert_eq!(error.phase(), Some(FailurePhase::Stage));
+    assert_eq!(error.failed_target(), Some(second.as_path()));
+    assert!(error.rollback_targets().is_empty());
+    assert_eq!(fs::read(first).unwrap(), b"old");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[test]
+fn second_replace_failure_keeps_failed_target_out_of_the_restored_prefix() {
+    let dir = Fixture::new();
+    let first = dir.0.join("first");
+    let second = dir.0.join("second");
+    let third = dir.0.join("third");
+    fs::write(&first, b"old").unwrap();
+    fs::create_dir(&second).unwrap(); // 普通发布前检查拒绝目录，未使用校验钩子或错误文案。
+    let error = commit_prepared_writes(vec![
+        PreparedWrite::new(first.clone(), vec![1]),
+        PreparedWrite::new(second.clone(), vec![2]),
+        PreparedWrite::new(third.clone(), vec![3]),
+    ]).unwrap_err();
+    assert_eq!(error.phase(), Some(FailurePhase::Replace));
+    assert_eq!(error.failed_target(), Some(second.as_path()));
+    assert_eq!(error.rollback_targets(), std::slice::from_ref(&first));
+    assert!(error.unrestored_targets().is_empty());
+    assert_eq!(fs::read(first).unwrap(), b"old");
+    assert!(second.is_dir() && !third.exists());
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
 }

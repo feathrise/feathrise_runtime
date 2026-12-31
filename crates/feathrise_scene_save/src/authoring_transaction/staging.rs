@@ -9,7 +9,7 @@ use std::fs::{File, OpenOptions}; // 字节stage使用create_new，外部stage�
 use std::io::Write; // 完整写入与sync确保字节stage可作为提交完成值。
 use std::path::{Path, PathBuf}; // 目标、依赖和事务内部路径保持原生平台路径。
 
-use super::PreparedWrite;
+use super::{FailurePhase, PreparedWrite, TransactionFailure};
 use feathrise_scene_data::authoring_io::asset_path_collision_key;
 use feathrise_scene_data::authoring_transaction::write::{
     BytesProducer, PreparedProducer, StagedFileProducer, StreamProducer,
@@ -31,33 +31,35 @@ pub(super) struct StagedWrite {
 pub(super) fn prepare_staged_targets(
     writes: &[PreparedWrite<'_>],
     tag: &str,
-) -> Result<Vec<StagedWrite>, String> {
+) -> Result<Vec<StagedWrite>, TransactionFailure> {
     let mut targets = BTreeMap::new();
     let mut staged = Vec::with_capacity(writes.len());
     for (index, write) in writes.iter().enumerate() {
+        let invalid = |message| TransactionFailure::before_publish(message)
+            .at(FailurePhase::Preflight, &write.path, Vec::new());
         let target_key = asset_path_collision_key(&write.path); // 同批目标按跨平台词法身份去重。
         if targets.contains_key(&target_key) {
-            return Err(format!(
+            return Err(invalid(format!(
                 "场景保存批次包含重复目标：{}",
                 write.path.display()
-            )); // 重复正式路径不能靠写入顺序决定胜者。
+            ))); // 重复正式路径不能靠写入顺序决定胜者。
         }
         let Some(parent) = write.path.parent().filter(|_| write.path.file_name().is_some()) else {
-            return Err(format!(
+            return Err(invalid(format!(
                 "场景保存目标没有有效文件名或父目录：{}",
                 write.path.display()
-            )); // 内部stage必须能与正式目标同目录构造。
+            ))); // 内部stage必须能与正式目标同目录构造。
         };
         let file_name = write.path.file_name().and_then(|value| value.to_str()).ok_or_else(|| {
-            format!("场景保存文件名不是有效Unicode：{}", write.path.display())
+            invalid(format!("场景保存文件名不是有效Unicode：{}", write.path.display()))
         })?;
         let source = if let Some(path) = write.source_target() {
             let Some(&earlier) = targets.get(&asset_path_collision_key(path)) else {
-                return Err(format!(
+                return Err(invalid(format!(
                     "场景保存派生目标{}依赖的较早stage不存在：{}",
                     write.path.display(),
                     path.display()
-                ));
+                )));
             };
             Some(earlier)
         } else {
