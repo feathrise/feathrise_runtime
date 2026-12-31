@@ -11,7 +11,7 @@ mod mesh; // 共享边缘直光幕程序网格与顶点渐隐。
 mod resources; // 资源：PortalDestination
 mod systems; // 固定几何资产初始化，不安装玩家或角色会话系统。
 
-pub use components::{Portal, PortalLabel}; // 导出传送碰撞与标签锚点身份，供F12相机定向呈现。
+pub use components::{Portal, PortalAnchor, PortalLabel}; // 导出传送碰撞与标签锚点身份，供F12相机定向呈现。
 pub use constants::{PORTAL_EDGE_BEAM_HEIGHT, PORTAL_VISUAL_RADIUS}; // F12预览与正式实体共享几何规格。
 pub use helpers::{
     PortalSpawnSpec, PortalSpawnedEntities, portal_arrow_layout, portal_destination_label,

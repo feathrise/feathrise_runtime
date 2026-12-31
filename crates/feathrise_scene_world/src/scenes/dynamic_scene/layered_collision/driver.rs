@@ -257,6 +257,9 @@ pub(crate) fn drive_layered_collision(
                         feedback.detail = "碰撞候选位置落后，保留已有地面并追赶当前位置".into(); // 不冒充后台错误或已经采用。
                         return; // CPU槽已经归还，下一帧允许最新请求启动。
                     } // 内容身份校验仍在上层严格执行。
+                    // 首载由启动门发布。热更只在真实碰撞换版后重贴地，不把玩家移动造成的换页算成内容变更。
+                    let changed = runtime.ready_released && state.applied.as_ref()
+                        .is_some_and(|old| !old.same_input(&result.request));
                     if let Err(error) = adopt(
                         &mut commands,
                         &mut state,
@@ -266,15 +269,13 @@ pub(crate) fn drive_layered_collision(
                         cooked,
                     ) {
                         fail(&mut state, &mut feedback, &mut status, error);
-                    } else if let Some(topology) = topology.as_deref_mut() {
-                        topology.adopt(
-                            state
-                                .applied
-                                .as_ref()
-                                .expect("已完整采用碰撞")
-                                .holes
-                                .clone(),
-                        );
+                    } else {
+                        if changed {
+                            status.revision = status.revision.wrapping_add(1);
+                        }
+                        if let Some(topology) = topology.as_deref_mut() {
+                            topology.adopt(state.applied.as_ref().expect("已完整采用碰撞").holes.clone());
+                        }
                     }
                 } // 同步提交仅完整集合。
                 Completion::Layout(Err(error)) | Completion::Cooked(Err(error)) => {

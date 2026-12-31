@@ -17,6 +17,7 @@ fn a_terrain_object_can_support_its_scene_actor_but_not_another_scene_instance()
         .init_resource::<InstanceResourceTable<TerrainCollisionRegion>>()
         .add_systems(Update, snap_pending_entities_to_ground);
     app.finish();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(1.0 / 60.0)));
     let map = app.world_mut().spawn(Transform::IDENTITY).id();
     let other = app.world_mut().spawn(Transform::IDENTITY).id();
     let terrain = app.world_mut().spawn((Transform::from_xyz(0.,6.,0.), ChildOf(map),
@@ -24,13 +25,17 @@ fn a_terrain_object_can_support_its_scene_actor_but_not_another_scene_instance()
     app.world_mut().resource_mut::<InstanceResourceTable<TerrainCollisionRegion>>().values.insert(terrain, region(Vec2::ZERO,10.));
     app.world_mut().spawn((Transform::from_xyz(0.,-0.5,0.), ChildOf(terrain), RigidBody::Static,
         Collider::cuboid(10.,1.,10.), SceneInstanceOwner(terrain)));
+    // 上方的父图地板既不能遮住当前实例的合法地形，也不能替另一个实例填洞。
+    app.world_mut().spawn((Transform::from_xyz(0., 7.5, 0.), RigidBody::Static, Collider::cuboid(10., 1., 10.)));
+    app.world_mut().resource_mut::<InstanceResourceTable<TerrainCollisionRegion>>().values.insert(other, region(Vec2::ZERO, 10.));
     for _ in 0..4 { app.update(); }
     let own = app.world_mut().spawn((Transform::from_xyz(0.,9.,0.), GroundSnap::new(0.5), SceneInstanceOwner(map))).id();
-    let foreign = app.world_mut().spawn((Transform::from_xyz(1.,9.,0.), GroundSnap::new(0.5), SceneInstanceOwner(other))).id();
+    let foreign = app.world_mut().spawn((Transform::from_xyz(1.,9.,0.), GroundSnap::after_physics_step(0.5), SceneInstanceOwner(other))).id();
     for _ in 0..4 { app.update(); }
     assert!(!app.world().get::<GroundSnap>(own).unwrap().is_pending());
     assert!((app.world().get::<Transform>(own).unwrap().translation.y-6.5).abs()<0.001);
-    assert!(app.world().get::<GroundSnap>(foreign).unwrap().is_pending());
+    let missing = app.world().get::<GroundSnap>(foreign).unwrap();
+    assert!(missing.is_pending() && missing.miss_reported());
 }
 #[test]
 fn child_ground_support_is_independent_and_parented_objects_write_local_height() {

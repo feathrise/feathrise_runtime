@@ -3,26 +3,15 @@
 use feathrise_scene_core::residency::{InstanceRes, InstanceResMut}; // 每个子场景借用独立状态，父图保留原资源。
 use bevy::asset::{Asset, DependencyLoadState, LoadState, RecursiveDependencyLoadState}; // 只对当前传送闭包检查直接、依赖和递归失败。
 use bevy::prelude::*; // ECS查询、资产集合、颜色与日志。
+use feathrise_grounding::{GroundSnapFilter, GroundSnapSource};
 use feathrise_scene_content::{
     ActiveDynamicScene, SceneBoundariesAsset, SceneContentRegistry, SceneId, SceneManifestAsset,
-    ScenePortalRecord, ScenePortalsAsset,
+    ScenePortalRecord, ScenePortalsAsset, SceneTerrainBinding, TerrainObjectTransform,
 }; // 运行时只读取编辑器共享作者数据。
 use feathrise_scene_core::state::ScenePhase; // 静态场景清单绑定到当前正式场景枚举。
 
-use super::resources::{ScenePortalRuntimePhase, ScenePortalRuntimeState, ScenePortalRuntimeStatus};
-
-/// 一次完整解析后可直接生成的传送门计划。
-struct ResolvedPortal {
-    position: Vec3,
-    scale:Vec3,
-    target_scene: ScenePhase,
-    target_scene_id: String,
-    target_display_name: String,
-    target_spawn: Vec3,
-    label: String,
-    color: Color,
-    arrow_degrees: f32,
-}
+use super::resources::{ResolvedPortal, ScenePortalRuntimePhase, ScenePortalRuntimeState, ScenePortalRuntimeStatus};
+use std::collections::BTreeMap;
 
 #[derive(Component)]
 pub(crate) struct LocalPortalArrival(Vec3); // 自引用目标保留源局部坐标，跟随当前实例整体变换。
@@ -91,12 +80,17 @@ fn resolve_target_spawn(
     portal_assets: &Assets<ScenePortalsAsset>,
     author_preview: Option<&feathrise_scene_content::SceneAuthorPreview>,
 ) -> Result<(ScenePhase, String, Vec3), String> {
-    resolve_target_spawn_bound(record,registry,manifests,portal_assets,author_preview,&mut |_,_|Err("关联地形索引仍在加载".into()))
+    resolve_target_spawn_bound(record,registry,manifests,portal_assets,author_preview,&mut BTreeMap::new(),&mut |_,_|Err("关联地形索引仍在加载".into()))
 }
-fn resolve_target_spawn_bound(
-    record:&ScenePortalRecord,registry:&SceneContentRegistry,manifests:&Assets<SceneManifestAsset>,portal_assets:&Assets<ScenePortalsAsset>,
+
+/// 每份目标图只在本次解析中索引一次。空值表示该 ID 不唯一，不能任取第一条当作有效落点。
+type Targets<'a> = BTreeMap<AssetId<ScenePortalsAsset>, BTreeMap<&'a str, Option<&'a ScenePortalRecord>>>;
+
+fn resolve_target_spawn_bound<'a>(
+    record:&ScenePortalRecord,registry:&SceneContentRegistry,manifests:&Assets<SceneManifestAsset>,portal_assets:&'a Assets<ScenePortalsAsset>,
     author_preview:Option<&feathrise_scene_content::SceneAuthorPreview>,
-    resolve_binding:&mut impl FnMut(&SceneManifestAsset,&feathrise_scene_content::SceneTerrainBinding)->Result<feathrise_scene_content::TerrainObjectTransform,String>,
+    targets: &mut Targets<'a>,
+    resolve_binding: &mut impl FnMut(&SceneManifestAsset, &SceneTerrainBinding) -> Result<(TerrainObjectTransform, GroundSnapSource), String>,
 ) -> Result<(ScenePhase,String,Vec3),String> {
     let target_handles = registry
         .handles(&record.target.scene_id)
@@ -137,12 +131,19 @@ fn resolve_target_spawn_bound(
                 target_portals.scene_id, record.target.scene_id
             ));
         }
-        let target = target_portals
-            .portals
-            .iter()
-            .find(|candidate| candidate.id == portal_id)
-            .ok_or_else(|| format!("目标场景{}不存在传送点{}", record.target.scene_id, portal_id))?;
-        let arrival=target.arrival_terrain_binding.as_ref().map(|binding|resolve_binding(target_manifest,binding)).transpose()?.map_or(target.arrival,|pose|pose.translation);
+        let by_id = targets.entry(target_handle.id()).or_insert_with(|| {
+            let mut index = BTreeMap::new();
+            for item in &target_portals.portals {
+                index.entry(item.id.as_str()).and_modify(|value| *value = None).or_insert(Some(item));
+            }
+            index
+        });
+        let target = by_id.get(portal_id)
+            .ok_or_else(|| format!("目标场景{}不存在传送点{}", record.target.scene_id, portal_id))?
+            .ok_or_else(|| format!("目标场景{}包含重复传送点ID：{portal_id}", record.target.scene_id))?;
+        // 目标只决定安全到达坐标，不能成为源传送点的承托物。
+        let arrival = target.arrival_terrain_binding.as_ref().map(|binding| resolve_binding(target_manifest, binding))
+            .transpose()?.map_or(target.arrival, |(pose, _)| pose.translation);
         finite_vec3(arrival, &format!("目标传送点{}到达位置", target.id))?
     } else {
         Vec3::ZERO // 默认端点只固定水平原点；玩家到场后用现有地面射线确定站立高度。
@@ -155,8 +156,8 @@ fn resolve_target_spawn_bound(
 fn resolve_current_scene_bound(
     scene_id:&SceneId,registry:&SceneContentRegistry,manifests:&Assets<SceneManifestAsset>,portal_assets:&Assets<ScenePortalsAsset>,boundary_assets:&Assets<SceneBoundariesAsset>,
     author_preview:Option<&feathrise_scene_content::SceneAuthorPreview>,
-    resolve_binding:&mut impl FnMut(&SceneManifestAsset,&feathrise_scene_content::SceneTerrainBinding)->Result<feathrise_scene_content::TerrainObjectTransform,String>,
-) -> Result<Vec<ResolvedPortal>,String> {
+    resolve_binding: &mut impl FnMut(&SceneManifestAsset, &SceneTerrainBinding) -> Result<(TerrainObjectTransform, GroundSnapSource), String>,
+) -> Result<BTreeMap<String, ResolvedPortal>,String> {
     let handles = registry
         .handles(scene_id)
         .ok_or_else(|| format!("场景{scene_id}尚未出现在场景目录"))?;
@@ -193,17 +194,18 @@ fn resolve_current_scene_bound(
     } else {
         None // 没有边界文件的旧静态场景继续使用已保存作者角度。
     };
-    let mut ids = std::collections::BTreeSet::new();
-    let mut resolved = Vec::with_capacity(portals.portals.len());
+    let mut targets = Targets::new();
+    let mut resolved = BTreeMap::new();
     for record in &portals.portals {
-        if record.id.trim().is_empty() || !ids.insert(record.id.as_str()) {
+        if record.id.trim().is_empty() || resolved.contains_key(&record.id) {
             return Err(format!("场景{scene_id}包含空传送点ID或重复ID：{}", record.id));
         }
-        let pose=record.terrain_binding.as_ref().map(|binding|resolve_binding(manifest,binding)).transpose()?;
+        let bound = record.terrain_binding.as_ref().map(|binding| resolve_binding(manifest, binding)).transpose()?;
+        let pose = bound.map(|(pose, _)| pose);
         let position = finite_vec3(pose.map_or(record.position,|pose|pose.translation), &format!("传送点{}位置", record.id))?;
         validate_position_in_scene(manifest, position, &format!("传送点{}位置", record.id))?;
         let (target_scene, target_display_name, target_spawn) =
-            resolve_target_spawn_bound(record, registry, manifests, portal_assets, author_preview,resolve_binding)?;
+            resolve_target_spawn_bound(record, registry, manifests, portal_assets, author_preview, &mut targets, resolve_binding)?;
         let label = feathrise_portal::portal_display_label(
             &record.label,           // 作者名称允许表达王府、河道或乡村等目标区块。
             record.label_customized, // 未自定义的新点仍随目标场景显示名生成默认名称。
@@ -218,11 +220,14 @@ fn resolve_current_scene_bound(
         {
             return Err(format!("传送点{}名称、颜色或方向无效", record.id));
         }
-        resolved.push(ResolvedPortal {
+        resolved.insert(record.id.clone(), ResolvedPortal {
             position,
+            support: record.terrain_binding.as_ref().zip(bound)
+                .map(|(binding, (_, source))| (binding.terrain_id.clone(), source)),
             scale:pose.map_or(Vec3::ONE,|pose|Vec3::from_array(pose.scale)),
             target_scene,
-            target_scene_id: record.target.scene_id.as_str().to_owned(),
+            target: record.target.clone(),
+            local_entry: None,
             target_display_name, // 保存已经受检的目标清单名称供传送组件使用。
             target_spawn,
             label, // 正式Billboard、实体诊断和碰撞日志统一显示“前往{目标场景名}”。
@@ -342,6 +347,33 @@ pub(crate) fn observe_portal_data_events(
     }
 }
 
+/// 子图推进期间父图采用状态暂时移出 World。原地更新定义时只唤醒该地形所属的子场景。
+pub(super) fn child_terrain_changed(
+    event: On<Insert<crate::TerrainObjectInstance>>,
+    owners: Query<&feathrise_scene_core::residency::SceneTerrainOwner>,
+    mut states: InstanceResMut<ScenePortalRuntimeState>,
+) {
+    if let Ok(owner) = owners.get(event.entity)
+        && let Some(scope) = owner.scene_instance
+        && let Some(state) = states.for_instance_mut(Some(scope))
+    {
+        state.dirty = true;
+    }
+}
+
+/// 退役批次已提前撤销索引。只在当前实例丢失正式根或文字锚点时唤醒修复，不逐帧扫描。
+pub(super) fn portal_removed<T: Component>(
+    removed: On<Remove<T>>,
+    context: feathrise_scene_core::residency::EntitySceneScope,
+    mut states: InstanceResMut<ScenePortalRuntimeState>,
+) {
+    if let Some(state) = states.for_instance_mut(context.instance(removed.entity))
+        && state.spawned_entities.remove(&removed.entity)
+    {
+        state.dirty = true;
+    }
+}
+
 /// 玩法场景离开后撤销上一场景会话身份；作用域实体由`DespawnOnExit`统一回收。
 pub(crate) fn invalidate_portal_runtime_on_scene_exit(
     mut state: InstanceResMut<ScenePortalRuntimeState>,
@@ -350,6 +382,11 @@ pub(crate) fn invalidate_portal_runtime_on_scene_exit(
     state.dirty = true; // 即使随后重新进入同一个动态SceneId，也必须重新生成已经离场销毁的传送实体。
     state.active_scene = None;
     state.active_scene_id = None;
+    state.applied_scene = None;
+    state.applied.clear();
+    state.observed_entry = None;
+    state.observed_batch = None;
+    state.observed_terrain_revision = None;
     state.spawned_entities.clear(); // 这里只清除已由场景作用域回收的陈旧Entity身份，不逐项重复销毁。
     status.phase = ScenePortalRuntimePhase::Waiting;
     status.scene_id = None;
@@ -357,7 +394,7 @@ pub(crate) fn invalidate_portal_runtime_on_scene_exit(
     status.detail = "场景切换中，等待目标场景传送图".to_owned();
 }
 
-/// 当前场景身份、传送资产或主边界改变时完整校验，并在成功后一次替换关系根与文字锚点集合。
+/// 事件只请求重新校验。整张图解析成功后，按源点稳定 ID 一次性替换真正变动的关系根与文字锚点。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rebuild_data_driven_portals(
     mut commands: Commands,
@@ -387,13 +424,29 @@ pub(crate) fn rebuild_data_driven_portals(
         state.active_scene_id = scene_id.clone();
         state.dirty = true;
     }
+    let entry = frame.instance().and_then(|_| scene_id.as_ref()).map(|source| (
+        root_scene.as_ref().map_or(scene, |scene| *scene.get()),
+        root_request.as_ref().and_then(|root| root.scene_id.as_ref()).unwrap_or(source).clone(),
+    ));
+    if state.observed_entry != entry {
+        state.observed_entry = entry;
+        state.dirty = true;
+    }
+    let batch = scene_id.as_ref().and_then(|owner| queries.binding_batch(owner, frame.instance()));
+    if state.observed_batch != batch {
+        state.observed_batch = batch;
+        state.dirty = true;
+    }
     if !state.dirty {
         return;
     }
     let Some(scene_id) = scene_id else {
-        for entity in state.spawned_entities.drain(..) {
-            commands.entity(entity).try_despawn();
+        for (_, entities) in state.applied.values() {
+            for entity in entities { commands.entity(*entity).try_despawn(); }
         }
+        state.applied_scene = None;
+        state.applied.clear();
+        state.spawned_entities.clear();
         status.phase = ScenePortalRuntimePhase::Ready;
         status.scene_id = None;
         status.portal_count = 0;
@@ -402,7 +455,7 @@ pub(crate) fn rebuild_data_driven_portals(
         return;
     };
     status.scene_id = Some(scene_id.clone());
-    if graph.as_deref().zip(terrain_status.as_deref()).is_some_and(|(graph,status)|
+    if frame.instance().is_none() && graph.as_deref().zip(terrain_status.as_deref()).is_some_and(|(graph,status)|
         graph.root_scene_id.is_some()&&(!status.ready||status.applied_revision!=graph.revision)) {
         status.phase=ScenePortalRuntimePhase::Waiting;status.detail="正在等待完整关联地形姿态采用后恢复传送图".into();return;
     }
@@ -432,15 +485,32 @@ pub(crate) fn rebuild_data_driven_portals(
         state.dirty = false;
         return;
     }
-    let plans = match resolve_current_scene_bound(
+    let mut plans = match resolve_current_scene_bound(
         &scene_id,
         registry,
         &manifests,
         &portal_assets,
         &boundary_assets,
         author_preview.as_deref(),
-        &mut |manifest,binding|queries.binding_pose(&manifest.id,(manifest.id==scene_id).then(||frame.instance()).flatten(),binding)
-            .or_else(|_|bindings.resolve(manifest,binding)),
+        &mut |manifest, binding| {
+            if manifest.id == scene_id && batch.is_some() {
+                if let Some((entity, pose)) = queries.binding_source(&manifest.id, frame.instance(), binding)? {
+                    return Ok((pose, GroundSnapSource::Instance(entity)));
+                }
+                // 父图仅从已采用批次取址，子图地址未建完会先返回等待；完整表缺行是确定失效。
+                if manifest.terrains.is_some() {
+                    return Err(format!("关联地形{}已删除、禁用或不属于本场景", binding.terrain_id.as_str()));
+                }
+            }
+            // 旧式单地形由本图直接持有碰撞，并无独立对象地址。跨图落点只需姿态。
+            let pose = bindings.resolve(manifest, binding)?;
+            let source = if manifest.id == scene_id && manifest.terrains.is_none() {
+                GroundSnapSource::OwnScene
+            } else {
+                GroundSnapSource::Unavailable
+            };
+            Ok((pose, source))
+        },
     ) {
         Ok(plans) => plans,
         Err(detail) if detail.contains("仍在加载") || detail.contains("尚未出现") => {
@@ -458,14 +528,31 @@ pub(crate) fn rebuild_data_driven_portals(
             return;
         }
     };
-    for entity in state.spawned_entities.drain(..) {
-        commands.entity(entity).try_despawn();
+    let state = &mut *state;
+    for plan in plans.values_mut() {
+        if plan.target.scene_id == scene_id {
+            plan.local_entry = state.observed_entry.clone();
+        }
     }
-    for plan in &plans {
-        let local_arrival = frame.instance().is_some() && plan.target_scene_id == scene_id.as_str();
-        let target_scene = if local_arrival { root_scene.as_ref().map_or(plan.target_scene, |scene| *scene.get()) } else { plan.target_scene };
-        let target_scene_id = if local_arrival { root_request.as_ref().and_then(|root| root.scene_id.as_ref()).map(SceneId::as_str).unwrap_or(&plan.target_scene_id) }
-            else { &plan.target_scene_id };
+    let same_scene = state.applied_scene.as_ref() == Some(&scene_id);
+    let previous_count = state.applied.len();
+    state.applied.retain(|id, (old, entities)| {
+        if same_scene && plans.get(id) == Some(old)
+            && entities.iter().all(|entity| state.spawned_entities.contains(entity) && commands.get_entity(*entity).is_ok())
+        {
+            plans.remove(id); // 不碰已贴地的根、文字锚点、运行时材质和一次性贴地状态。
+            return true;
+        }
+        for &entity in entities.iter() {
+            state.spawned_entities.remove(&entity);
+            commands.entity(entity).try_despawn();
+        }
+        false
+    });
+    let changed = !same_scene || !plans.is_empty() || state.applied.len() != previous_count;
+    for (id, plan) in plans {
+        let (target_scene, target_scene_id) = plan.local_entry.as_ref()
+            .map_or((plan.target_scene, &plan.target.scene_id), |(scene, id)| (*scene, id));
         let spawned = feathrise_portal::spawn_portal_entity(
             &mut commands,
             visual_meshes,
@@ -473,29 +560,46 @@ pub(crate) fn rebuild_data_driven_portals(
             feathrise_portal::PortalSpawnSpec {
                 position: plan.position,
                 target_scene,
-                target_scene_id: (target_scene == ScenePhase::Active).then_some(target_scene_id),
+                target_scene_id: (target_scene == ScenePhase::Active).then_some(target_scene_id.as_str()),
                 target_display_name: &plan.target_display_name, // LoadingScene直接采用目的地实际名称。
-                spawn_position: if local_arrival { frame.to_world(plan.target_spawn) } else { plan.target_spawn },
+                spawn_position: if plan.local_entry.is_some() { frame.to_world(plan.target_spawn) } else { plan.target_spawn },
                 label: &plan.label,
                 color: plan.color,
                 owner_scene: scene,
                 direction_degrees: plan.arrow_degrees,
             },
         );
-        commands.entity(spawned.root).insert(Transform::from_translation(plan.position).with_scale(plan.scale)); // 整体地形尺寸同步到传送可视/触发根。
-        if local_arrival { commands.entity(spawned.root).insert(LocalPortalArrival(plan.target_spawn)); }
-        state.spawned_entities.extend(spawned.into_array());
+        commands.entity(spawned.root).insert((
+            Transform::from_translation(plan.position).with_scale(plan.scale),
+            feathrise_portal::PortalAnchor { id: id.clone(), label: spawned.label_anchor },
+        )); // 整体地形尺寸同步到传送可视/触发根，标签仍由正式独立锚点跟随地表。
+        if plan.local_entry.is_some() { commands.entity(spawned.root).insert(LocalPortalArrival(plan.target_spawn)); }
+        let pair = spawned.into_array();
+        if let Some((_, source)) = &plan.support {
+            for entity in pair {
+                commands.entity(entity).insert(GroundSnapFilter { source: *source, ..default() });
+            }
+        }
+        state.spawned_entities.extend(pair);
+        state.applied.insert(id, (plan, pair));
     }
-    status.phase = ScenePortalRuntimePhase::Ready;
-    status.revision = status.revision.wrapping_add(1);
-    status.portal_count = plans.len();
-    status.detail = format!("场景{scene_id}传送图已应用");
+    state.applied_scene = Some(scene_id.clone());
     state.dirty = false;
+    // 即使修复后的内容与上一有效版相同，也要清除 Waiting/Failed，不能伪造一次成功修订。
+    status.phase = ScenePortalRuntimePhase::Ready;
+    status.portal_count = state.applied.len();
+    status.detail = format!("场景{scene_id}传送图已应用");
+    if !changed { return; }
+    status.revision = status.revision.wrapping_add(1);
     info!(
         "{}：{}个传送点，修订{}",
         status.detail, status.portal_count, status.revision
     );
 }
+
+#[cfg(test)]
+#[path = "reload_tests.rs"]
+mod reload_tests;
 
 #[cfg(test)]
 mod tests {
@@ -639,7 +743,7 @@ mod tests {
             state.dirty = false;
             state.active_scene = Some(ScenePhase::Active);
             state.active_scene_id = Some(scene_id);
-            state.spawned_entities.push(Entity::from_bits(42));
+            state.spawned_entities.insert(Entity::from_bits(42));
         }
         {
             let mut status = app.world_mut().resource_mut::<ScenePortalRuntimeStatus>();

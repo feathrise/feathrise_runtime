@@ -13,6 +13,13 @@ pub struct Portal {
     pub label: String,                 // 显示标签：门上方文字提示（如 "前往郊区"）
 }
 
+/// 正式传送图根的作者身份和独立文字锚点。仅在同一场景实例内按 ID 匹配。
+#[derive(Component, Debug, Clone)]
+pub struct PortalAnchor {
+    pub id: String,
+    pub label: Entity,
+}
+
 /// 传送门上方显示文字的锚点，保留作者原文，不包含语言或翻译策略。
 #[derive(Component, Debug, Clone)]
 pub struct PortalLabel {

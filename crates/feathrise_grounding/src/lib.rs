@@ -28,7 +28,7 @@ impl Plugin for GroundingPlugin {
         app.configure_sets(Update, (GroundingSet::Prepare, GroundingSet::Snap).chain());
         app.add_systems(
             // 将统一射线系统加入主 Update 调度。
-            Update, // 生成实体通过延迟 Commands 出现后，最迟下一帧完成吸附。
+            Update, // 等待场景放行，静态锚点还需等碰撞登记后的实际物理步。
             systems::snap_pending_entities_to_ground // 执行所有待处理实体的一次性射线。
                 .in_set(GroundingSet::Snap), // 应用在这一阶段统一施加场景资格，不把游戏状态带回叶子包。
         ); // 完成地面吸附系统注册。

@@ -2,6 +2,7 @@
 
 #[path = "smoke_author_tools.rs"]
 mod author_tools;
+mod portals;
 #[path = "smoke_volume.rs"]
 mod volume;
 
@@ -32,6 +33,7 @@ struct GameSmoke {
     budget: Duration,
     render_ticket: u64,
     render_readiness: serde_json::Value,
+    next_portal_check: Option<Instant>,
     capture_requested: bool,
     snapshot: Option<serde_json::Value>,
     source: serde_json::Value,
@@ -86,6 +88,7 @@ pub(super) fn install(
         budget: Duration::from_secs(budget),
         render_ticket: 1,
         render_readiness: serde_json::Value::Null,
+        next_portal_check: None,
         capture_requested: false,
         snapshot: None,
         source,
@@ -159,7 +162,7 @@ fn visible_mesh(world: &World, root: Entity) -> BlenderMesh {
 }
 
 /// 显式验收才在完整就绪帧采集状态，普通玩法帧不做全量证据收集。
-fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value {
+fn snapshot(world: &mut World, passed: bool, reason: &str, portals: portals::Report) -> serde_json::Value {
     let startup = world.resource::<SavedGameStartup>();
     let map = startup.scene_id.0.clone();
     let name = startup.name.clone();
@@ -250,9 +253,7 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
     let subscenes = world
         .query::<(&feathrise_scene::SubsceneInstance, &GlobalTransform)>()
         .iter(world)
-        .filter(|(instance, _)| instance.path.root_scene_id.as_str() == map
-            && !instance.path.instances.is_empty() && instance.path.terrain_id.is_none()
-            && world.get::<feathrise_scene::SubsceneActive>(instance.batch).is_some())
+        .filter(|(instance, _)| active_subscene(world, instance, &map))
         .take(128)
         .map(|(instance, transform)| serde_json::json!({
             "source_scene_id":instance.source_scene_id.as_str(), "path":instance.path.to_string(),
@@ -270,12 +271,13 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
     let wind_field = world.get_resource::<feathrise_vegetation::wind::LocalWindField>()
         .map(|field| serde_json::json!({"zone_count":field.zone_count(),"revision":field.revision()}));
     let passed = passed
+        && portals.passed
         && terrain_evidence_error.is_none()
         && author_tools.as_ref().is_none_or(Result::is_ok);
     serde_json::json!({
         "schema":2,"entry":"production-SceneRuntimePlugin","passed":passed,"reason":reason,
         "scene_id":map,"name":name,"source":world.resource::<GameSmoke>().source,
-        "runtime":runtime,"placements":placements,"vegetation":vegetation,"water":water,"gate":gate,"loading":loading,
+        "runtime":runtime,"placements":placements,"portals":portals,"vegetation":vegetation,"water":water,"gate":gate,"loading":loading,
         "gate_lifecycle":"生产加载完成可移除SceneStartupGate与LoadingProgress；无门时仍验唯一中性视图、真实网格和场景各域Ready",
         "primary_scene_view_count":views.len(),"primary_scene_views":views,"mesh_entities":mesh_entities,"placement_instances":instances,
         "blender_mesh_colors":blender_model.colors,"blender_mesh_bounds":blender_model.bounds,
@@ -288,9 +290,15 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
         "author_tools":author_tools,
         "elapsed_seconds":world.resource::<GameSmoke>().started.elapsed().as_secs_f64(),
         "present":{"ready":present.ready,"accepted_count":present.successful_present_count,"epoch":present.presentation_epoch},
-        "screenshot":"game.png","world":"separate-game-process",
+        "screenshot":null,"world":"separate-game-process",
         "return_input":if world.resource::<GameSmoke>().saved_play { "official KeyboardInput F12 through exit_saved_play" } else { "finite standalone fixture AppExit" },
     })
+}
+
+fn active_subscene(world: &World, instance: &feathrise_scene::SubsceneInstance, map: &str) -> bool {
+    instance.path.root_scene_id.as_str() == map
+        && !instance.path.instances.is_empty() && instance.path.terrain_id.is_none()
+        && world.get::<feathrise_scene::SubsceneActive>(instance.batch).is_some()
 }
 
 /// 容器场景的根植被状态不代表独立地形；使用原活动路径查询，不能借候选或同名兄弟的计数。
@@ -429,12 +437,15 @@ fn advance(world: &mut World) {
     if failed
         || world.resource::<GameSmoke>().started.elapsed() > world.resource::<GameSmoke>().budget
     {
+        let portals = portals::observe(world);
         let reason = if failed {
             "原生产加载门已报告失败"
+        } else if !portals.passed && world.resource::<GameSmoke>().next_portal_check.is_some() {
+            "验收超时，传送点装配或贴地未通过，详见 portals.instances"
         } else {
             "SceneRuntimePlugin未在验收时限内完成场景/关键内容/截图验收"
         };
-        let mut report = snapshot(world, false, reason);
+        let mut report = snapshot(world, false, reason, portals);
         report["render_readiness"] = world.resource_mut::<GameSmoke>().render_readiness.take();
         let directory = world.resource::<GameSmoke>().directory.clone();
         // 失败报告同样后台写，返回Err确保调用方不会把进程正常收口冒称验收通过。
@@ -456,6 +467,9 @@ fn advance(world: &mut World) {
         }
         return;
     }
+    if world.resource::<GameSmoke>().next_portal_check.is_some_and(|next| Instant::now() < next) {
+        return;
+    }
     // 深度预通道可能早于颜色管线就绪。只认同一相机在 RenderApp 实际提交后的回执。
     let ticket = world.resource::<GameSmoke>().render_ticket;
     let (rendered, evidence) = super::validation_readiness::poll_readiness(world, ticket);
@@ -463,10 +477,21 @@ fn advance(world: &mut World) {
         world.resource_mut::<GameSmoke>().render_readiness = evidence;
         return;
     }
+    // 贴地依赖场景激活后的碰撞。仅验收截图等它完成，生产加载门与普通 F12 不等验收。
+    let portals = portals::observe(world);
+    if !portals.passed {
+        let mut smoke = world.resource_mut::<GameSmoke>();
+        // 暂未命中仍允许正式系统重试。限制验收扫描频率，下次只认新的渲染回执。
+        smoke.next_portal_check = Some(Instant::now() + Duration::from_millis(250));
+        smoke.render_ticket = smoke.render_ticket.wrapping_add(1);
+        smoke.render_readiness = evidence;
+        return;
+    }
     let mut report = snapshot(
         world,
         true,
         "中性主视图与场景各域已就绪，等待真实GPU截图写入",
+        portals,
     );
     report["render_readiness"] = evidence;
     {
@@ -504,6 +529,7 @@ fn captured(
             .to_rgb8()
             .save(directory.join("game.png"))
             .map_err(|error| format!("GPU截图保存失败：{error}"))?;
+        report["screenshot"] = "game.png".into();
         // 地形私有文件的完整指纹只在显式验收后台采集，不把文件读取放进游戏帧。
         append_terrain_sources(&project, &mut report)?;
         report["reason"] = "SceneRuntimePlugin已就绪，真实GPU截图与报告均已落盘".into();

@@ -151,13 +151,34 @@ impl TerrainQuerySources<'_, '_> {
         let instance = self.contexts.get(entity).ok()?;
         (&instance.path == path && self.active.contains(instance.batch)).then_some(entity)
     }
+    /// 父图只看活动批次。子场景本身也参与整批就绪判定，必须先能访问自己的候选地址。
+    pub(crate) fn binding_batch(&self, owner: &SceneId, scope: Option<Entity>) -> Option<Entity> {
+        if let Some(scope) = scope {
+            return self.contexts.get(scope).ok().map(|instance| instance.batch);
+        }
+        self.ground_epoch(owner)?.batch.map(|(root, ..)| root)
+    }
+
     /// 内容仍属于场景容器；同源多实例通过完整路径查询，不能用TerrainId跨实例借姿态。
     pub fn binding_pose(&self, owner: &SceneId, scope: Option<Entity>, binding: &feathrise_scene_content::SceneTerrainBinding)
         -> Result<feathrise_scene_content::TerrainObjectTransform,String> {
+        self.binding_source(owner, scope, binding)?.map(|(_, pose)| pose).ok_or_else(|| {
+            if scope.is_some() {
+                format!("关联地形{}已删除、禁用或不属于本实例", binding.terrain_id.as_str())
+            } else {
+                "关联地形仍在加载".into()
+            }
+        })
+    }
+
+    /// 姿态和承托来源必须从同一个已校验对象取得，防止重叠地形或换代后串用碰撞。
+    /// 缺行单独返回 None，由调用者区分父图尚未采用和完整批次已无此对象。
+    pub(crate) fn binding_source(&self, owner: &SceneId, scope: Option<Entity>, binding: &feathrise_scene_content::SceneTerrainBinding)
+        -> Result<Option<(Entity, feathrise_scene_content::TerrainObjectTransform)>, String> {
         let Some(scope) = scope else {
             // 根场景与拾取共用正式活动门。候选地址即使已完整，也不能被根绑定借用。
-            let (_, object, _) = self.root_source(owner, &binding.terrain_id)?;
-            return binding.resolve(object.transform);
+            let Some((entity, object, _)) = self.root_source(owner, &binding.terrain_id)? else { return Ok(None); };
+            return binding.resolve(object.transform).map(|pose| Some((entity, pose)));
         };
         let context = self.contexts.get(scope).map_err(|_| "关联场景实例已不存在")?;
         if &context.source_scene_id != owner {
@@ -166,7 +187,7 @@ impl TerrainQuerySources<'_, '_> {
         let path = context.path.terrain(binding.terrain_id.clone());
         let Some(entity) = self.lookup.as_ref().and_then(|lookup| lookup.instance(context.batch, &path)) else {
             if self.lookup.as_ref().is_some_and(|lookup| lookup.contexts_complete(context.batch)) {
-                return Err(format!("关联地形{}已删除、禁用或不属于本实例", binding.terrain_id.as_str()));
+                return Ok(None);
             }
             return Err("关联地形仍在加载".into());
         };
@@ -176,7 +197,7 @@ impl TerrainQuerySources<'_, '_> {
             return Err("关联地形实例身份已换代".into());
         }
         if !object.definition.enabled { return Err("关联地形已禁用".into()); }
-        binding.resolve(object.definition.transform)
+        binding.resolve(object.definition.transform).map(|pose| Some((entity, pose)))
     }
     pub fn instance(&self, owner: &SceneId, id: &TerrainId) -> Option<Entity> {
         self.instance_source(owner, id).map(|(entity, _, _)| entity)
@@ -199,15 +220,15 @@ impl TerrainQuerySources<'_, '_> {
     /// 返回已采用定义与完整源矩阵，供作者比较类型和姿态，不能把旧父级冒充新作者框架。
     pub fn instance_source(&self, owner: &SceneId, id: &TerrainId)
         -> Option<(Entity, &feathrise_scene_content::SceneTerrainObject, SceneSourceFrame)> {
-        self.root_source(owner, id).ok()
+        self.root_source(owner, id).ok().flatten()
     }
 
     fn root_source(&self, owner: &SceneId, id: &TerrainId)
-        -> Result<(Entity, &feathrise_scene_content::SceneTerrainObject, SceneSourceFrame), &'static str> {
+        -> Result<Option<(Entity, &feathrise_scene_content::SceneTerrainObject, SceneSourceFrame)>, &'static str> {
         let path = feathrise_scene_content::SceneInstancePath::root(owner.clone()).terrain(id.clone());
-        let entity = self.runtime.as_ref().and_then(|runtime| runtime.active_entity(&path)).ok_or("关联地形仍在加载")?;
+        let Some(entity) = self.runtime.as_ref().and_then(|runtime| runtime.active_entity(&path)) else { return Ok(None); };
         let (_, object, frame) = self.active_terrain(entity, owner, &path)?;
-        Ok((entity, &object.definition, frame))
+        Ok(Some((entity, &object.definition, frame)))
     }
 
     fn active_terrain(&self, entity: Entity, owner: &SceneId, path: &feathrise_scene_content::SceneInstancePath)
@@ -338,6 +359,45 @@ pub(super) fn test_definition(id: TerrainId, pose: feathrise_scene_content::Terr
         world_min:[-4.;2],world_max:[4.;2],terrain:SceneTerrainDescriptor {resolved_stitches: Default::default(),kind:SceneTerrainKind::Gltf,
             glb_path:"gltf/test.glb".into(),resolution:[2;2],..SceneTerrainDescriptor::empty()},
         voxel:None,surface_path:None,vegetation_path:None,water_path:None,puddles:None})
+}
+
+#[cfg(test)]
+impl TerrainQuerySources<'_, '_> {
+    /// 安装正式父图地址或尚未公开的子图候选地址，供跨模块绑定回归复用相同的查询入口。
+    pub(crate) fn test_binding_batch<const N: usize>(
+        world: &mut World, owner: &SceneId, scope: Option<Entity>, ids: [TerrainId; N],
+    ) -> [Entity; N] {
+        use super::instances::{SubsceneRuntime, TerrainInstanceLookup};
+        use feathrise_scene_content::{SceneInstanceId, SceneInstancePath};
+        use feathrise_scene_core::residency::SceneTerrainOwner;
+        let batch = world.spawn_empty().id();
+        let mut base = SceneInstancePath::root(owner.clone());
+        if let Some(instance) = scope {
+            base = base.child(SceneInstanceId::parse("child").unwrap());
+            world.entity_mut(instance).insert(SubsceneInstance {
+                path: base.clone(), source_scene_id: owner.clone(), generation: 1, batch,
+            });
+        }
+        let mut addresses = std::collections::BTreeMap::new();
+        let entities = ids.map(|id| {
+            let path = base.terrain(id.clone());
+            let entity = world.spawn((
+                SubsceneInstance { path: path.clone(), source_scene_id: owner.clone(), generation: 1, batch },
+                TerrainObjectInstance { definition: test_definition(id, default()) },
+                SceneTerrainOwner { scene_instance: scope }, SceneSourceFrame::default(),
+            )).id();
+            addresses.insert(path, entity);
+            entity
+        });
+        if scope.is_some() {
+            world.init_resource::<TerrainInstanceLookup>();
+            world.resource_mut::<TerrainInstanceLookup>().test_batch(batch, addresses);
+        } else {
+            world.entity_mut(batch).insert(SubsceneActive);
+            world.insert_resource(SubsceneRuntime::test_active(batch, addresses));
+        }
+        entities
+    }
 }
 
 #[cfg(feature = "runtime_test_support")]

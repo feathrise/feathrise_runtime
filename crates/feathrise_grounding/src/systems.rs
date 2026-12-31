@@ -81,23 +81,25 @@ impl GroundSurfaceFilter<'_, '_> {
         self.active.owner(entity)
     }
 
-    fn supports(&self, subject: Entity, hit: Entity, position: Vec3,
-        source: GroundSnapSource,
-        root: Option<&TerrainCollisionRegion>) -> bool {
+    /// 先排除父图和兄弟实例，避免其它楼层遮挡当前实例的射线或把真实缺口当作等待。
+    fn matches_source(&self, hit: Entity, subject: Option<Entity>, source: GroundSnapSource) -> bool {
         let Some(owner) = self.collider_source(hit) else { return false; };
-        if let Some(expected) = self.collider_source(subject).flatten() {
-            if owner != Some(expected) && !owner.is_some_and(|owner| self.terrain_owners.get(owner)
-                .is_ok_and(|terrain| terrain.scene_instance == Some(expected))) { return false; }
+        if source == GroundSnapSource::OwnScene {
+            return owner == subject;
         }
-        match source {
-            GroundSnapSource::Any => {},
-            GroundSnapSource::Unavailable => return false,
-            GroundSnapSource::Instance(expected) => {
-                // 显式实例的承托未就绪时继续等待，不能落到父图或另一份相同来源。
-                if owner != Some(expected) && !owner.is_some_and(|owner|
-                    self.terrain_owners.get(owner).is_ok_and(|terrain| terrain.scene_instance == Some(expected))) { return false; }
-            },
+        let belongs = |expected| {
+            owner == Some(expected) || owner.is_some_and(|instance| {
+                self.terrain_owners.get(instance).is_ok_and(|terrain| terrain.scene_instance == Some(expected))
+            })
+        };
+        subject.is_none_or(belongs) && match source {
+            GroundSnapSource::Instance(requested) => Some(requested) == subject || belongs(requested),
+            _ => true,
         }
+    }
+
+    /// 命中时使用实际表面的来源。未命中时只在请求来源具备有效承托覆盖后诊断缺口。
+    fn covered(&self, owner: Option<Entity>, position: Vec3, root: Option<&TerrainCollisionRegion>) -> bool {
         if let Some(owner) = owner {
             let Some(region) = self.regions.as_ref().and_then(|table| table.values.get(&owner)) else { return false; };
             let Ok(frame) = self.frames.get(owner) else { return false; };
@@ -110,6 +112,7 @@ impl GroundSurfaceFilter<'_, '_> {
 /// 把所有待吸附实体移动到当前 X/Z 下方的最近物理地表。
 pub(crate) fn snap_pending_entities_to_ground(
     // 系统保留实体 X/Z 和旋转，仅修正世界 Y 坐标。
+    last_step: Res<avian3d::schedule::LastPhysicsTick>,
     spatial_query: SpatialQuery, // Avian 空间查询会读取已完成构建的地形 Collider。
     mut queries: GroundSnapQueries, // 先收集排除实体，再可变更新待吸附实体。
     mut query_filter: Local<SpatialQueryFilter>, // 复用排除集合容量，避免地形尚未就绪时持续申请内存。
@@ -137,12 +140,23 @@ pub(crate) fn snap_pending_entities_to_ground(
             // 已成功吸附的实体保留组件供后续重新请求，但不重复做射线。
             continue; // 跳过已解算实体，把常态开销降为一次布尔判断。
         } // 结束待解算筛选。
-        if !sources.is_active(entity) { continue; }
         let filter = filter.copied().unwrap_or_default();
-        if filter.source == GroundSnapSource::Unavailable { continue; } // 显式未就绪来源不能被最近的其它地面兜底。
+        let Some(owner) = sources.collider_source(entity).filter(|_| filter.source != GroundSnapSource::Unavailable) else {
+            ground_snap.bypass_change_detection().wait_for_source();
+            continue;
+        };
         query_filter.mask = filter.mask; // 不带应用过滤输入的通用实体保持全层查询。
         let parent_frame = sources.parent_frame(entity);
         let world_position = parent_frame.transform_point3(transform.translation); // 子场景传送点等根仍保存源局部Transform。
+        let requested = match filter.source {
+            GroundSnapSource::Instance(instance) => Some(instance),
+            _ => owner,
+        };
+        let covered = || sources.covered(requested, world_position, terrain_region.as_deref());
+        // 物理步记录不改变公开的吸附状态，避免让等待中的每一帧都触发 Changed<GroundSnap>。
+        if !ground_snap.bypass_change_detection().can_probe(last_step.0.get(), covered) {
+            continue;
+        }
         let (ray_start_y, ray_distance) = ground_snap.ray_window(world_position.y); // 新场景角色保留承托楼层，旧入口保持原射线范围。
         let ray_origin = Vec3::new(
             // 射线起点完全不依赖实体原始 Y，因此地下出生也能恢复。
@@ -157,21 +171,22 @@ pub(crate) fn snap_pending_entities_to_ground(
             ray_distance,  // 局部锚点不得继续穿到其他楼层。
             true,          // 如果起点意外在实心碰撞内，仍把它视为有效命中。
             &query_filter, // 排除玩家、怪物、NPC、掉落物等其他贴地实体。
-            &|entity| sources.collider_source(entity).is_some(),
+            &|hit| sources.matches_source(hit, owner, filter.source),
         ) else {
             // 当前 X/Z 下方暂时没有可用物理地表。
-            if ground_snap.should_report_miss() {
+            if !ground_snap.miss_reported() && covered() {
                 // 同一次请求只输出一条警告，后续帧会继续静默重试。
                 let display_name = name.map_or("<未命名实体>", Name::as_str); // 尽可能提供世界检查器可查找的实体名称。
                 warn!(
                     "地面吸附未命中：{display_name} ({entity:?})，X/Z=({:.2}, {:.2})",
-                    transform.translation.x, transform.translation.z
+                    world_position.x, world_position.z
                 ); // 输出实体与水平坐标供排查场景缺口。
                 ground_snap.mark_miss_reported(); // 标记本次请求已报告，防止日志每帧刷屏。
             } // 结束首次未命中诊断。
             continue; // 保留 pending=true，地形碰撞稍后可用时自动再试。
         }; // 结束物理射线命中解构。
-        if !sources.supports(entity, hit.entity, world_position, filter.source, terrain_region.as_deref()) {
+        let Some(hit_owner) = sources.collider_source(hit.entity) else { continue; };
+        if !sources.covered(hit_owner, world_position, terrain_region.as_deref()) {
             continue; // 最近表面未获得本来源的正式覆盖，保留请求而不穿透到下方父图。
         }
         let ground_y = ray_origin.y - hit.distance; // 由射线起点和命中距离还原真实地表世界 Y。

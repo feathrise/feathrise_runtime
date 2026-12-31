@@ -185,7 +185,7 @@ pub fn spawn_portal_entity(
             },
             Transform::from_translation(ground_pos), // X/Z沿用作者位置，Y由统一GroundSnap解算。
             Visibility::default(),                   // 关系根提供子实体可见性传播所需组件。
-            GroundSnap::new(0.04), // 整组视觉抬高四厘米，避免地表和草根处的深度闪烁。
+            GroundSnap::after_physics_step(0.04), // 整组视觉抬高四厘米，避免地表和草根处的深度闪烁。
             DespawnOnExit(spec.owner_scene), // 离开所属场景时级联清理全部视觉子实体。
         ))
         .with_children(|parent| {
@@ -240,7 +240,7 @@ pub fn spawn_portal_entity(
         .spawn((
             Name::new(format!("PortalLabel_{}", spec.label)),
             Transform::from_translation(ground_pos + Vec3::Y * 2.2), // 标签高于常见草层并位于光束内部下段。
-            GroundSnap::new(2.2), // 文字锚点始终位于当地真实地表上方2.2米。
+            GroundSnap::after_physics_step(2.2), // 文字锚点始终位于当地真实地表上方2.2米。
             Visibility::default(),
             PortalLabel {
                 source: spec.label.to_string(),

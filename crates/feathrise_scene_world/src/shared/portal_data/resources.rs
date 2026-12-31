@@ -1,7 +1,8 @@
 //! 数据驱动传送图私有事务状态与公开诊断。
 
 use bevy::prelude::*; // Entity、Resource与场景枚举。
-use feathrise_scene_content::SceneId; // 诊断使用稳定场景ID而非Rust枚举名。
+use feathrise_scene_content::{SceneId, ScenePortalTarget};
+use std::collections::BTreeMap;
 use feathrise_scene_core::state::ScenePhase; // 记录当前实体所属场景，切换场景时拒收旧图结果。
 
 /// 当前场景传送数据所处阶段。
@@ -23,12 +24,30 @@ pub struct ScenePortalRuntimeStatus {
     pub phase: ScenePortalRuntimePhase,
     /// 当前稳定场景ID；菜单和加载阶段为空。
     pub scene_id: Option<SceneId>,
-    /// 最近一次成功原子应用的修订。
+    /// 本实例累计成功采用的传送图修订，同内容通知、失败和离场不推进。
     pub revision: u64,
     /// 当前成功生成的逻辑传送点数量。
     pub portal_count: usize,
     /// 等待或失败的明确原因。
     pub detail: String,
+}
+
+/// 只比较已校验且实际使用的输入。根和锚点执行贴地后的高度是派生结果，不能参与去重。
+#[derive(Debug, PartialEq)]
+pub(super) struct ResolvedPortal {
+    pub position: Vec3,
+    pub scale: Vec3,
+    /// 同姿态换绑或同一作者 ID 更换运行实体时，根和锚点都要重新申请贴地。
+    pub support: Option<(feathrise_scene_content::TerrainId, feathrise_grounding::GroundSnapSource)>,
+    pub target_scene: ScenePhase,
+    pub target: ScenePortalTarget,
+    pub target_display_name: String,
+    pub target_spawn: Vec3,
+    pub label: String,
+    pub color: Color,
+    pub arrow_degrees: f32,
+    /// 子场景自引用使用父场景入口，实例整体变换另由局部落点跟随系统应用。
+    pub local_entry: Option<(ScenePhase, SceneId)>,
 }
 
 /// 传送图唯一写侧保存的脏标记和旧实体表。
@@ -48,8 +67,13 @@ pub(crate) struct ScenePortalRuntimeState {
     pub(crate) active_scene_id: Option<SceneId>,
     /// 上次观察到的场景目录修订。
     pub(crate) catalog_revision: u64,
-    /// 最近一次成功生成的关系根与独立文字锚点集合；热更成功后统一销毁。
-    pub(crate) spawned_entities: Vec<Entity>,
+    /// 解析失败时仍保留上一份成功结果，不能使用上次尝试的场景身份代替。
+    pub(super) applied_scene: Option<SceneId>,
+    pub(super) applied: BTreeMap<String, (ResolvedPortal, [Entity; 2])>,
+    /// 外部移除根或锚点时定向撤销，旧修订正常退出不会反复唤醒传送图。
+    pub(super) spawned_entities: bevy::ecs::entity::EntityHashSet,
+    pub(super) observed_entry: Option<(ScenePhase, SceneId)>,
+    pub(super) observed_batch: Option<Entity>,
 }
 
 impl Default for ScenePortalRuntimeState {
@@ -61,7 +85,11 @@ impl Default for ScenePortalRuntimeState {
             active_scene: None,
             active_scene_id: None,
             catalog_revision: 0,
-            spawned_entities: Vec::new(),
+            applied_scene: None,
+            applied: BTreeMap::new(),
+            spawned_entities: default(),
+            observed_entry: None,
+            observed_batch: None,
         }
     }
 }

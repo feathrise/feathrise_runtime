@@ -16,11 +16,20 @@ impl Default for GroundSnapFilter {
     }
 }
 
+/// 静态锚点必须等碰撞登记后的真实物理步，避免首帧射线读取上一轮空间索引。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Probe {
+    Immediate,
+    AwaitingStep,
+    After { tick: u32, covered: bool },
+}
+
 /// 标记一个需要在真实物理地表上初始化的世界实体。
 #[derive(Component, Debug, Clone, Copy, PartialEq)] // 组件可供 ECS 查询，调试界面和单元测试读取。
 pub struct GroundSnap {
     // 保留一次吸附的配置、请求状态和最后解算高度。
     ground_offset: f32,     // 实体根节点相对地表的 Y 偏移，例如角色胶囊悬浮高度。
+    probe: Probe,
     pending: bool,          // true 表示系统需要在当前 X/Z 上方执行向下射线。
     snapped_y: Option<f32>, // 保存最后成功解算的根节点 Y，供掉落物悬浮等后续视觉系统复用。
     miss_reported: bool,    // 防止射线暂时未命中时每帧重复输出警告。
@@ -35,6 +44,7 @@ impl GroundSnap {
         Self {
             // 初始状态会在地形碰撞就绪后自动执行一次射线。
             ground_offset,        // 保留不同类型实体各自的胶囊、几何中心或悬浮偏移。
+            probe: Probe::Immediate,
             pending: true,        // 新生成实体必须至少执行一次吸附。
             snapped_y: None,      // 在射线命中前没有可用的真实地面高度。
             miss_reported: false, // 初次未命中时允许输出一条可诊断警告。
@@ -42,9 +52,33 @@ impl GroundSnap {
         } // 完成待吸附组件初始化。
     } // 结束组件构造函数。
 
+    /// 适用于与场景碰撞同时发布的静态锚点。动态角色仍可在已有地面上立即取样。
+    pub fn after_physics_step(ground_offset: f32) -> Self {
+        Self { probe: Probe::AwaitingStep, ..Self::new(ground_offset) }
+    }
+
+    pub(crate) fn can_probe(&mut self, tick: u32, covered: impl FnOnce() -> bool) -> bool {
+        if self.probe == Probe::Immediate {
+            return true;
+        }
+        let covered = covered();
+        // 覆盖变化时等新地形进入空间索引。同一物理步内不因渲染帧增加而重复投射。
+        let ready = matches!(self.probe, Probe::After { tick: last, covered: previous }
+            if last != tick && previous == covered);
+        self.probe = Probe::After { tick, covered };
+        ready
+    }
+
+    pub(crate) fn wait_for_source(&mut self) {
+        if self.probe != Probe::Immediate {
+            self.probe = Probe::AwaitingStep;
+        }
+    }
+
     /// 请求在实体当前 X/Z 位置重新计算地面高度。
     pub fn request(&mut self) {
         // 地形热更新或实体瞬移后可以显式再次调用。
+        self.wait_for_source();
         self.pending = true; // 恢复待解算状态，让统一系统在下一次 Update 执行。
         self.snapped_y = None; // 旧高度不能继续作为新位置的地面基准。
         self.miss_reported = false; // 新请求允许在真正无地面时再报告一次。
@@ -100,9 +134,9 @@ impl GroundSnap {
         self.miss_reported = false; // 成功解算后清理旧的未命中诊断状态。
     } // 结束成功解算状态更新。
 
-    pub(crate) fn should_report_miss(&self) -> bool {
-        // 仅在当前请求首次未命中时返回 true。
-        !self.miss_reported // 已报告过的持续未命中不再刷屏。
+    /// 当前请求已在有效碰撞覆盖内实测未命中。等待就绪与已解算均为 false。
+    pub fn miss_reported(&self) -> bool {
+        self.miss_reported
     } // 结束未命中报告判断。
 
     pub(crate) fn mark_miss_reported(&mut self) {

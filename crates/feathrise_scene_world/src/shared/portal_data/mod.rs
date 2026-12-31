@@ -26,7 +26,11 @@ impl Plugin for ScenePortalDataPlugin {
     fn build(&self, app: &mut App) {
         app.init_resident_resource::<bindings::PortalBindingResolver>()
             .init_instance_resource::<resources::ScenePortalRuntimeState>()
-            .init_instance_resource::<ScenePortalRuntimeStatus>();
+            .init_instance_resource::<ScenePortalRuntimeStatus>()
+            .add_observer(systems::child_terrain_changed)
+            .add_observer(systems::portal_removed::<feathrise_portal::Portal>)
+            .add_observer(systems::portal_removed::<feathrise_portal::PortalAnchor>)
+            .add_observer(systems::portal_removed::<feathrise_portal::PortalLabel>);
         for &scene in feathrise_scene_core::state::ScenePhase::active_phases() {
             app.add_resident_systems(
                 OnExit(scene),

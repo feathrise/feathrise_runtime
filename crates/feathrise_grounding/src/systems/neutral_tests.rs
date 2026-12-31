@@ -33,6 +33,93 @@ fn assert_y(app: &App, entity: Entity, expected: f32) {
 }
 
 #[test]
+fn static_anchor_waits_for_actual_physics_and_recovers_from_a_confirmed_gap() {
+    let mut app = physics_app();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::ZERO));
+    let anchor = app.world_mut().spawn((
+        Transform::from_xyz(0.0, 9.0, 0.0),
+        GroundSnap::after_physics_step(0.04),
+    )).id();
+    let snap = |app: &App| *app.world().get::<GroundSnap>(anchor).unwrap();
+    for _ in 0..32 {
+        app.update();
+    }
+    assert!(snap(&app).is_pending() && !snap(&app).miss_reported());
+
+    app.insert_resource(super::tests::region(Vec2::splat(50.0), 5.0));
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+        std::time::Duration::from_secs_f64(1.0 / 60.0),
+    ));
+    tick(&mut app);
+    assert!(!snap(&app).miss_reported()); // 物理已推进，当前坐标的地形页尚未覆盖。
+    app.insert_resource(super::tests::region(Vec2::ZERO, 5.0));
+    app.update();
+    assert!(!snap(&app).miss_reported()); // 本帧刚发布覆盖，空间索引仍可能缺少新碰撞。
+    tick(&mut app);
+    assert!(snap(&app).is_pending() && snap(&app).miss_reported());
+    assert_eq!(app.world().get::<Transform>(anchor).unwrap().translation.y, 9.0);
+
+    app.world_mut().spawn((
+        Transform::from_xyz(0.0, 2.5, 0.0),
+        RigidBody::Static,
+        Collider::cuboid(10.0, 1.0, 10.0),
+    ));
+    tick(&mut app);
+    assert_y(&app, anchor, 3.04);
+    assert!(!snap(&app).miss_reported());
+
+    // 同一实体换地面时重新建立物理步屏障，禁止在旧索引里提前命中。
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::ZERO));
+    app.world_mut().get_mut::<GroundSnap>(anchor).unwrap().request();
+    tick(&mut app);
+    assert!(snap(&app).is_pending() && snap(&app).snapped_y().is_none());
+}
+
+#[test]
+fn both_anchors_follow_only_the_bound_terrain_through_overlapping_floors() {
+    let mut app = physics_app();
+    app.init_resource::<InstanceResourceTable<TerrainCollisionRegion>>();
+    let [lower, upper] = [2.5, 8.5].map(|y| {
+        let terrain = app.world_mut().spawn(Transform::IDENTITY).id();
+        app.world_mut().resource_mut::<InstanceResourceTable<TerrainCollisionRegion>>()
+            .values.insert(terrain, super::tests::region(Vec2::ZERO, 10.0));
+        app.world_mut().spawn((
+            Transform::from_xyz(0.0, y, 0.0),
+            RigidBody::Static,
+            Collider::cuboid(10.0, 1.0, 10.0),
+            SceneInstanceOwner(terrain),
+        ));
+        terrain
+    });
+    app.world_mut().spawn((
+        Transform::from_xyz(0.0, -0.5, 0.0),
+        RigidBody::Static,
+        Collider::cuboid(10.0, 1.0, 10.0),
+    ));
+    let legacy = app.world_mut().spawn((
+        Transform::IDENTITY,
+        GroundSnap::after_physics_step(0.04),
+        GroundSnapFilter { source: GroundSnapSource::OwnScene, ..default() },
+    )).id();
+    let pair = [0.04, 2.2].map(|offset| app.world_mut().spawn((
+        Transform::IDENTITY,
+        GroundSnap::after_physics_step(offset),
+        GroundSnapFilter { source: GroundSnapSource::Instance(lower), ..default() },
+    )).id());
+    tick(&mut app);
+    assert_y(&app, legacy, 0.04);
+    assert_y(&app, pair[0], 3.04);
+    assert_y(&app, pair[1], 5.2);
+    for entity in pair {
+        app.world_mut().get_mut::<GroundSnapFilter>(entity).unwrap().source = GroundSnapSource::Instance(upper);
+        app.world_mut().get_mut::<GroundSnap>(entity).unwrap().request();
+    }
+    tick(&mut app);
+    assert_y(&app, pair[0], 9.04);
+    assert_y(&app, pair[1], 11.2);
+}
+
+#[test]
 fn origin_request_uses_ray_height_instead_of_initial_y() {
     let mut app = physics_app();
     app.world_mut().spawn((

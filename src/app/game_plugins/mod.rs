@@ -2,6 +2,7 @@
 
 mod billboard_camera;
 pub mod cinematics;
+mod grounding;
 mod interaction;
 mod project_locations;
 #[cfg(feature = "test_panel")]
@@ -63,6 +64,7 @@ impl Plugin for SceneRuntimePlugin {
                 .run_if(feathrise_scene_core::state::in_active_scene())
                 .run_if(feathrise_scene_core::state::scene_startup_ready))
             .add_plugins((WorldTimePlugin, WeatherPlugin, GroundingPlugin));
+        grounding::install(app);
         // 自行组装的宿主可以先接入加载执行器或场景库。每个 App 只保留一套切场和驻留系统。
         if !app.is_plugin_added::<SceneLoadingPlugin>() {
             app.add_plugins(SceneLoadingPlugin);
