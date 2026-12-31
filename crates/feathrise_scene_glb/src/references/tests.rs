@@ -102,6 +102,26 @@ fn disabled_constraints_collections_and_morphs_still_hold_references() {
 }
 
 #[test]
+fn material_tracks_distinguish_model_meshes_from_scene_placements() {
+    let mut doc = fixture();
+    doc["scenes"][0]["nodes"] = json!([0,2]);
+    doc["nodes"][0] = json!({"mesh":0,"skin":0,"extras":{"feathrise_id":"body"}});
+    doc["meshes"] = json!([{"primitives":[{"attributes":{"POSITION":0}}]}]);
+    doc["skins"] = json!([{"joints":[3]}]);
+    doc["animations"][0]["extras"]["feathrise_material_tracks"] = json!({"node:0":{}});
+    validate_document(&doc).unwrap();
+    doc["animations"][0]["extras"]["feathrise_material_tracks"] = json!({"body":{}});
+    assert!(validate_document(&doc).unwrap_err().contains("body"));
+
+    // 反向边界：外链摆放能直接定位图元，但它在当前 GLB 内没有可绑定的 mesh。
+    doc["nodes"][0] = json!({"extras":{"feathrise_id":"body",
+        "feathrise_placement":r#"{"asset_target":{"kind":"primitive","mesh":0,"primitive":0}}"#}});
+    validate_document(&doc).unwrap();
+    doc["animations"][0]["extras"]["feathrise_material_tracks"] = json!({"node:0":{}});
+    assert!(validate_document(&doc).unwrap_err().contains("node:0"));
+}
+
+#[test]
 fn invalid_linked_resources_and_material_drafts_block_changes() {
     for (table, data) in [
         ("meshes", json!([{"primitives":[{"attributes":{"POSITION":5}}]}])),

@@ -153,11 +153,19 @@ pub(super) fn validate_material_targets(doc: &Value, graph: &Graph) -> Result<()
         }
         .ok_or_else(|| format!("GLB {TRACKS} 的材质目标 {id} 不存在、重复或未挂载"))?;
         let node = &nodes[i];
-        if !SceneMotionMaterialTrack::supports_node(
-            node.get("mesh").is_some(),
-            node.get("skin").is_some(),
-            node["extras"]["feathrise_placement"].as_str(),
-        ) {
+        // 模型轨道按节点直接访问图元，蒙皮不会使材质失效。只有场景摆放按 ID
+        // 绑定时才排除蒙皮，并允许外链指定的单个网格或图元。
+        let mesh = node["mesh"].is_u64();
+        let supported = if model {
+            mesh
+        } else {
+            SceneMotionMaterialTrack::supports_node(
+                mesh,
+                node.get("skin").is_some(),
+                node["extras"]["feathrise_placement"].as_str(),
+            )
+        };
+        if !supported {
             return Err(format!("GLB {TRACKS} 的目标 {id}（nodes[{i}]）不支持材质轨道"));
         }
     }

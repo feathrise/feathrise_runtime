@@ -76,9 +76,10 @@ impl AssetsAndNodes<'_, '_> {
             if poses.len() != joints.len() || !has_complete_skinning_attributes(mesh).unwrap_or(false) {
                 return Err(format!("防具 {} 的蒙皮属性或逆绑定矩阵不完整", piece.name));
             }
-            // Bevy 动态蒙皮包围盒已在加载线程按非零权重收集槽位，无需在帧内遍历顶点。
+            // 只查加载线程按非零权重收集的槽位。标准和宽关节索引分别为 u16、u32，
+            // 转为切片下标前不可窄化，否则高位无效槽会误指向已有骨骼。
             if mesh.skinned_mesh_bounds().is_some_and(|bounds| bounds.aabb_index_to_joint_index.iter()
-                .any(|index| usize::from(index.0) >= joints.len())) {
+                .any(|index| index.0 as usize >= joints.len())) {
                 return Err(format!("防具 {} 的顶点引用了不存在的关节", piece.name));
             }
             let material = self.materials.get(&piece.material.0).ok_or("防具材质未就绪")?;
