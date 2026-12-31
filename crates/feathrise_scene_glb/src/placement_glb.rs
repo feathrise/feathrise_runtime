@@ -5,6 +5,8 @@ mod builtin; // 标准图元与作者点面、PBR 离散值的双向核验。
 mod names;
 pub use names::{read_scene_glb_name, scene_glb_name, set_scene_glb_name, sync_scene_glb_names};
 pub use author_patch::{rebind_scene_animation_geometry_hash, replace_scene_author_mesh,
+    check_glb_cleanup_extension, known_glb_extension,
+    replace_scene_author_placements_with_deletions,
     read_scene_author_mesh_node, rebind_scene_native_geometry_hash, replace_scene_author_placements, scene_node_has_valid_author_recipe,
     scene_has_verified_author_geometry, verify_scene_author_geometry_preserved};
 
@@ -41,8 +43,13 @@ pub fn read_scene_placements(bytes: &[u8], asset_path: &str) -> Result<ScenePlac
         return feathrise_scene_data::authoring_io::parse_json_bytes(bytes).map_err(|error| error.to_string());
     }
     let (document, bin) = read_chunks(bytes)?;
-    let nodes = array(&document, "nodes")?;
-    let scenes = array(&document, "scenes")?;
+    placements_from_document(&document, bin, asset_path)
+}
+
+/// 保存事务复用已校验的原始文档，在现有节点图上读取，不为解析草稿重复拆解同一份 GLB。
+fn placements_from_document(document: &Value, bin: &[u8], asset_path: &str) -> Result<ScenePlacementsAsset, String> {
+    let nodes = array(document, "nodes")?;
+    let scenes = array(document, "scenes")?;
     let scene_index = document.get("scene").map(index).transpose()?.unwrap_or(0);
     let scene = scenes.get(scene_index).ok_or("场景 GLB 缺少默认场景")?;
     let roots = array(scene, "nodes")?;
@@ -61,11 +68,11 @@ pub fn read_scene_placements(bytes: &[u8], asset_path: &str) -> Result<ScenePlac
     if marker[SCENE_VERSION].as_u64() != Some(u64::from(SCENE_SCHEMA_VERSION)) {
         return Err(format!("场景 {scene_id} 的 GLB 格式版本无效"));
     }
-    let mut recipes = builtin::Reader::new(&document, bin, marker);
+    let mut recipes = builtin::Reader::new(document, bin, marker);
     let mut ids = HashSet::new();
     let mut placements = Vec::new();
     visit_nodes(nodes, roots, |node, world| {
-        if let Some(record) = read_node(&document, node, world, asset_path, &mut recipes)? {
+        if let Some(record) = read_node(document, node, world, asset_path, &mut recipes)? {
             if !ids.insert(record.id.clone()) {
                 return Err(format!("场景 {scene_id} 的摆放 ID {} 重复", record.id));
             }
@@ -78,7 +85,7 @@ pub fn read_scene_placements(bytes: &[u8], asset_path: &str) -> Result<ScenePlac
     Ok(result)
 }
 
-/// 主场景会把层级摊平，保留 Blender 灯光与读取作者摆放必须使用同一组世界矩阵。
+/// 主场景读取世界变换，保存保留原节点层级及局部姿态。
 fn visit_nodes<'a>(nodes: &'a [Value], roots: &[Value], mut visit: impl FnMut(&'a Value, Mat4) -> Result<(), String>) -> Result<(), String> {
     let mut stack = roots.iter().rev().map(|node| Ok((index(node)?, Mat4::IDENTITY))).collect::<Result<Vec<_>, String>>()?;
     let mut visited = HashSet::new();
@@ -94,41 +101,6 @@ fn visit_nodes<'a>(nodes: &'a [Value], roots: &[Value], mut visit: impl FnMut(&'
         visit(node, world)?;
     }
     Ok(())
-}
-
-#[derive(Default)]
-struct ExistingLights {
-    attached: HashMap<String, Value>,
-    standalone: Vec<(Value, Value)>,
-    authored: HashMap<String, Value>,
-}
-
-impl ExistingLights {
-    fn read(document: &Value, nodes: &[Value]) -> Result<Self, String> {
-        let mut result = Self::default();
-        let Some(definitions) = document["extensions"][LIGHTS]["lights"].as_array() else { return Ok(result); };
-        let scene = document.get("scene").map(index).transpose()?.unwrap_or(0);
-        let roots = array(document["scenes"].get(scene).ok_or("场景 GLB 缺少默认场景")?, "nodes")?;
-        visit_nodes(nodes, roots, |node, world| {
-            let Some(light) = node["extensions"][LIGHTS].get("light") else { return Ok(()); };
-            let definition = definitions.get(index(light)?).ok_or("GLB 灯光索引越界")?.clone();
-            let id = placement_node_id(node["extras"][PLACEMENT_ID].as_str(), node["name"].as_str(), true);
-            if node.get("mesh").is_some() {
-                if let Some(id) = id { result.attached.insert(id, definition); }
-            } else if matches!(definition["type"].as_str(), Some("point" | "spot")) {
-                if let Some(id) = id { result.authored.insert(id, definition); }
-            } else {
-                // 非作者灯光也要重新绑定到扩展表；保留名称和其他节点字段，移除已展开的层级和旧局部姿态。
-                let mut passthrough = node.clone();
-                let fields = passthrough.as_object_mut().ok_or("GLB 灯光节点无效")?;
-                for key in ["children", "translation", "rotation", "scale"] { fields.remove(key); }
-                passthrough["matrix"] = json!(world.to_cols_array());
-                result.standalone.push((passthrough, definition));
-            }
-            Ok(())
-        })?;
-        Ok(result)
-    }
 }
 
 /// 所有场景读取路径共享同一套摆放身份判定，几何配方读取不必解析无关网格。
@@ -174,7 +146,8 @@ fn read_node<'a>(
         return Err(format!("节点 {id} 的局部风区须单独使用空节点"));
     }
     let mut fields: Value = match extras[PLACEMENT_FIELDS].as_str() {
-        Some(fields) => serde_json::from_str(fields).map_err(|error| format!("节点 {id} 的摆放属性无效：{error}"))?,
+        Some(fields) => serde_json::from_str::<feathrise_scene_data::unique_json::UniqueValue>(fields)
+            .map_err(|error| format!("节点 {id} 的摆放属性无效：{error}"))?.0,
         None => json!({}),
     };
     if !fields.is_object() {
@@ -302,249 +275,24 @@ pub fn write_scene_placements_glb(
     asset_path: &str,
     previous: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
-    let (mut document, previous_bin) = if let Some(bytes) = previous {
-        let (document, bin) = read_chunks(bytes)?;
-        (document, bin)
-    } else {
-        (json!({"asset": {"version": "2.0", "generator": "Feathrise"}}), &[][..])
-    };
-    let mut bin = previous_bin.to_vec();
-    let mut recipes = HashMap::new();
-    let mut resources = BuiltinResources::default();
-    let existing_nodes = document["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut existing_lights = ExistingLights::read(&document, existing_nodes)?;
-    let previous_animation_targets = (!document["animations"].is_null()).then(|| {
-        existing_nodes.iter().map(|node| placement_node_id(
-            node["extras"][PLACEMENT_ID].as_str(), node["name"].as_str(),
-            node.get("mesh").is_some() || node["extensions"][LIGHTS].get("light").is_some()
-                || node["extras"].get(RECT_LIGHT).is_some() || node["extras"].get(WIND_ZONE).is_some(),
-        )).collect::<Vec<_>>()
+    if let Some(bytes) = previous {
+        // 旧文件与局部编辑共用原节点图。不能按草稿重建整份 nodes、scenes 或筛掉未命中的动画通道。
+        return Ok(author_patch::resave_placements(bytes, asset_path, placements)?.unwrap_or_else(|| bytes.to_vec()));
+    }
+    let mut document = json!({
+        "asset": {"version": "2.0", "generator": "Feathrise"},
+        "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"name":"Feathrise", "extras": {
+            SCENE_ID: placements.scene_id, SCENE_VERSION: placements.schema_version
+        }}]
     });
-    let authoritative_animation = existing_nodes.iter().any(|node| {
-        node["extras"][SCENE_ID].as_str() == Some(placements.scene_id.as_str())
-            && node["extras"]["feathrise_scene_animation"].as_bool() == Some(true)
-    });
-    let mut retained: HashMap<_, _> = existing_nodes.iter().filter_map(|node| {
-        let extras = &node["extras"];
-        let fields = ["feathrise_motion_collider", "feathrise_builtin_source"].into_iter()
-            .filter_map(|key| extras.get(key).map(|value| (key.to_owned(), value.clone())))
-            .collect::<serde_json::Map<_, _>>();
-        if fields.is_empty() { return None; }
-        Some((extras[PLACEMENT_ID].as_str()?.to_owned(), fields))
-    }).collect();
-    // 原网格按摆放身份复用，不能用相同几何配方把独立材质、纹理或扩展合并。
-    let mut previous_meshes = HashMap::new();
-    if let Some(marker) = existing_nodes.iter().map(|node| &node["extras"])
-        .find(|extras| extras[SCENE_ID].as_str() == Some(placements.scene_id.as_str())) {
-        let mut reader = builtin::Reader::new(&document, previous_bin, marker);
-        for (node_index, node) in existing_nodes.iter().enumerate() {
-            let extras = &node["extras"];
-            if extras.get(BUILTIN_RECIPE).is_none() { continue; }
-            let id = extras[PLACEMENT_ID].as_str().ok_or("旧内置配方缺少摆放身份，不能按名称猜测来源")?;
-            let mesh = index(node.get("mesh").ok_or("旧内置配方缺少网格绑定")?)?;
-            let target = reader.read(&document, node, mesh).map_err(|e| format!("节点 {id}：{e}"))?
-                .filter(|target| builtin_material(target).2 == collision(extras));
-            if previous_meshes.insert(id.to_owned(), (target, node_index)).is_some() {
-                return Err(format!("旧内置网格的节点身份 {id} 重复"));
-            }
-        }
-    }
-    let mut nodes = vec![json!({"name": "Feathrise", "extras": {
-        SCENE_ID: placements.scene_id, SCENE_VERSION: placements.schema_version
-    }})];
-    if authoritative_animation {
-        nodes[0]["extras"]["feathrise_scene_animation"] = json!(true);
-    }
-    let mut lights = Vec::new();
-    for record in &placements.placements {
-        let name = if record.editor.name.is_empty() { &record.id } else { &record.editor.name };
-        let rotation = record.rotation().to_array();
-        let mut node = json!({"name": name, "translation": record.translation, "scale": record.scale, "rotation": rotation});
-        // 内置编辑源可能有数十万面。几何配方在BUILTIN_RECIPE只序列化一次，节点字段不再复制同一整片数据。
-        let builtin_fields;
-        let fields_source = if record.asset_target.is_builtin() {
-            builtin_fields = ScenePlacementRecord {
-                asset_target: ScenePlacementAssetTarget::Scene0,
-                ..record.clone()
-            };
-            &builtin_fields
-        } else {
-            record
-        };
-        let mut fields = serde_json::to_value(fields_source).map_err(|error| error.to_string())?;
-        let field_map = fields.as_object_mut().expect("摆放记录总是对象");
-        for key in ["id", "translation", "yaw_degrees", "scale"] {
-            field_map.remove(key);
-        }
-        // GLB 的名称和旋转只由标准节点持有。旧 JSON 摆放仍保留完整 editor 记录。
-        if let Some(editor) = field_map.get_mut("editor").and_then(Value::as_object_mut) {
-            editor.remove("rotation_offset");
-            editor.remove("name");
-            if editor.is_empty() {
-                field_map.remove("editor");
-            }
-        }
-        if record.editor.name == record.id {
-            field_map.insert(EXPLICIT_ID_NAME.into(), json!(true));
-        }
-        let mut extras = json!({PLACEMENT_ID: record.id});
-        let previous_mesh = previous_meshes.remove(&record.id);
-        if let Some((None, node_index)) = &previous_mesh {
-            if record.asset_target.is_builtin_mesh() {
-                return Err(format!("节点 {} 的旧配方无法核验，不能覆盖标准网格", record.id));
-            }
-            let source = &document["nodes"][*node_index]["extras"][BUILTIN_RECIPE];
-            let fields = retained.entry(record.id.clone()).or_default();
-            if fields.insert("feathrise_builtin_source".into(), source.clone()).is_some() {
-                return Err(format!("节点 {} 已有历史网格来源，不能覆盖", record.id));
-            }
-        }
-        let mesh = match &record.asset_target {
-            ScenePlacementAssetTarget::WindZone { zone } => {
-                // 位置、朝向和全边长由标准 TRS 持有。空节点 extras 保存风级和过渡距离。
-                let zone = feathrise_scene_data::LocalWindZone::from(*zone);
-                // GLB 的 JSON 数字使用 f64，保存作者分位值以免展开 f32 的舍入误差。
-                let wind_grade = (f64::from(zone.wind_grade) * 100.0).round() / 100.0;
-                extras[WIND_ZONE] = json!({"wind_grade": wind_grade, "edge_fade": zone.edge_fade});
-                None
-            }
-            ScenePlacementAssetTarget::Light { light } => {
-                if let Some(rect) = light.rect_definition() {
-                    // glTF 的 KHR 扩展只承载点、聚光和方向光。矩形面光只用当前节点 extras 保存。
-                    extras[RECT_LIGHT] = json!(rect);
-                } else {
-                    node["extensions"][LIGHTS] = json!({ "light": lights.len() });
-                    let mut definition = existing_lights.authored.remove(&record.id).unwrap_or_else(|| json!({}));
-                    let fields = definition.as_object_mut().ok_or("GLB 灯光定义无效")?;
-                    for key in ["range", "spot"] { fields.remove(key); }
-                    fields.extend(json!(light).as_object().unwrap().clone());
-                    lights.push(definition);
-                }
-                None
-            }
-            target if target.is_builtin_mesh() => {
-                target.validate()?;
-                let recipe = builtin::encode(target)?;
-                let mesh = if let Some((Some(old), node_index)) = previous_mesh {
-                    let mesh = index(&document["nodes"][node_index]["mesh"])?;
-                    if &old != target || document["meshes"][mesh]["primitives"][0]["attributes"].get("TEXCOORD_0").is_none() {
-                        author_patch::append_author_mesh(&mut document, &mut bin, node_index, &record.id, &old, target)?
-                    } else { mesh }
-                } else {
-                    let key = (recipe.clone(), builtin_material(target));
-                    match recipes.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                        std::collections::hash_map::Entry::Vacant(entry) =>
-                            *entry.insert(resources.append(&mut document, &mut bin, target)?),
-                    }
-                };
-                builtin::bind(&mut extras, mesh, recipe, target);
-                Some(mesh)
-            }
-            ScenePlacementAssetTarget::Primitive { mesh, primitive: 0, material, collision }
-                if record.asset_path == asset_path => {
-                if mesh_materials(&document, *mesh as usize)?.as_slice() != [*material] {
-                    return Err(format!("场景 GLB 网格 {} 的材质已换代，请重新打开场景", record.id));
-                }
-                extras[COLLISION] = json!(collision);
-                Some(*mesh as usize)
-            }
-            ScenePlacementAssetTarget::Mesh { mesh, materials, collision }
-                if record.asset_path == asset_path => {
-                if mesh_materials(&document, *mesh as usize)?.as_slice() != materials.as_slice() {
-                    return Err(format!("场景 GLB 网格 {} 的图元或材质已换代，请重新打开场景", record.id));
-                }
-                extras[COLLISION] = json!(collision);
-                Some(*mesh as usize)
-            }
-            _ if record.asset_path == asset_path => return Err(format!("场景 GLB 内部引用 {} 无效", record.id)),
-            _ => None, // 共享资产在 GLB 内保存为带引用的空节点，由原摆放加载器实例化。
-        };
-        if let Some(mesh) = mesh {
-            node["mesh"] = json!(mesh);
-            if let Some(light) = existing_lights.attached.remove(&record.id) {
-                node["extensions"][LIGHTS] = json!({"light":lights.len()});
-                lights.push(light);
-            }
-            let field_map = fields.as_object_mut().expect("摆放记录总是对象");
-            field_map.remove("asset_path");
-            field_map.remove("asset_target");
-        }
-        extras[PLACEMENT_FIELDS] = json!(serde_json::to_string(&fields).map_err(|error| error.to_string())?);
-        if let Some(fields) = retained.remove(record.id.as_str()) {
-            extras.as_object_mut().unwrap().extend(fields);
-        }
-        node["extras"] = extras;
-        nodes.push(node);
-    }
-    for (mut node, light) in existing_lights.standalone {
-        node["extensions"][LIGHTS] = json!({"light":lights.len()});
-        lights.push(light);
-        nodes.push(node);
-    }
-    // 点光与聚光的光学参数只写进标准扩展。主场景重新编排节点时，一并重建所有光源索引。
-    if !lights.is_empty() {
-        document["extensions"][LIGHTS]["lights"] = json!(lights);
-        if document["extensionsUsed"].is_null() { document["extensionsUsed"] = json!([]); }
-        let used = document["extensionsUsed"].as_array_mut().ok_or("GLB extensionsUsed 无效")?;
-        if !used.iter().any(|extension| extension.as_str() == Some(LIGHTS)) { used.push(json!(LIGHTS)); }
-    } else if document["extensions"].get(LIGHTS).is_some() {
-        if let Some(extensions) = document["extensions"].as_object_mut() { extensions.remove(LIGHTS); }
-        for key in ["extensionsUsed", "extensionsRequired"] {
-            if let Some(used) = document[key].as_array_mut() {
-                used.retain(|extension| extension.as_str() != Some(LIGHTS));
-                if used.is_empty() { document.as_object_mut().unwrap().remove(key); }
-            }
-        }
-    }
-    if !bin.is_empty() {
-        if document["buffers"].is_null() {
-            document["buffers"] = json!([{"byteLength": bin.len()}]);
-        } else if document["buffers"][0]["uri"].is_null() {
-            document["buffers"][0]["byteLength"] = json!(bin.len());
-        } else {
-            return Err("场景 GLB 的第一个缓冲必须内嵌".into());
-        }
-    }
-    nodes[0]["extras"][GEOMETRY_HASH] = json!(geometry_hash(&document, &bin));
-    if let Some(targets) = previous_animation_targets {
-        rebind_animation_nodes(&mut document, &targets, &nodes)?;
-    }
-    document["nodes"] = json!(nodes);
-    let selected = document.get("scene").map(index).transpose()?.unwrap_or(0);
-    let mut scene = document["scenes"].get(selected).cloned().unwrap_or_else(|| json!({}));
-    scene.as_object_mut().ok_or("场景 GLB 的默认场景无效")?
-        .insert("nodes".into(), json!((0..nodes.len()).collect::<Vec<_>>()));
-    document["scenes"] = json!([scene]);
-    document["scene"] = json!(0);
-    match previous {
-        Some(bytes) => write_chunks_preserving(&document, &bin, bytes),
-        None => write_chunks(&document, &bin),
-    }
-}
-
-/// 交换或删除场景对象时按稳定 ID 重绑标准动画通道，保留采样器、时间、片段属性和 BIN。
-fn rebind_animation_nodes(
-    document: &mut Value, old: &[Option<String>], nodes: &[Value],
-) -> Result<(), String> {
-    let new: HashMap<_, _> = nodes.iter().enumerate().filter_map(|(index, node)| {
-        Some((node["extras"][PLACEMENT_ID].as_str()?, index))
-    }).collect();
-    let animations = document["animations"].as_array_mut().ok_or("场景 GLB 的动画列表无效")?;
-    for animation in animations.iter_mut() {
-        let channels = animation["channels"].as_array_mut().ok_or("场景 GLB 的动画通道无效")?;
-        for channel in channels.iter_mut() {
-            let Some(target) = channel["target"].get_mut("node") else { continue; };
-            let id = old.get(index(target)?).ok_or("场景 GLB 动画节点超出范围")?.as_deref();
-            *target = id.and_then(|id| new.get(id)).map_or(Value::Null, |index| json!(index));
-        }
-        channels.retain(|channel| channel["target"].get("node") != Some(&Value::Null));
-    }
-    animations.retain(|animation| animation["channels"].as_array().is_some_and(|channels| !channels.is_empty()));
-    if animations.is_empty() {
-        document.as_object_mut().expect("已读取的 GLB JSON 根是对象").remove("animations");
-    }
-    Ok(())
+    let mut bin = Vec::new();
+    let nodes = author_patch::encode_nodes(&mut document, &mut bin, asset_path, &placements.placements, &HashMap::new(), 0)?;
+    document["scenes"][0]["nodes"] = json!((0..=nodes.len()).collect::<Vec<_>>());
+    document["nodes"].as_array_mut().unwrap().extend(nodes);
+    crate::references::repair_document(&mut document)?;
+    document["nodes"][0]["extras"][GEOMETRY_HASH] = json!(geometry_hash(&document, &bin));
+    write_chunks(&document, &bin)
 }
 
 fn builtin_material(target: &ScenePlacementAssetTarget) -> ([u8; 3], u16, bool) {
@@ -701,6 +449,7 @@ pub fn rebind_scene_uri_geometry_hash(
         || ["buffers", "images"].iter().any(|k| !uri_changes_only(&before[*k], &after[*k])) {
         return Err("外链重定位同时改变了场景几何或材质内容".into());
     }
+    crate::references::validate_document(after)?;
     let mut old = geometry_digest(before);
     let mut next = geometry_digest(after);
     let start = input.stream_position().map_err(|e| e.to_string())?;
@@ -739,7 +488,15 @@ fn geometry_hash(document: &Value, bin: &[u8]) -> String {
     scene_geometry_hash(document, [bin])
 }
 
-fn read_chunks(bytes: &[u8]) -> Result<(Value, &[u8]), String> {
+pub(crate) fn read_chunks(bytes: &[u8]) -> Result<(Value, &[u8]), String> {
+    let (json, bin) = split_chunks(bytes, |_| {})?;
+    let document = serde_json::from_slice::<feathrise_scene_data::unique_json::UniqueValue>(json)
+        .map_err(|error| error.to_string())?.0;
+    Ok((document, bin))
+}
+
+/// 回写未知块只需要核对块头、范围和对齐，复用同一游标，避免再次反序列化整份节点图。
+fn split_chunks<'a>(bytes: &'a [u8], mut unknown: impl FnMut(&'a [u8])) -> Result<(&'a [u8], &'a [u8]), String> {
     fn word(bytes: &[u8], start: usize) -> Result<u32, String> {
         let word = bytes.get(start..start + 4).ok_or("场景 GLB 文件不完整")?;
         Ok(u32::from_le_bytes(word.try_into().expect("固定四字节")))
@@ -760,12 +517,10 @@ fn read_chunks(bytes: &[u8]) -> Result<(Value, &[u8]), String> {
             return Err("场景 GLB 数据块未四字节对齐".into());
         }
         match kind {
-            JSON_CHUNK if offset == 12 => {
-                document = Some(serde_json::from_slice(chunk).map_err(|error| error.to_string())?);
-            }
+            JSON_CHUNK if offset == 12 => document = Some(chunk),
             BIN_CHUNK if document.is_some() && bin.is_none() => bin = Some(chunk),
             JSON_CHUNK | BIN_CHUNK => return Err("场景 GLB 包含重复的数据块".into()),
-            _ => {} // GLB 允许其他数据块；读取场景时忽略，但后续保存必须保留其原字节。
+            _ => unknown(&bytes[offset..end]), // 保留完整块头及原始字节。
         }
         offset = end;
     }
@@ -797,20 +552,12 @@ fn write_chunks(document: &Value, bin: &[u8]) -> Result<Vec<u8>, String> {
 
 /// 非 JSON/BIN 数据块属于源文件，场景作者事务不能重建或丢弃它们。
 fn unknown_chunks(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
-    read_chunks(bytes)?; // 统一校验头、总长、块边界、四字节对齐和重复标准块。
     let mut result = Vec::new();
-    let mut offset = 12;
-    while offset < bytes.len() {
-        let length = u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("已校验块头")) as usize;
-        let end = offset + 8 + length;
-        let kind = &bytes[offset + 4..offset + 8];
-        if kind != JSON_CHUNK && kind != BIN_CHUNK { result.push(&bytes[offset..end]); }
-        offset = end;
-    }
+    split_chunks(bytes, |chunk| result.push(chunk))?;
     Ok(result)
 }
 
-fn write_chunks_preserving(document: &Value, bin: &[u8], original: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn write_chunks_preserving(document: &Value, bin: &[u8], original: &[u8]) -> Result<Vec<u8>, String> {
     let chunks = unknown_chunks(original)?;
     let mut bytes = write_chunks(document, bin)?;
     for chunk in chunks { bytes.extend_from_slice(chunk); }
@@ -1070,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn local_lights_round_trip_standard_nodes_and_reindex_after_deletion() {
+    fn local_lights_preserve_indices_and_leave_the_default_scene_after_detach() {
         let mut draft = dock();
         let mut point = draft.placements[0].clone();
         point.id = "courtyard-point".into();
@@ -1090,15 +837,20 @@ mod tests {
         for count in [2, 1, 0] {
             let (gltf, _) = read_chunks(&bytes).unwrap();
             let lights = &gltf["extensions"][LIGHTS]["lights"];
-            assert_eq!(lights.as_array().map_or(0, Vec::len), count);
-            assert_eq!(gltf["extensionsUsed"].as_array().is_some_and(|used| used.contains(&json!(LIGHTS))), count > 0);
-            if count > 0 {
-                assert_eq!(gltf["nodes"][2]["extensions"][LIGHTS]["light"], 0);
-                assert_eq!(lights[count-1]["type"], "spot");
-                assert_eq!(lights[count-1]["intensity"], 450.0);
-                assert!(lights[count-1].get("range").is_none());
-            }
-            let rect = &gltf["nodes"][draft.placements.len()];
+            assert_eq!(lights.as_array().map_or(0, Vec::len), 2);
+            assert!(gltf["extensionsUsed"].as_array().unwrap().contains(&json!(LIGHTS)));
+            assert_eq!(gltf["nodes"][2]["extensions"][LIGHTS]["light"], 0);
+            assert_eq!(gltf["nodes"][3]["extensions"][LIGHTS]["light"], 1);
+            assert_eq!(lights[0]["type"], "point");
+            assert_eq!(lights[1]["type"], "spot");
+            assert_eq!(lights[1]["intensity"], 450.0);
+            assert!(lights[1].get("range").is_none());
+            let roots = gltf["scenes"][0]["nodes"].as_array().unwrap();
+            assert_eq!(roots.contains(&json!(2)), count == 2);
+            assert_eq!(roots.contains(&json!(3)), count > 0);
+            assert!(roots.contains(&json!(4)));
+            crate::references::validate_document(&gltf).unwrap();
+            let rect = &gltf["nodes"][4];
             assert!(rect.get("mesh").is_none() && rect.get("extensions").is_none());
             assert_eq!(rect["extras"][RECT_LIGHT], json!({
                 "color":[0.75,0.5,1.0], "intensity":1_800.0, "range":12.0, "width":2.0, "height":1.5,
@@ -1123,7 +875,7 @@ mod tests {
             assert!(ScenePlacementAssetTarget::from_rect_light([1.0; 3], 1.0, 5.0, width, height).is_err());
         }
         let (mut gltf, bin) = read_chunks(&bytes).unwrap();
-        gltf["nodes"][2]["extras"][RECT_LIGHT]["height"] = json!(-1.0);
+        gltf["nodes"][4]["extras"][RECT_LIGHT]["height"] = json!(-1.0);
         let invalid = write_chunks(&gltf, bin).unwrap();
         assert!(read_scene_placements(&invalid, PATH).unwrap_err().contains("window-rect"));
 
@@ -1193,7 +945,10 @@ mod tests {
         assert_eq!(definition(&document["nodes"][1])["extras"]["mesh_emitter"], true);
         assert_eq!(definition(&document["nodes"][2])["extras"]["blender_link"], "ceiling");
         assert_eq!(definition(&document["nodes"][3])["type"], "directional");
-        let sun = node_transform(&document["nodes"][3]).unwrap().transform_point3(Vec3::ZERO);
+        assert_eq!(document["nodes"][1]["children"], json!([3]));
+        assert_eq!(document["nodes"][3], incoming["nodes"][3]);
+        let world = node_transform(&document["nodes"][1]).unwrap() * node_transform(&document["nodes"][3]).unwrap();
+        let sun = world.transform_point3(Vec3::ZERO);
         assert!(sun.abs_diff_eq(Vec3::new(0.25,1.4,-15.0), 0.0001));
     }
 

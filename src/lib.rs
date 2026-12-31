@@ -7,6 +7,8 @@ pub mod app;
 pub mod project;
 pub use project::editor_component::{EditorComponentAppExt, EditorAssetPath, EditorPlacementId};
 pub use feathrise_scene::ScenePlacementInstance;
+/// 离线检查 GLB 的场景层级和资源引用，或生成保留已脱离动画目标的新候选。
+pub use feathrise_scene_content::references as glb_references;
 /// 工程和无地图角色宿主共享控制器、骨架、服装与挂点接口。
 pub use feathrise_character::{character_animation, humanoid, rig, sockets, two_bone, wearables};
 /// 工具可以直接操作作者几何与网格布局，无需注册场景插件。

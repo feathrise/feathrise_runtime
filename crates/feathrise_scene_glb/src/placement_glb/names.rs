@@ -30,11 +30,13 @@ pub fn scene_glb_name(document: &Value, id: &str) -> Result<Option<String>, Stri
 pub fn set_scene_glb_name(document: &mut Value, id: &str, name: &str) -> Result<bool, String> {
     if name.trim().is_empty() { return Err("主场景名称不能为空".into()); }
     let scene = scene_index(document, id)?;
+    // 旧摆放名称迁移可能改变动画目标路径，须在校验保留场景之前完成。
+    let normalized = normalize_placement_names(document)?;
+    let repaired = crate::references::repair_document(document)?;
     let title = &mut document["scenes"][scene];
-    let mut changed = title["name"].as_str() != Some(name);
+    let changed = title["name"].as_str() != Some(name);
     if changed { title["name"] = json!(name); }
-    changed |= normalize_placement_names(document)?;
-    Ok(changed)
+    Ok(changed || normalized || repaired)
 }
 
 #[cfg(test)]
@@ -69,12 +71,14 @@ pub fn sync_scene_glb_names(bytes: &[u8], id: &str, name: &str) -> Result<Option
 
 pub(super) fn normalize_placement_names(document: &mut Value) -> Result<bool, String> {
     let mut changed = false;
-    for node in document["nodes"].as_array_mut().ok_or("场景缺少节点")? {
+    // 名称迁移只触及当前场景，其他场景与尚未恢复的节点按原值保留。
+    for (index, _) in author_patch::nodes_in_order(document)? {
+        let node = &mut document["nodes"][index];
         let extras = &node["extras"];
         let Some(id) = extras[PLACEMENT_ID].as_str() else { continue; };
         let Some(encoded) = extras[PLACEMENT_FIELDS].as_str() else { continue; };
-        let mut fields: Value = serde_json::from_str(encoded)
-            .map_err(|error| format!("摆放 {id} 的属性无效：{error}"))?;
+        let mut fields = serde_json::from_str::<feathrise_scene_data::unique_json::UniqueValue>(encoded)
+            .map_err(|error| format!("摆放 {id} 的属性无效：{error}"))?.0;
         let Some(editor) = fields.get_mut("editor").and_then(Value::as_object_mut) else { continue; };
         let Some(legacy) = editor.remove("name") else { continue; };
         let legacy = legacy.as_str().ok_or("旧摆放名称不是字符串")?;

@@ -5,7 +5,11 @@ mod placements; // 一份主场景候选内合并网格与摆放，不重排节�
 mod node_graph; // 在保留原始层级与引用的前提下同步摆放增删和排序。
 mod node_templates; // 复用场景写入器生成节点并受检追加资产。
 mod node_update; // 合并已知摆放字段，保留未知扩展数据。
-pub use placements::replace_scene_author_placements;
+mod removal; // 显式删除只回收通过全图引用检查的节点，普通移除仍保留可恢复内容。
+pub use removal::{check_glb_cleanup_extension, known_glb_extension};
+pub(super) use node_templates::encode_nodes;
+pub(super) use placements::{nodes_in_order, resave_placements};
+pub use placements::{replace_scene_author_placements, replace_scene_author_placements_with_deletions};
 
 use super::*;
 
@@ -31,6 +35,7 @@ struct AuthorMeshEdit<'a> {
 
 fn replace_scene_author_mesh_batch(bytes: &[u8], edits: &[AuthorMeshEdit<'_>]) -> Result<Option<Vec<u8>>, String> {
     let (mut document, original_bin) = read_chunks(bytes)?;
+    let repaired = crate::references::repair_document(&mut document)?;
     let marker = scene_marker(&document)?.ok_or("场景 GLB 缺少作者根")?;
     // 只读取可核验的作者配方；其他原生节点可以包含多图元或不可分解仿射。
     let mut expected = author_reader::inspect(&document, original_bin)?
@@ -52,13 +57,15 @@ fn replace_scene_author_mesh_batch(bytes: &[u8], edits: &[AuthorMeshEdit<'_>]) -
             changed = true;
         }
     }
-    if !changed { return Ok(None); }
+    if !changed { return repaired.then(|| write_chunks_preserving(&document, &bin, bytes)).transpose(); }
     if bin.len() != original_bin.len() { document["buffers"][0]["byteLength"] = json!(bin.len()); }
+    crate::references::validate_document(&document)?;
     document["nodes"][marker]["extras"][GEOMETRY_HASH] = json!(geometry_hash(&document, &bin));
     let result = write_chunks_preserving(&document, &bin, bytes)?;
 
     // 读回逐项检查旧资产、未知字段与所有配方；不要求无关原生节点能变成摆放记录。
-    let (original, old_bin) = read_chunks(bytes)?;
+    let (mut original, old_bin) = read_chunks(bytes)?;
+    crate::references::repair_document(&mut original)?;
     let (reopened, new_bin) = read_chunks(&result)?;
     let restored = author_reader::inspect(&reopened, new_bin)?.ok_or("作者网格补丁的配方校验失效")?;
     if restored.scene_id != expected.scene_id || restored.records != expected.records
@@ -212,6 +219,7 @@ pub fn rebind_scene_animation_geometry_hash(original: &[u8], updated: &[u8]) -> 
         || !(first_buffer || same_buffers(&before["buffers"], &after["buffers"], new_bin.len()))
         || unknown_chunks(original)? != unknown_chunks(updated)?
     { return Err("动画事务同时修改了场景几何，不能刷新作者配方校验".into()); }
+    crate::references::repair_document(&mut after)?;
     after["nodes"][marker]["extras"][GEOMETRY_HASH] = json!(geometry_hash(&after, new_bin));
     let result = write_chunks_preserving(&after, new_bin, updated)?;
     // 重新读取能证明更新前有效的作者配方仍可恢复，而不是只改了一段 hash 字符串。
@@ -263,8 +271,8 @@ fn has_scene_marker(bytes: &[u8]) -> Result<bool, String> {
     let length = u32::from_le_bytes(bytes.get(12..16).ok_or("GLB 结构数据块不完整")?
         .try_into().expect("固定四字节")) as usize;
     let end = 20_usize.checked_add(length).ok_or("GLB 结构数据块长度溢出")?;
-    let document: Value = serde_json::from_slice(bytes.get(20..end).ok_or("GLB 结构数据块越界")?)
-        .map_err(|error| error.to_string())?;
+    let document = serde_json::from_slice::<feathrise_scene_data::unique_json::UniqueValue>(
+        bytes.get(20..end).ok_or("GLB 结构数据块越界")?).map_err(|error| error.to_string())?.0;
     Ok(scene_marker(&document)?.is_some())
 }
 

@@ -141,6 +141,8 @@ fn install(app: &mut App) {
 
 场景目录、清单、旧摆放 JSON、传送、植被、水域和边界 JSON 使用格式 2，地表 JSON 使用格式 3。启动前可用 `validate_saved_scene` 校验指定场景。需要支持取消时，使用 `validate_saved_scene_with_check` 或 `validate_saved_startup_with_check`。
 
+**GLB 引用检查**　对已读入的 GLB 字节调用 `feathrise_runtime::glb_references::inspect_glb_references` 可定位未挂载节点和失去层级路径的动画通道。交付前用 `validate_glb_references` 校验引用。若仅缺路径，`repair_glb_references` 会返回一份把相关原层级放进非默认场景的候选，保留其他节点、动画与二进制数据。目标不存在、归属不清或有其他失效引用时返回错误。三个函数都不写文件，调用方仍需核对外链与磁盘版本。离线用法见[命令行示例](crates/feathrise_scene_glb/examples/glb_references.rs)。
+
 **地形与环境**　高度地形按相机距离选择细节层级，局部体素地形支持洞穴和悬挑。场景可组合 GPU 植被、静水、河流、天气和昼夜变化。
 
 **模型复用与热更新**　多个摆放可共用 GLB，分别设置变换、显示和碰撞 LOD。可复用的直挂网格和图元仅更新来源版本时，保留实体、附属节点和工程自定义材质。新网格和材质就绪后整批切换，取消或网格被其他系统接管时保持原状。完整场景换源和静态碰撞重建也会先准备再切换。

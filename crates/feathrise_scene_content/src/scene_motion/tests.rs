@@ -77,11 +77,10 @@ fn scene_motion_uses_standard_glb_after_placement_reordering() {
     let saved_glb = Glb::from_slice(&saved).unwrap();
     let mut rebound: Value = serde_json::from_slice(&saved_glb.json).unwrap();
     let contents = saved_glb.bin.as_deref().unwrap();
-    assert_eq!(rebound["animations"][0]["channels"][0]["target"]["node"], 1);
-    assert_eq!(rebound["animations"][1]["channels"][1]["target"]["node"], 2);
-    assert_eq!(rebound["animations"][2]["channels"][0]["target"]["node"], 1);
-    assert_eq!(rebound["animations"][1]["samplers"], document["animations"][1]["samplers"]);
-    assert_eq!(rebound["nodes"][2]["extras"]["feathrise_motion_collider"],
+    // 重排只调整默认场景根的顺序，独立片段与场景片段共用的原节点索引保持不变。
+    assert_eq!(rebound["animations"], document["animations"]);
+    assert_eq!(rebound["scenes"][0]["nodes"], json!([0,2,1]));
+    assert_eq!(rebound["nodes"][1]["extras"]["feathrise_motion_collider"],
         document["nodes"][1]["extras"]["feathrise_motion_collider"]);
     assert_eq!(contents, bin);
 

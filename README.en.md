@@ -141,6 +141,8 @@ Sample sockets or trajectories in `PostUpdate` before `AuthorRuntimePreviewCaptu
 
 The catalog, manifests, legacy placements, portals, vegetation, water, and boundaries use JSON format 2. Terrain surface JSON uses format 3. Call `validate_saved_scene` to check a specific scene before launch. For cancellable checks, use `validate_saved_scene_with_check` or `validate_saved_startup_with_check`.
 
+**GLB reference checks.** Pass the GLB bytes to `feathrise_runtime::glb_references::inspect_glb_references` to find detached nodes and animation channels without a scene path. Use `validate_glb_references` before delivery. If the only issue is a missing path, `repair_glb_references` returns a candidate that retains the original hierarchy in a non-default scene and preserves the other nodes, animation and binary data. Missing targets, ambiguous ownership or broken references return an error. All three functions work in memory. Check external files and the source revision before saving. See the [command-line example](crates/feathrise_scene_glb/examples/glb_references.rs).
+
 **Terrain and environment.** Height terrain adjusts detail with camera distance. Local voxel terrain supports caves and overhangs. Scenes can combine GPU vegetation, still water, rivers, weather, and a day/night cycle.
 
 **Model instances and hot reload.** Instances can share a GLB with independent transforms, display LOD and collision LOD. On source updates, reusable meshes and primitives keep their entities, children and custom materials. New meshes and materials take effect together. Cancellation or an external mesh replacement preserves the current state. Full scene replacements and static collision rebuilds also prepare the next batch before switching.

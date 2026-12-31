@@ -89,6 +89,7 @@ pub fn rebind_scene_native_geometry_hash(
     {
         return Err("原生网格事务修改了已有场景数据，不能刷新作者配方校验".into());
     }
+    crate::references::repair_document(&mut after)?;
     after["nodes"][marker]["extras"][GEOMETRY_HASH] = json!(geometry_hash(&after, new_bin));
     let rebound = write_chunks_preserving(&after, new_bin, updated)?;
     let (restored_document, restored_bin) = read_chunks(&rebound)?;
