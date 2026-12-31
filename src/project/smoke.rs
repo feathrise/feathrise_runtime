@@ -239,6 +239,7 @@ fn snapshot(world: &mut World, passed: bool, reason: &str, portals: portals::Rep
             });
             serde_json::json!({
                 "id":instance.id(),"position":transform.translation().to_array(),
+                "rendered_rgb":crate::project::validation_placement_rgb(world, root),
                 "asset_target":instance.asset_target(),"rendered_light":light,"wind_zone":wind_zone,
             })
         });

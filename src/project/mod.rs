@@ -19,6 +19,10 @@ mod validation_readiness;
 mod validation_height_source;
 #[cfg(feature = "validation")]
 pub use validation_height_source::validation_height_fingerprint;
+#[cfg(feature = "validation")]
+mod validation_placement;
+#[cfg(feature = "validation")]
+pub use validation_placement::validation_placement_rgb;
 mod startup;
 mod startup_color;
 

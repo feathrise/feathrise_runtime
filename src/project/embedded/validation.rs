@@ -237,15 +237,17 @@ fn capture_ready(world: &mut World) {
     let base = format!("{}-{}-{mode}", std::process::id(), state.revision);
     let placements = world
         .query::<(
+            Entity,
             &feathrise_scene::ScenePlacementInstance,
             &GlobalTransform,
         )>()
         .iter(world)
-        .filter(|(instance, _)| instance.is_active())
+        .filter(|(_, instance, _)| instance.is_active())
         .take(128)
-        .map(|(instance, transform)| {
+        .map(|(root, instance, transform)| {
             serde_json::json!({ "id":instance.id(), "scene_id":instance.scene_id().as_str(),
-            "position":transform.translation().to_array(), "asset_target":instance.asset_target() })
+            "position":transform.translation().to_array(), "asset_target":instance.asset_target(),
+            "rendered_rgb":crate::project::validation_placement_rgb(world, root) })
         })
         .collect::<Vec<_>>();
     let author_view = super::author_view::evidence(world, identity.author_view);
