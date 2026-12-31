@@ -275,7 +275,7 @@ fn validate_mesh(
         for part in &lod.parts {
             if !part_ids.insert(part.part_id)
                 || !safe_asset_path(&part.mesh_path)
-                || !safe_asset_path(&part.material_path)
+                || (!part.material_path.is_empty() && !safe_asset_path(&part.material_path))
                 || !validate_mesh_derivation(&part.mesh_derivation)
                 || !validate_material_overrides(&part.material_overrides)
                 || !finite_slice(&part.transform.translation)
@@ -295,6 +295,8 @@ fn validate_mesh(
             {
                 return Err(format!("植被预设 {} 包含无效 Mesh 部件", preset.id)); // 资产路径和全部变换必须可安全加载。
             }
+            part.material_source()
+                .map_err(|e| format!("植被预设 {} 部件 {}：{e}", preset.id, part.part_id))?;
         }
     }
     if !validate_collision(collision) {

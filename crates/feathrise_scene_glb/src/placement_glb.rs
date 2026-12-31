@@ -1,9 +1,12 @@
 //! 场景摆放 GLB 的读写。节点变换和真实网格是 Blender 与 Feathrise 共用的作者源。
 
 mod author_patch; // 在完整版本校验后只追加作者网格，并保护动画保存时的配方身份。
+mod builtin; // 标准图元与作者点面、PBR 离散值的双向核验。
+mod names;
+pub use names::{read_scene_glb_name, scene_glb_name, set_scene_glb_name, sync_scene_glb_names};
 pub use author_patch::{rebind_scene_animation_geometry_hash, replace_scene_author_mesh,
     read_scene_author_mesh_node, rebind_scene_native_geometry_hash, replace_scene_author_placements, scene_node_has_valid_author_recipe,
-    verify_scene_author_geometry_preserved};
+    scene_has_verified_author_geometry, verify_scene_author_geometry_preserved};
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,6 +27,8 @@ const GEOMETRY_HASH: &str = "feathrise_geometry_hash";
 const PLACEMENT_ID: &str = "feathrise_id";
 const COLLISION: &str = "feathrise_collision";
 const PLACEMENT_FIELDS: &str = "feathrise_placement";
+// 兼容旧文件把 ID 写入空名称的约定。仅作者主动取名为 ID 时保存意图，不复制名称。
+const EXPLICIT_ID_NAME: &str = "explicit_id_name";
 const BUILTIN_RECIPE: &str = "feathrise_builtin";
 const BUILTIN_MESH: &str = "feathrise_builtin_mesh";
 const LIGHTS: &str = "KHR_lights_punctual";
@@ -56,14 +61,11 @@ pub fn read_scene_placements(bytes: &[u8], asset_path: &str) -> Result<ScenePlac
     if marker[SCENE_VERSION].as_u64() != Some(u64::from(SCENE_SCHEMA_VERSION)) {
         return Err(format!("场景 {scene_id} 的 GLB 格式版本无效"));
     }
-    let preserve_recipes = marker[GEOMETRY_HASH]
-        .as_str()
-        .is_some_and(|expected| expected == geometry_hash(&document, bin));
+    let mut recipes = builtin::Reader::new(&document, bin, marker);
     let mut ids = HashSet::new();
     let mut placements = Vec::new();
-    let mut recipes = HashMap::new();
     visit_nodes(nodes, roots, |node, world| {
-        if let Some(record) = read_node(&document, node, world, asset_path, preserve_recipes, &mut recipes)? {
+        if let Some(record) = read_node(&document, node, world, asset_path, &mut recipes)? {
             if !ids.insert(record.id.clone()) {
                 return Err(format!("场景 {scene_id} 的摆放 ID {} 重复", record.id));
             }
@@ -138,13 +140,18 @@ fn placement_identity(node: &Value, mesh: bool, local_light: bool, wind: bool) -
         .map(Some).ok_or_else(|| "新增的 GLB 网格、灯光或风区节点需要名称".into())
 }
 
+fn collision(extras: &Value) -> bool {
+    extras[COLLISION].as_bool()
+        .or_else(|| extras[COLLISION].as_u64().map(|value| value != 0))
+        .unwrap_or(false)
+}
+
 fn read_node<'a>(
     document: &'a Value,
     node: &'a Value,
     transform: Mat4,
     asset_path: &str,
-    preserve_recipes: bool,
-    recipes: &mut HashMap<&'a str, ScenePlacementAssetTarget>,
+    recipes: &mut builtin::Reader<'a>,
 ) -> Result<Option<ScenePlacementRecord>, String> {
     let extras = &node["extras"];
     let owned_mesh = node.get("mesh").map(index).transpose()?;
@@ -179,7 +186,7 @@ fn read_node<'a>(
     fields["translation"] = json!(translation);
     fields["yaw_degrees"] = json!(0.0);
     fields["scale"] = json!(scale);
-    if let Some(name) = name.filter(|name| Some(*name) != custom_id) {
+    if let Some(name) = name.filter(|name| Some(*name) != custom_id || fields[EXPLICIT_ID_NAME] == true) {
         if fields["editor"].is_null() {
             fields["editor"] = json!({});
         }
@@ -187,29 +194,11 @@ fn read_node<'a>(
             .insert("name".to_owned(), json!(name));
     }
     let target = if let Some(mesh) = owned_mesh {
-        let collision = extras[COLLISION].as_bool()
-            .or_else(|| extras[COLLISION].as_u64().map(|value| value != 0))
-            .unwrap_or(false);
+        let collision = collision(extras);
         let materials = mesh_materials(document, mesh)?;
-        let mesh_matches = extras[BUILTIN_MESH].as_u64() == Some(mesh as u64);
-        let recipe = if let Some(encoded) = extras[BUILTIN_RECIPE].as_str().filter(|_| preserve_recipes && mesh_matches) {
-            // 相同配方跨摆放复用已验证 Arc 几何，不重复解码、三角化或构建空间索引。
-            let target = match recipes.entry(encoded) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let decoded = serde_json::from_str::<ScenePlacementAssetTarget>(encoded)
-                        .map_err(|error| format!("节点 {id} 的内置网格参数无效：{error}"))?;
-                    entry.insert(decoded).clone()
-                }
-            };
-            Some(target)
-        } else {
-            None
-        };
-        let target = if let Some(recipe) = recipe.filter(|target| materials.len() == 1
-            && target.is_builtin_mesh() && builtin_material(target).2 == collision) {
+        let recipe = recipes.read(document, node, mesh).map_err(|error| format!("节点 {id}：{error}"))?;
+        let target = if let Some(recipe) = recipe.filter(|target| builtin_material(target).2 == collision) {
             fields["asset_path"] = json!("");
-            recipe.validate()?;
             recipe
         } else {
             fields["asset_path"] = json!(asset_path);
@@ -319,9 +308,9 @@ pub fn write_scene_placements_glb(
     } else {
         (json!({"asset": {"version": "2.0", "generator": "Feathrise"}}), &[][..])
     };
-    let previous_hash = geometry_hash(&document, previous_bin);
     let mut bin = previous_bin.to_vec();
     let mut recipes = HashMap::new();
+    let mut resources = BuiltinResources::default();
     let existing_nodes = document["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut existing_lights = ExistingLights::read(&document, existing_nodes)?;
     let previous_animation_targets = (!document["animations"].is_null()).then(|| {
@@ -335,15 +324,28 @@ pub fn write_scene_placements_glb(
         node["extras"][SCENE_ID].as_str() == Some(placements.scene_id.as_str())
             && node["extras"]["feathrise_scene_animation"].as_bool() == Some(true)
     });
-    let motion_colliders: HashMap<_, _> = existing_nodes.iter().filter_map(|node| {
-        Some((node["extras"][PLACEMENT_ID].as_str()?.to_owned(),
-            node["extras"].get("feathrise_motion_collider")?.clone()))
+    let mut retained: HashMap<_, _> = existing_nodes.iter().filter_map(|node| {
+        let extras = &node["extras"];
+        let fields = ["feathrise_motion_collider", "feathrise_builtin_source"].into_iter()
+            .filter_map(|key| extras.get(key).map(|value| (key.to_owned(), value.clone())))
+            .collect::<serde_json::Map<_, _>>();
+        if fields.is_empty() { return None; }
+        Some((extras[PLACEMENT_ID].as_str()?.to_owned(), fields))
     }).collect();
-    if existing_nodes.iter().any(|node| node["extras"][SCENE_ID].as_str() == Some(placements.scene_id.as_str())
-        && node["extras"][GEOMETRY_HASH].as_str() == Some(previous_hash.as_str())) {
-        for node in existing_nodes {
-            if let (Some(recipe), Some(mesh)) = (node["extras"][BUILTIN_RECIPE].as_str(), node.get("mesh")) {
-                recipes.insert(recipe.to_owned(), index(mesh)?);
+    // 原网格按摆放身份复用，不能用相同几何配方把独立材质、纹理或扩展合并。
+    let mut previous_meshes = HashMap::new();
+    if let Some(marker) = existing_nodes.iter().map(|node| &node["extras"])
+        .find(|extras| extras[SCENE_ID].as_str() == Some(placements.scene_id.as_str())) {
+        let mut reader = builtin::Reader::new(&document, previous_bin, marker);
+        for (node_index, node) in existing_nodes.iter().enumerate() {
+            let extras = &node["extras"];
+            if extras.get(BUILTIN_RECIPE).is_none() { continue; }
+            let id = extras[PLACEMENT_ID].as_str().ok_or("旧内置配方缺少摆放身份，不能按名称猜测来源")?;
+            let mesh = index(node.get("mesh").ok_or("旧内置配方缺少网格绑定")?)?;
+            let target = reader.read(&document, node, mesh).map_err(|e| format!("节点 {id}：{e}"))?
+                .filter(|target| builtin_material(target).2 == collision(extras));
+            if previous_meshes.insert(id.to_owned(), (target, node_index)).is_some() {
+                return Err(format!("旧内置网格的节点身份 {id} 重复"));
             }
         }
     }
@@ -374,14 +376,29 @@ pub fn write_scene_placements_glb(
         for key in ["id", "translation", "yaw_degrees", "scale"] {
             field_map.remove(key);
         }
-        // GLB 中旋转以节点为准。移除只在旧 JSON 记录中使用的余量。
+        // GLB 的名称和旋转只由标准节点持有。旧 JSON 摆放仍保留完整 editor 记录。
         if let Some(editor) = field_map.get_mut("editor").and_then(Value::as_object_mut) {
             editor.remove("rotation_offset");
+            editor.remove("name");
             if editor.is_empty() {
                 field_map.remove("editor");
             }
         }
+        if record.editor.name == record.id {
+            field_map.insert(EXPLICIT_ID_NAME.into(), json!(true));
+        }
         let mut extras = json!({PLACEMENT_ID: record.id});
+        let previous_mesh = previous_meshes.remove(&record.id);
+        if let Some((None, node_index)) = &previous_mesh {
+            if record.asset_target.is_builtin_mesh() {
+                return Err(format!("节点 {} 的旧配方无法核验，不能覆盖标准网格", record.id));
+            }
+            let source = &document["nodes"][*node_index]["extras"][BUILTIN_RECIPE];
+            let fields = retained.entry(record.id.clone()).or_default();
+            if fields.insert("feathrise_builtin_source".into(), source.clone()).is_some() {
+                return Err(format!("节点 {} 已有历史网格来源，不能覆盖", record.id));
+            }
+        }
         let mesh = match &record.asset_target {
             ScenePlacementAssetTarget::WindZone { zone } => {
                 // 位置、朝向和全边长由标准 TRS 持有。空节点 extras 保存风级和过渡距离。
@@ -407,15 +424,21 @@ pub fn write_scene_placements_glb(
             }
             target if target.is_builtin_mesh() => {
                 target.validate()?;
-                let recipe = serde_json::to_string(target).map_err(|error| error.to_string())?;
-                let mesh = if let Some(mesh) = recipes.get(&recipe) { *mesh } else {
-                    let mesh = append_builtin(&mut document, &mut bin, target)?;
-                    recipes.insert(recipe.clone(), mesh);
-                    mesh
+                let recipe = builtin::encode(target)?;
+                let mesh = if let Some((Some(old), node_index)) = previous_mesh {
+                    let mesh = index(&document["nodes"][node_index]["mesh"])?;
+                    if &old != target || document["meshes"][mesh]["primitives"][0]["attributes"].get("TEXCOORD_0").is_none() {
+                        author_patch::append_author_mesh(&mut document, &mut bin, node_index, &record.id, &old, target)?
+                    } else { mesh }
+                } else {
+                    let key = (recipe.clone(), builtin_material(target));
+                    match recipes.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) =>
+                            *entry.insert(resources.append(&mut document, &mut bin, target)?),
+                    }
                 };
-                extras[BUILTIN_RECIPE] = json!(recipe);
-                extras[BUILTIN_MESH] = json!(mesh);
-                extras[COLLISION] = json!(builtin_material(target).2);
+                builtin::bind(&mut extras, mesh, recipe, target);
                 Some(mesh)
             }
             ScenePlacementAssetTarget::Primitive { mesh, primitive: 0, material, collision }
@@ -448,8 +471,8 @@ pub fn write_scene_placements_glb(
             field_map.remove("asset_target");
         }
         extras[PLACEMENT_FIELDS] = json!(serde_json::to_string(&fields).map_err(|error| error.to_string())?);
-        if let Some(collider) = motion_colliders.get(record.id.as_str()) {
-            extras["feathrise_motion_collider"] = (*collider).clone();
+        if let Some(fields) = retained.remove(record.id.as_str()) {
+            extras.as_object_mut().unwrap().extend(fields);
         }
         node["extras"] = extras;
         nodes.push(node);
@@ -488,7 +511,11 @@ pub fn write_scene_placements_glb(
         rebind_animation_nodes(&mut document, &targets, &nodes)?;
     }
     document["nodes"] = json!(nodes);
-    document["scenes"] = json!([{"nodes": (0..nodes.len()).collect::<Vec<_>>() }]);
+    let selected = document.get("scene").map(index).transpose()?.unwrap_or(0);
+    let mut scene = document["scenes"].get(selected).cloned().unwrap_or_else(|| json!({}));
+    scene.as_object_mut().ok_or("场景 GLB 的默认场景无效")?
+        .insert("nodes".into(), json!((0..nodes.len()).collect::<Vec<_>>()));
+    document["scenes"] = json!([scene]);
     document["scene"] = json!(0);
     match previous {
         Some(bytes) => write_chunks_preserving(&document, &bin, bytes),
@@ -531,14 +558,41 @@ fn builtin_material(target: &ScenePlacementAssetTarget) -> ([u8; 3], u16, bool) 
     }
 }
 
-fn append_builtin(
-    document: &mut Value,
-    bin: &mut Vec<u8>,
-    target: &ScenePlacementAssetTarget,
-) -> Result<usize, String> {
-    let geometry = target.editable_geometry().ok_or("内置几何无效")?;
-    // 与显示网格共用面角顺序和逐三角法线。作者线框和预览 UV 只在构造 Bevy 网格时生成。
-    let surface = feathrise_scene_data::mesh::expand_triangles(&geometry);
+// 只复用本次由内置写入器创建的资源，不能按颜色合并外来材质或丢掉独立贴图和扩展。
+#[derive(Default)]
+struct BuiltinResources {
+    geometry: HashMap<(feathrise_scene_data::EditableMeshGeometry, bool), [usize; 4]>,
+    materials: HashMap<([u8; 3], u16, bool), usize>,
+}
+
+impl BuiltinResources {
+    fn append(&mut self, document: &mut Value, bin: &mut Vec<u8>, target: &ScenePlacementAssetTarget) -> Result<usize, String> {
+        use std::collections::hash_map::Entry;
+        let geometry = target.editable_geometry().ok_or("内置几何无效")?;
+        let (color, roughness, _) = builtin_material(target);
+        let material = match self.materials.entry((color, roughness, geometry.is_open())) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(append_builtin_material(document, target)?),
+        };
+        let [position, normal, indices, uv] = match self.geometry.entry((geometry, builtin::is_cuboid(target))) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let accessors = append_geometry(document, bin, &entry.key().0, entry.key().1)?;
+                *entry.insert(accessors)
+            }
+        };
+        push(document, "meshes", json!({"primitives": [{
+            "attributes": {"POSITION": position, "NORMAL": normal, "TEXCOORD_0": uv}, "indices": indices,
+            "material": material, "mode": 4
+        }]}))
+    }
+}
+
+fn append_geometry(document: &mut Value, bin: &mut Vec<u8>, geometry: &feathrise_scene_data::EditableMeshGeometry, cuboid: bool)
+    -> Result<[usize; 4], String>
+{
+    // 与显示网格共用面角、法线和 UV0，线框 UV1 仍然只在构造 Bevy 网格时生成。
+    let surface = feathrise_scene_data::mesh::expand_triangles(geometry);
     let count = surface.positions.len();
     let position = append_accessor(document, bin, count, "VEC3", 5126, 34962,
         surface.positions.iter().flatten().flat_map(|value| value.to_le_bytes()))?;
@@ -548,11 +602,9 @@ fn append_builtin(
         surface.normals.iter().flatten().flat_map(|value| value.to_le_bytes()))?;
     let indices = append_accessor(document, bin, count, "SCALAR", 5125, 34963,
         surface.indices().flat_map(u32::to_le_bytes))?;
-    let material = append_builtin_material(document, target)?;
-    push(document, "meshes", json!({"primitives": [{
-        "attributes": {"POSITION": position, "NORMAL": normal}, "indices": indices,
-        "material": material, "mode": 4
-    }]}))
+    let uv = append_accessor(document, bin, count, "VEC2", 5126, 34962,
+        feathrise_scene_data::mesh::builtin_uv0(geometry, cuboid).flatten().flat_map(f32::to_le_bytes))?;
+    Ok([position, normal, indices, uv])
 }
 
 /// 原有写入器与局部事务共用同一作者材质编码；局部事务再合并原材质的其他字段。
@@ -560,8 +612,7 @@ fn append_builtin_material(document: &mut Value, target: &ScenePlacementAssetTar
     let (color, roughness, _) = builtin_material(target);
     let [r, g, b] = color;
     let color = bevy::color::Color::srgb_u8(r, g, b).to_linear();
-    let open_surface = matches!(target, ScenePlacementAssetTarget::EditableMesh { geometry, .. } if geometry.is_open());
-    push(document, "materials", json!({"doubleSided": open_surface, "pbrMetallicRoughness": {
+    push(document, "materials", json!({"doubleSided": builtin::open_surface(target), "pbrMetallicRoughness": {
         "baseColorFactor": [color.red, color.green, color.blue, color.alpha],
         "metallicFactor": 0.0, "roughnessFactor": f32::from(roughness) / 1000.0
     }}))
@@ -606,18 +657,82 @@ fn array<'a>(value: &'a Value, key: &str) -> Result<&'a Vec<Value>, String> {
 /// 作者工具按段提供待写的 BIN；仅在最后一段之后补齐到四字节，与落盘后完整读取的摘要一致。
 /// 已有 GLB 必须先通过块长度与对齐校验，不能靠补零修复损坏的输入。
 pub fn scene_geometry_hash<'a>(document: &Value, binary: impl IntoIterator<Item = &'a [u8]>) -> String {
-    let mut hash = Sha256::new();
-    // 仅在真实网格和材质完整匹配时保留 F12 参数化编辑能力；Blender 改形后直接采用新网格。
-    for key in ["buffers", "bufferViews", "accessors", "meshes", "materials", "textures", "images"] {
-        hash.update(document[key].to_string());
-    }
+    let mut hash = geometry_digest(document);
     let mut remainder = 0;
     for part in binary {
         hash.update(part);
         remainder = (remainder + part.len()) % 4;
     }
     hash.update(&[0u8; 3][..(4 - remainder) % 4]);
+    digest_hex(hash)
+}
+
+fn digest_hex(hash: Sha256) -> String {
     hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+// 文件操作只重定位外链。摘要字段和顺序与原生保存、打开时的配方校验完全一致。
+fn geometry_digest(document: &Value) -> Sha256 {
+    let mut hash = Sha256::new();
+    for key in ["buffers", "bufferViews", "accessors", "meshes", "materials", "textures", "images"] {
+        hash.update(document[key].to_string());
+    }
+    hash
+}
+
+fn uri_changes_only(before: &Value, after: &Value) -> bool {
+    let (Some(a), Some(b)) = (before.as_array(), after.as_array()) else { return before == after; };
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
+        if a == b { return true; }
+        let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else { return false; };
+        let external = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| !s.is_empty() && !s.starts_with("data:"));
+        external(a.get("uri")) && external(b.get("uri")) && a.len() == b.len()
+            && a.iter().all(|(key, value)| key == "uri" || b.get(key) == Some(value))
+    })
+}
+
+/// 场景复制与文件搬移在完成 URI 替换后复核原几何摘要。输入从原 JSON 后开始，
+/// 不复制 BIN，跳过未知块，并恢复读取位置以便调用方逐字节保留尾块。
+pub fn rebind_scene_uri_geometry_hash(
+    before: &Value, after: &Value, expected: &str, input: &mut (impl std::io::Read + std::io::Seek),
+    mut tail: u64, mut check: impl FnMut() -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    if ["bufferViews", "accessors", "meshes", "materials", "textures"].iter().any(|k| before[*k] != after[*k])
+        || ["buffers", "images"].iter().any(|k| !uri_changes_only(&before[*k], &after[*k])) {
+        return Err("外链重定位同时改变了场景几何或材质内容".into());
+    }
+    let mut old = geometry_digest(before);
+    let mut next = geometry_digest(after);
+    let start = input.stream_position().map_err(|e| e.to_string())?;
+    let mut has_bin = false;
+    while tail != 0 {
+        check()?;
+        let mut header = [0; 8];
+        input.read_exact(&mut header).map_err(|e| e.to_string())?;
+        let mut remaining = u64::from(u32::from_le_bytes(header[..4].try_into().unwrap()));
+        tail = tail.checked_sub(8 + remaining).filter(|_| remaining % 4 == 0)
+            .ok_or("场景 GLB 数据块长度无效")?;
+        if header[4..] == JSON_CHUNK || (header[4..] == BIN_CHUNK && has_bin) {
+            return Err("场景 GLB 包含重复的数据块".into());
+        }
+        if header[4..] != BIN_CHUNK {
+            input.seek(std::io::SeekFrom::Current(remaining as i64)).map_err(|e| e.to_string())?;
+            continue;
+        }
+        has_bin = true;
+        let mut buffer = [0; 64 * 1024];
+        while remaining != 0 {
+            check()?;
+            let size = remaining.min(buffer.len() as u64) as usize;
+            input.read_exact(&mut buffer[..size]).map_err(|e| e.to_string())?;
+            old.update(&buffer[..size]);
+            next.update(&buffer[..size]);
+            remaining -= size as u64;
+        }
+    }
+    input.seek(std::io::SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+    // 摘要不匹配时保留失效状态，防止给此前已变形的几何重新授予参数化编辑能力。
+    Ok((digest_hex(old) == expected).then(|| digest_hex(next)))
 }
 
 fn geometry_hash(document: &Value, bin: &[u8]) -> String {
@@ -708,7 +823,23 @@ fn write_chunks_preserving(document: &Value, bin: &[u8], original: &[u8]) -> Res
 mod tests {
     use super::*;
 
-    const PATH: &str = "scenes/SCENE-glb/scene.glb";
+    pub(super) const PATH: &str = "scenes/SCENE-glb/scene.glb";
+
+    #[test]
+    fn relocated_scene_uris_keep_only_previously_valid_author_geometry() {
+        let old = json!({"images":[{"uri":"old/albedo.png","name":"albedo"}]});
+        let mut new = old.clone();
+        new["images"][0]["uri"] = json!("new/albedo.png");
+        let bytes = b"\x04\0\0\0TESTmore\x04\0\0\0BIN\0mesh";
+        let mut input = std::io::Cursor::new(bytes);
+        let expected = geometry_hash(&old, b"mesh");
+        let digest = rebind_scene_uri_geometry_hash(&old, &new, &expected, &mut input, bytes.len() as u64, || Ok(())).unwrap();
+        assert_eq!(digest, Some(geometry_hash(&new, b"mesh")));
+        assert_eq!(input.position(), 0);
+        assert_eq!(rebind_scene_uri_geometry_hash(&old, &new, "stale", &mut input, bytes.len() as u64, || Ok(())).unwrap(), None);
+        new["images"][0]["uri"] = json!("data:image/png;base64,Zm9v");
+        assert!(rebind_scene_uri_geometry_hash(&old, &new, &expected, &mut input, bytes.len() as u64, || Ok(())).is_err());
+    }
 
     #[test]
     fn segmented_scene_digest_pads_only_the_complete_bin() {
@@ -740,7 +871,7 @@ mod tests {
         assert!(read_scene_placements(&bytes, PATH).is_err_and(|detail| detail.contains("未四字节对齐")));
     }
 
-    fn dock() -> ScenePlacementsAsset {
+    pub(super) fn dock() -> ScenePlacementsAsset {
         serde_json::from_value(json!({
             "schema_version": SCENE_SCHEMA_VERSION, "scene_id": "SCENE-glb",
             "placements": [{
@@ -752,6 +883,91 @@ mod tests {
         })).unwrap()
     }
 
+    #[test]
+    fn names_migrate_without_changing_identity_binary_or_unknown_fields() {
+        let scene = dock();
+        let bytes = write_scene_placements_glb(&scene, PATH, None).unwrap();
+        let (mut raw, bin) = read_chunks(&bytes).unwrap();
+        let fields = |v: &Value| serde_json::from_str::<Value>(v["nodes"][1]["extras"][PLACEMENT_FIELDS].as_str().unwrap()).unwrap();
+        assert!(fields(&raw)["editor"].get("name").is_none());
+        let mut edited = fields(&raw);
+        edited["editor"]["name"] = json!("过期名称");
+        edited["editor"]["vendor"] = json!(42);
+        raw["nodes"][1]["extras"][PLACEMENT_FIELDS] = json!(edited.to_string());
+        let old = write_chunks(&raw, bin).unwrap();
+        assert!(sync_scene_glb_names(&old, "different", "码头").is_err());
+        let next = sync_scene_glb_names(&old, "SCENE-glb", "码头").unwrap().unwrap();
+        let (saved, tail) = read_chunks(&next).unwrap();
+        assert_eq!(tail, bin);
+        assert_eq!(saved["scenes"][0]["name"], "码头");
+        assert_eq!(fields(&saved)["editor"], json!({"group":"河岸和栈道","vendor":42}));
+        assert_eq!(read_scene_placements(&next, PATH).unwrap().placements, scene.placements);
+        assert!(sync_scene_glb_names(&next, "SCENE-glb", "码头").unwrap().is_none());
+        raw["nodes"][1]["name"] = json!("bank-floor");
+        names::normalize_placement_names(&mut raw).unwrap();
+        assert_eq!(raw["nodes"][1]["name"], "过期名称");
+    }
+
+    #[test]
+    fn explicit_id_name_and_unnamed_placement_remain_distinct_on_repeated_saves() {
+        let mut scene = dock();
+        let id = scene.placements[0].id.clone();
+        let mut bytes = write_scene_placements_glb(&scene, PATH, None).unwrap();
+        for label in [&id[..], "", &id, "码头"] {
+            std::sync::Arc::make_mut(&mut scene.placements[0].editor).name = label.to_owned();
+            bytes = replace_scene_author_placements(&bytes, PATH, &scene).unwrap().unwrap();
+            let (doc, _) = read_chunks(&bytes).unwrap();
+            let fields: Value = serde_json::from_str(doc["nodes"][1]["extras"][PLACEMENT_FIELDS].as_str().unwrap()).unwrap();
+            assert!(fields["editor"].get("name").is_none());
+            assert_eq!(fields.get(EXPLICIT_ID_NAME).is_some(), label == id);
+            assert_eq!(read_scene_placements(&bytes, PATH).unwrap().placements, scene.placements);
+        }
+    }
+
+    #[test]
+    fn archived_builtin_source_survives_full_write_and_placement_edits() {
+        let mut scene = dock();
+        let bytes = write_scene_placements_glb(&scene, PATH, None).unwrap();
+        let (mut doc, bin) = read_chunks(&bytes).unwrap();
+        let extras = doc["nodes"][1]["extras"].as_object_mut().unwrap();
+        let source = extras.remove(BUILTIN_RECIPE).unwrap();
+        extras.remove(BUILTIN_MESH);
+        extras.insert("feathrise_builtin_source".into(), source.clone());
+        let bytes = write_chunks(&doc, bin).unwrap();
+        scene = read_scene_placements(&bytes, PATH).unwrap();
+        let bytes = write_scene_placements_glb(&scene, PATH, Some(&bytes)).unwrap();
+        scene.placements[0].translation[0] += 1.;
+        let saved = replace_scene_author_placements(&bytes, PATH, &scene).unwrap().unwrap();
+        let (doc, _) = read_chunks(&saved).unwrap();
+        let extras = &doc["nodes"][1]["extras"];
+        assert_eq!(extras["feathrise_builtin_source"], source);
+        assert!(extras.get(BUILTIN_RECIPE).is_none());
+    }
+
+    #[test]
+    fn builtin_draw_data_reuses_geometry_and_material_independently() {
+        let mut scene = dock();
+        for i in 1..=2 {
+            let mut record = scene.placements[0].clone();
+            record.id = format!("floor-{i}");
+            if let ScenePlacementAssetTarget::Cuboid { color_srgb, size_mm, .. } = &mut record.asset_target {
+                if i == 1 { *color_srgb = [1, 2, 3]; } else { size_mm[0] += 1; }
+            }
+            scene.placements.push(record);
+        }
+        let bytes = write_scene_placements_glb(&scene, PATH, None).unwrap();
+        let (doc, _) = read_chunks(&bytes).unwrap();
+        let primitive = |i: usize| &doc["meshes"][i]["primitives"][0];
+        assert_eq!(primitive(0)["attributes"], primitive(1)["attributes"]);
+        assert_eq!(primitive(0)["indices"], primitive(1)["indices"]);
+        assert_ne!(primitive(0)["material"], primitive(1)["material"]);
+        assert_ne!(primitive(0)["attributes"], primitive(2)["attributes"]);
+        assert_eq!(primitive(0)["material"], primitive(2)["material"]);
+        assert_eq!(array(&doc,"accessors").unwrap().len(), 8);
+        assert_eq!(array(&doc,"materials").unwrap().len(), 2);
+        assert_eq!(read_scene_placements(&bytes, PATH).unwrap().placements, scene.placements);
+    }
+
     // 直接解码保存的 BIN，避免仅验证 extras 配方而漏掉实际可见网格的错误。
     fn assert_saved_mesh_matches_preview(bytes: &[u8], target: &ScenePlacementAssetTarget) {
         use bevy::{camera::primitives::{Aabb, MeshAabb}, gltf::gltf, mesh::{Indices, Mesh}};
@@ -761,8 +977,11 @@ mod tests {
         let mesh = file.nodes().find_map(|node| node.mesh()).unwrap();
         let primitive = mesh.primitives().next().unwrap();
         assert_eq!(primitive.mode(), gltf::mesh::Mode::Triangles);
-        assert_eq!(primitive.attributes().count(), 2, "只保存位置和法线，排除预览 UV 和线框");
+        assert_eq!(primitive.attributes().count(), 3, "保存位置、法线和 UV0，排除预览线框");
         let reader = primitive.reader(|_| file.blob.as_deref());
+        let geometry = target.editable_geometry().unwrap();
+        assert!(reader.read_tex_coords(0).unwrap().into_f32()
+            .eq(feathrise_scene_data::mesh::builtin_uv0(&geometry, builtin::is_cuboid(target))));
         let positions = preview.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
         let normals = preview.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap().as_float3().unwrap();
         assert_eq!(reader.read_positions().unwrap().collect::<Vec<_>>(), positions);

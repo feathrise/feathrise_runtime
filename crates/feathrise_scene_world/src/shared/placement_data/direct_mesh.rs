@@ -6,7 +6,7 @@ use feathrise_scene_content::{
     SceneMeshMaterials, ScenePlacementAssetTarget, ScenePlacementRecord, mesh::has_complete_skinning_attributes,
 };
 
-use super::ScenePlacementPrimitiveVisual;
+use super::{ScenePlacementPrimitiveVisual, components::{PlacementDirectVisuals, PlacementMotionMaterial}};
 
 #[derive(Debug)]
 pub(super) struct PendingPlacementPrimitive {
@@ -38,6 +38,7 @@ pub struct SceneDirectMeshBuilder {
     source: Source,
     next: usize,
     waiting: Option<PendingPlacementPrimitive>,
+    preview_visuals: PlacementDirectVisuals,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +59,7 @@ impl SceneDirectMeshBuilder {
             _ => return None,
         };
         Some(Self { id: record.id.clone(), path: record.asset_path.clone(), mesh,
-            source, next: 0, waiting: None })
+            source, next: 0, waiting: None, preview_visuals: default() })
     }
 
     /// 原作者路径只用于身份和保存；直接图元也必须从同一已选 Scene 来源读取网格与材质。
@@ -74,10 +75,19 @@ impl SceneDirectMeshBuilder {
         &mut self, commands: &mut Commands, asset_server: &AssetServer,
         meshes: &Assets<Mesh>, root: Entity,
     ) -> Result<SceneDirectMeshAdvance, String> {
-        self.advance_with(asset_server, meshes, |_, mesh, primitive, material, asset| {
-            spawn_primitive(commands, root, mesh, primitive, material, &asset);
+        let mut visual = None;
+        let progress = self.advance_with(asset_server, meshes, |_, mesh, primitive, material, asset| {
+            visual = Some(spawn_primitive(commands, root, mesh, primitive, material, &asset));
             Ok(())
-        })
+        })?;
+        // 与正式候选一样，只发布完整图元目录。预览换组时不会接管仍在加载的其他子树。
+        if let Some(entity) = visual {
+            self.preview_visuals.0.push(entity);
+            if progress == SceneDirectMeshAdvance::Finished {
+                commands.entity(root).insert(std::mem::take(&mut self.preview_visuals));
+            }
+        }
+        Ok(progress)
     }
 
     /// 预览、新实例和原地换源共用同一套标签解析、依赖等待与蒙皮检查。
@@ -154,6 +164,7 @@ pub(super) fn spawn_primitive(
     commands.spawn((
         Name::new(format!("场景子资产_Mesh{mesh}_Primitive{primitive}")),
         ScenePlacementPrimitiveVisual,
+        PlacementMotionMaterial::default(),
         feathrise_scene_content::gltf_source::EmbeddedPrimitive {
             index: primitive as usize, material: material.map(|index| index as usize), inverted: false,
         },

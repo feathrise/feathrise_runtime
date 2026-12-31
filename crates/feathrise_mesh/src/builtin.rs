@@ -17,10 +17,9 @@ pub fn editable_mesh_mesh(geometry: EditableMeshGeometry) -> Mesh {
     let surface = expand_triangles(&geometry);
     let count = surface.positions.len();
     let indices = Indices::U32(surface.indices().collect());
-    let mut uv = Vec::with_capacity(count);
+    let uv = feathrise_mesh_core::builtin_uv0(&geometry, false).collect::<Vec<_>>();
     let mut authoring_wire = Vec::with_capacity(count);
     for (face_index, triangle) in geometry.triangles_with_faces() {
-        uv.extend([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]);
         // UV1只供作者线框使用：bit i对应顶点i的对边；必须查所属面的边界，不能把三角化对角线当真边。
         // 同一三角三点保存相同mask*4偏移，余下xy是重心坐标，z由1-x-y还原；原UV0保持不变。
         let face = geometry.faces()[*face_index].indices();

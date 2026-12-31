@@ -314,6 +314,11 @@ fn scene_motion_commands_address_one_of_two_instances_of_the_same_source() {
 }
 
 fn use_motion_clips(world: &mut World, scene: &SceneId, clips: Arc<SceneMotionClips>, owner: Option<Entity>) -> [Entity; 2] {
+    use_motion_target(world, scene, clips, owner, ScenePlacementAssetTarget::DEFAULT_CUBOID)
+}
+
+fn use_motion_target(world: &mut World, scene: &SceneId, clips: Arc<SceneMotionClips>, owner: Option<Entity>,
+    target: ScenePlacementAssetTarget) -> [Entity; 2] {
     let gate = PlacementInstanceGate::new(true);
     let root = world.spawn((
         Transform::IDENTITY, InheritedVisibility::VISIBLE, MotionController::new(scene.clone(), clips.clone(), gate.clone()),
@@ -322,7 +327,7 @@ fn use_motion_clips(world: &mut World, scene: &SceneId, clips: Arc<SceneMotionCl
     let objects = [("door", 0.0), ("lift", 4.0)].map(|(id, z)| {
         let record: ScenePlacementRecord = serde_json::from_value(json!({
             "id":id, "translation":[0,1,z], "yaw_degrees":0, "scale":[1,1,1],
-            "asset_target":ScenePlacementAssetTarget::DEFAULT_CUBOID,
+            "asset_target":target,
         })).unwrap();
         let origin = Transform::from_xyz(0.0, 1.0, z);
         let entity = world.spawn((origin, ChildOf(root), ScenePlacementInstance::new_pending(scene, &record, gate.clone()))).id();
@@ -349,11 +354,9 @@ fn use_motion_clips(world: &mut World, scene: &SceneId, clips: Arc<SceneMotionCl
     objects
 }
 
-#[test]
-fn material_clip_uses_instance_material_and_keeps_static_collision() {
+fn material_document() -> (Value, Vec<u8>) {
     use bevy::gltf::gltf::binary::Glb;
     use feathrise_scene_content_facade::{ScenePlacementsAsset, write_scene_placements_glb};
-    use super::super::components::BuiltinPlacementVisualRoot;
 
     let scene = SceneId::parse("SCENE-motion").unwrap();
     let target = ScenePlacementAssetTarget::DEFAULT_CUBOID;
@@ -373,7 +376,16 @@ fn material_clip_uses_instance_material_and_keeps_static_collision() {
             "roughness":[{"time":0.0,"value":[0.25,0.0,0.0]},{"time":1.0,"value":[0.75,0.0,0.0]}],
         }},
     });
-    let (mut app, motion) = motion_app(document, glb.bin.unwrap().into_owned());
+    (document, glb.bin.unwrap().into_owned())
+}
+
+#[test]
+fn material_clip_uses_instance_material_and_keeps_static_collision() {
+    use super::super::components::BuiltinPlacementVisualRoot;
+    let scene = SceneId::parse("SCENE-motion").unwrap();
+    let target = ScenePlacementAssetTarget::DEFAULT_CUBOID;
+    let (document, binary) = material_document();
+    let (mut app, motion) = motion_app(document, binary);
     let clips = app.world().resource::<Assets<SceneMotionAsset>>().get(&motion).unwrap().clips.clone();
     let track = clips.placement("door").unwrap()[0].track.as_ref();
     assert!(!track.has_transform());
@@ -415,6 +427,112 @@ fn material_clip_uses_instance_material_and_keeps_static_collision() {
     assert_eq!(assets.get(&animated).unwrap().base_color, Color::srgb(1.0, 0.0, 0.0));
     assert_eq!(assets.get(&animated).unwrap().perceptual_roughness, 0.25);
     assert!(world.get::<Collider>(visual).is_some());
+}
+
+#[test]
+fn direct_mesh_material_clip_plays_all_primitives_and_restores_original_handles() {
+    use bevy::ecs::system::RunSystemOnce;
+    use super::super::{components::PlacementDirectVisuals, direct_mesh::{SceneDirectMeshBuilder, SceneDirectMeshAdvance}};
+    let (mut document, binary) = material_document();
+    let extras = document["nodes"][1]["extras"].as_object_mut().unwrap();
+    extras.remove("feathrise_builtin");
+    extras.remove("feathrise_builtin_mesh");
+    let mut primitives = vec![document["meshes"][0]["primitives"][0].clone(); 6];
+    for (i, primitive) in primitives.iter_mut().enumerate() { primitive["material"] = json!(i % 2); }
+    document["meshes"][0]["primitives"] = json!(primitives);
+    document["materials"] = json!([
+        {"pbrMetallicRoughness":{"baseColorFactor":[0.14,0.2,0.3,0.4],"metallicFactor":0.65,"roughnessFactor":0.8}},
+        {"pbrMetallicRoughness":{"baseColorFactor":[0.9,0.7,0.6,0.5],"metallicFactor":0.1,"roughnessFactor":0.3}},
+    ]);
+    let (mut app, motion) = motion_app(document, binary);
+    let scene = SceneId::parse("SCENE-motion").unwrap();
+    let clips = app.world().resource::<Assets<SceneMotionAsset>>().get(&motion).unwrap().clips.clone();
+    let target = ScenePlacementAssetTarget::Mesh { mesh: 0, materials: [Some(0), Some(1)].repeat(3).into(), collision: true };
+    let record: ScenePlacementRecord = serde_json::from_value(json!({
+        "id":"door", "translation":[0,1,0], "yaw_degrees":0, "scale":[1,1,1],
+        "asset_target":target, "asset_path":"scene.glb",
+    })).unwrap();
+    let roots = use_motion_target(app.world_mut(), &scene, clips, None, target);
+    let [object, sibling] = roots;
+    // 走与编辑器相同的实际子资产请求。两个实例的六个图元交替引用两份不同的材质。
+    for root in roots {
+        let mut builder = SceneDirectMeshBuilder::for_record(&record).unwrap();
+        let server = app.world().resource::<AssetServer>().clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let progress = app.world_mut().resource_scope(|world, meshes: Mut<Assets<Mesh>>| {
+                builder.advance(&mut world.commands(), &server, &meshes, root).unwrap()
+            });
+            app.update();
+            if progress == SceneDirectMeshAdvance::Finished { break; }
+            assert!(Instant::now() < deadline, "图元依赖未就绪");
+        }
+    }
+    let visuals = |world: &World, root| world.get::<PlacementDirectVisuals>(root).unwrap().0.clone();
+    let handle = |world: &World, entity| world.get::<MeshMaterial3d<StandardMaterial>>(entity).unwrap().0.clone();
+    let ids = visuals(app.world(), object);
+    assert_eq!(ids.len(), 6);
+    let sources: Vec<_> = ids.iter().map(|&id| handle(app.world(), id)).collect();
+    assert_ne!(sources[0], sources[1]);
+    let originals: Vec<_> = sources.iter().map(|source|
+        app.world().resource::<Assets<StandardMaterial>>().get(source).unwrap().clone()).collect();
+    let base = app.world_mut().run_system_once(move |materials: SceneMotionMaterialOverrides| materials.base(object)).unwrap();
+    assert_eq!(base.roughness, Some(0.8));
+    assert_eq!(base.color, Some(originals[0].base_color.to_srgba().to_f32_array_no_alpha()));
+    assert!(app.world().get::<RigidBody>(object).is_none());
+    app.world_mut().write_message(SceneMotionCommand {
+        instance: SceneInstancePath::root(scene), clip_id: "finish".into(), action: SceneMotionAction::Play,
+    });
+    for _ in 0..70 { app.update(); }
+    let world = app.world_mut();
+    for (i, &id) in ids.iter().enumerate() {
+        let animated = handle(world, id);
+        assert_ne!(animated, sources[i]);
+        let material = world.resource::<Assets<StandardMaterial>>().get(&animated).unwrap();
+        assert_eq!(material.base_color, Color::srgba(0., 0., 1., originals[i].base_color.alpha()));
+        assert_eq!(material.perceptual_roughness, 0.75);
+        assert_eq!(material.metallic, originals[i].metallic);
+        let source = world.resource::<Assets<StandardMaterial>>().get(&sources[i]).unwrap();
+        assert_eq!(source.base_color, originals[i].base_color);
+        assert_eq!(source.perceptual_roughness, originals[i].perceptual_roughness);
+    }
+    assert!(visuals(world, sibling).iter().enumerate().all(|(i, &id)| handle(world, id) == sources[i]));
+    world.run_system_once(move |mut materials: SceneMotionMaterialOverrides| {
+        assert_eq!(materials.base(object), base);
+        materials.apply(object, SceneMotionMaterialSample { color: None, roughness: Some(0.5) });
+    }).unwrap();
+    for (i, &id) in ids.iter().enumerate() {
+        let current = world.resource::<Assets<StandardMaterial>>().get(&handle(world, id)).unwrap();
+        assert_eq!(current.base_color, originals[i].base_color);
+        assert_eq!(current.perceptual_roughness, 0.5);
+    }
+    world.run_system_once(move |mut materials: SceneMotionMaterialOverrides|
+        materials.apply(object, SceneMotionMaterialSample { color: Some([1., 0., 0.]), roughness: None })).unwrap();
+    for (i, &id) in ids.iter().enumerate() {
+        let current = world.resource::<Assets<StandardMaterial>>().get(&handle(world, id)).unwrap();
+        assert_eq!(current.perceptual_roughness, originals[i].perceptual_roughness);
+    }
+    // 同帧已被外部接管的图元绝不恢复旧句柄。
+    let foreign = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial::default());
+    world.get_mut::<MeshMaterial3d<StandardMaterial>>(ids[0]).unwrap().0 = foreign.clone();
+    world.run_system_once(move |mut materials: SceneMotionMaterialOverrides| materials.apply(object, default())).unwrap();
+    assert_eq!(handle(world, ids[0]), foreign);
+    assert!(ids.iter().enumerate().skip(1).all(|(i, &id)| handle(world, id) == sources[i]));
+}
+
+#[test]
+fn material_clip_rejects_unknown_or_incompatible_placement() {
+    for missing in [false, true] {
+        let (mut document, _) = material_document();
+        if missing {
+            document["nodes"][1]["extras"]["feathrise_id"] = json!("another");
+        } else {
+            document["nodes"][1].as_object_mut().unwrap().remove("mesh");
+        }
+        let file = bevy::gltf::gltf::Gltf::from_slice(&serde_json::to_vec(&document).unwrap()).unwrap();
+        let motion = SceneMotionAsset::from_standard_glb(&file, default());
+        assert!(motion.tracks.is_err_and(|error| error.contains("door") && error.contains("材质目标")));
+    }
 }
 
 #[test]
@@ -515,6 +633,12 @@ fn motion_app(document: Value, binary: Vec<u8>) -> (App, Handle<SceneMotionAsset
     .init_asset::<AnimationClip>()
     .init_asset::<WorldAsset>()
     .init_asset::<StandardMaterial>()
+    // 真实 PBR 扩展负责发布直接图元加载所需的 MaterialN/std。
+    .init_asset::<Image>()
+    .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+    .init_asset::<bevy::shader::Shader>().register_asset_loader(bevy::shader::ShaderLoader)
+    .init_asset::<bevy::light::atmosphere::ScatteringMedium>()
+    .add_plugins(bevy::pbr::PbrPlugin { add_default_deferred_lighting_plugin: false, ..default() })
     .init_resource::<FinishedClips>()
     .add_message::<SceneMotionCommand>()
     .add_message::<SceneMotionFinished>()

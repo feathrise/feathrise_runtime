@@ -175,7 +175,8 @@ fn prepare(request: &Request, scale: Vec3) -> Result<Prepared, String> {
     let (target, geometry) = (&request.target, &request.geometry);
     target.validate()?;
     let author = target.editable_geometry().ok_or("内置记录没有作者网格")?;
-    let cube_uv = matches!(geometry, BuiltinGeometryKey::Cuboid(_)).then(|| parameter_cuboid_uv0(&author));
+    let cube_uv = matches!(geometry, BuiltinGeometryKey::Cuboid(_))
+        .then(|| feathrise_mesh_core::builtin_uv0(&author, true).collect::<Vec<_>>());
     let source_collider = if request.collision {
         let trimesh_error = |error| format!("内置网格三角碰撞准备失败：{error:?}");
         let mut collider = match geometry {
@@ -260,6 +261,7 @@ fn finish(world: &mut World, root: Entity, request: Request, result: Result<Prep
     let mut child = world.spawn((
         Name::new(if matches!(request.geometry, BuiltinGeometryKey::Cuboid(_)) { "内置立方体网格" } else { "可编辑网格" }),
         BuiltinPlacementVisual,
+        super::super::components::PlacementMotionMaterial::default(),
         BuiltinVisualSource(request.target),
         ScenePlacementPrimitiveVisual,
         Mesh3d(mesh),
@@ -274,7 +276,7 @@ fn finish(world: &mut World, root: Entity, request: Request, result: Result<Prep
         if hidden { child.insert(ColliderDisabled); } // 结果准备期间发生的显隐操作优先。
     }
     let visual = child.id();
-    world.entity_mut(root).insert(BuiltinPlacementVisualRoot(visual, None));
+    world.entity_mut(root).insert(BuiltinPlacementVisualRoot(visual));
     publish(world, root, Ok(()));
 }
 

@@ -24,7 +24,8 @@ pub fn replace_scene_author_placements(
     let marker = scene_marker(&document)?.ok_or("场景 GLB 缺少作者根")?;
     let original_geometry = geometry_hash(&document, original_bin);
     let verified = document["nodes"][marker]["extras"][GEOMETRY_HASH].as_str() == Some(original_geometry.as_str());
-    let stale_recipes = !verified && array(&document, "nodes")?.iter().any(|node| node["extras"].get(BUILTIN_RECIPE).is_some());
+    let stale_recipes = !verified && array(&document, "nodes")?.iter().any(|node| node["extras"].get(BUILTIN_RECIPE).is_some())
+        && author_reader::inspect(&document, original_bin)?.is_none();
     let traversal = nodes_in_order(&document)?;
     let mut indices = HashMap::new();
     for &(index, _) in &traversal {
@@ -114,6 +115,7 @@ pub fn replace_scene_author_placements(
         if stale_recipes { return Err("场景旧网格配方已失效，不能重新认领并保存新增几何".into()); }
         document["nodes"][marker]["extras"][GEOMETRY_HASH] = json!(geometry);
     }
+    names::normalize_placement_names(&mut document)?;
     let result = write_chunks_preserving(&document, &bin, &patched)?;
     let reopened = read_scene_placements(&result, asset_path)?;
     if reopened.placements.len() != desired.placements.len()

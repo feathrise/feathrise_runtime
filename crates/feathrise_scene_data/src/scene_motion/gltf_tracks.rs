@@ -114,13 +114,7 @@ struct NodeExtras {
     feathrise_scene_id: Option<String>,
     #[serde(default)]
     feathrise_scene_animation: bool,
-    #[serde(default, deserialize_with = "has_field")]
-    feathrise_builtin: bool,
-}
-
-fn has_field<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    // 配方可能包含大型作者网格。本处只需要识别支持材质属性的摆放。
-    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
+    feathrise_placement: Option<String>,
 }
 
 fn extras<T: Default + for<'de> Deserialize<'de>>(value: &gltf::json::Extras) -> Result<T, String> {
@@ -130,6 +124,7 @@ fn extras<T: Default + for<'de> Deserialize<'de>>(value: &gltf::json::Extras) ->
 }
 
 type Bindings = HashMap<usize, (String, Option<SceneMotionCollider>)>;
+type MaterialNodes = HashMap<String, Option<usize>>;
 
 pub(super) fn read(file: &gltf::Gltf) -> Result<(SceneMotionClips, bool), String> {
     let Some(scene) = file.default_scene().or_else(|| file.scenes().next()) else {
@@ -147,6 +142,9 @@ pub(super) fn read(file: &gltf::Gltf) -> Result<(SceneMotionClips, bool), String
         raw.get().contains(super::SCENE_MOTION_MATERIAL_TRACKS_EXTRA)
     })) {
         let extra = extras::<DraftExtras>(node.extras())?;
+        if extra.feathrise_scene_animation_drafts.is_some() && extra.feathrise_scene_animation_draft.is_some() {
+            return Err("场景动画草稿同时存在单条和列表两种来源".into());
+        }
         drafts = extra.feathrise_scene_animation_drafts
             .unwrap_or_else(|| extra.feathrise_scene_animation_draft.into_iter().collect());
     }
@@ -164,9 +162,10 @@ pub(super) fn read(file: &gltf::Gltf) -> Result<(SceneMotionClips, bool), String
         if let Some(id) = crate::placement_glb::placement_node_id(
             extra.feathrise_id.as_deref(), node.name(), node.mesh().is_some(),
         ) {
-            if extra.feathrise_builtin && node.mesh().is_some() {
-                material_nodes.insert(id.clone(), node.index());
-            }
+            // 内置配方可能在往返后变为普通网格。以当前节点和摆放身份绑定，重复 ID 不任选一个。
+            let mesh = SceneMotionMaterialTrack::supports_node(node.mesh().is_some(), node.skin().is_some(),
+                extra.feathrise_placement.as_deref());
+            material_nodes.entry(id.clone()).and_modify(|slot| *slot = None).or_insert(mesh.then_some(node.index()));
             bindings.insert(node.index(), (id, extra.feathrise_motion_collider));
         }
     }
@@ -181,7 +180,9 @@ pub(super) fn read(file: &gltf::Gltf) -> Result<(SceneMotionClips, bool), String
         let extra = extras::<ClipExtras>(animation.extras())?;
         if extra.feathrise_scene_animation {
             clips.push(read_clip(file, animation, extra, &bindings, &material_nodes)?);
-        } else if !authoritative && fallback.is_none() && animation.channels().any(relevant) {
+        } else if !authoritative && fallback.is_none() && animation.channels().any(relevant)
+            && !extra.feathrise_material_tracks.keys().any(|id| SceneMotionMaterialTrack::is_model_target(id))
+        {
             fallback = Some((animation, extra));
         }
     }
@@ -203,7 +204,7 @@ pub(super) fn read(file: &gltf::Gltf) -> Result<(SceneMotionClips, bool), String
 
 fn read_clip(
     file: &gltf::Gltf, animation: gltf::Animation<'_>, extra: ClipExtras, bindings: &Bindings,
-    material_nodes: &HashMap<String, usize>,
+    material_nodes: &MaterialNodes,
 ) -> Result<SceneMotionClip, String> {
     // 兼容 ID 必须使用 glTF 的绝对片段索引，与显示顺序、名称及未标记外部片段无关。
     let id = extra.feathrise_clip_id.unwrap_or_else(|| format!("scene-clip-{}", animation.index()));
@@ -256,14 +257,15 @@ fn read_clip(
 
 fn compile_clip(
     mut clip: SceneMotionClip, mut tracks: HashMap<usize, ObjectCurves>, materials: SceneMotionMaterialTracks,
-    bindings: &Bindings, material_nodes: &HashMap<String, usize>,
+    bindings: &Bindings, material_nodes: &MaterialNodes,
 ) -> Result<SceneMotionClip, String> {
     if clip.id.trim().is_empty() { return Err("场景 GLB 的动画片段 ID 为空".into()); }
     if !clip.duration.is_finite() || clip.duration < 0.0 || clip.duration > f64::from(f32::MAX) {
         return Err("场景 GLB 的动画时长无效".into());
     }
     for (id, material) in materials {
-        let Some(&node) = material_nodes.get(&id) else { continue; };
+        let node = material_nodes.get(&id).copied().flatten()
+            .ok_or_else(|| format!("场景动画片段 {} 的材质目标 {id} 不存在、重复或不支持材质动画", clip.id))?;
         if material.is_empty() { continue; }
         material.validate()?;
         clip.duration = clip.duration.max(f64::from(material.end_seconds()));

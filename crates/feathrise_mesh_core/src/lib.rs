@@ -20,4 +20,4 @@ pub use skinning::{
     direct_primitive_requires_skinning, has_any_skinning_attribute, has_complete_skinning_attributes,
     has_skin_or_morph_targets,
 };
-pub use triangles::{ExpandedTriangles, expand_triangles};
+pub use triangles::{ExpandedTriangles, builtin_uv0, expand_triangles};

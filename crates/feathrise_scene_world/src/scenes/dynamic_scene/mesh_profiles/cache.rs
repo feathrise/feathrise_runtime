@@ -2,7 +2,7 @@
 
 use std::{ops::Bound::{Excluded, Unbounded}, sync::Arc};
 
-use bevy::prelude::*;
+use bevy::{gltf::GltfMesh, prelude::*};
 use feathrise_environment::{
     mesh_wind::{TreeWindMaterial, TreeWindNoiseTexture},
     vegetation::{VegetationMeshBillboardMaterial, VegetationMeshPrototypeRegistry, VegetationPrototypeId},
@@ -45,7 +45,7 @@ impl DynamicMeshProfileCache {
     pub(super) fn advance(&mut self, frame: u32, server: &AssetServer,
         presets: &VegetationPresetRegistry, registry: &mut VegetationMeshPrototypeRegistry,
         // 空闲或等待加载时只传递资源借用；进入实际装配才标记网格资产发生变化。
-        meshes: &mut ResMut<Assets<Mesh>>, standards: &mut Assets<StandardMaterial>,
+        meshes: &mut ResMut<Assets<Mesh>>, parents: &Assets<GltfMesh>, standards: &mut Assets<StandardMaterial>,
         winds: &mut Assets<TreeWindMaterial>, billboards: &mut Assets<VegetationMeshBillboardMaterial>,
         noise: &TreeWindNoiseTexture) {
         if self.last_drive_frame == Some(frame) { return; }
@@ -53,7 +53,7 @@ impl DynamicMeshProfileCache {
         if let Some(load) = self.current_generic.as_ref() {
             let failed = generic_mesh_profile_failed(server, load);
             if !generic_mesh_profile_finished(server, load) { return; }
-            let load = self.current_generic.take().expect("当前加载仍占唯一槽");
+            let mut load = self.current_generic.take().expect("当前加载仍占唯一槽");
             let key = DynamicMeshProfileKey { catalog_revision: load.catalog_revision,
                 preset_id: load.preset_id.clone() };
             let Some(entry) = self.entries.get_mut(&key) else { return; };
@@ -65,7 +65,12 @@ impl DynamicMeshProfileCache {
                     .unwrap_or_else(|| "资产服务器未提供具体错误".to_owned());
                 Err(format!("通用Mesh预设{}资产加载失败：{detail}", key.preset_id))
             } else {
-                build_generic_mesh_profile(&load, meshes, standards, winds, billboards, noise)
+                // 目录与租约仍有效才请求图元材质，退役实例不会开启下一批加载。
+                match load.request_next_material(server, parents) {
+                    Ok(true) => { self.current_generic = Some(load); return; }
+                    Ok(false) => build_generic_mesh_profile(&load, meshes, standards, winds, billboards, noise),
+                    Err(error) => Err(error),
+                }
                     .map_err(|error| format!("通用Mesh预设{}装配失败：{error}", key.preset_id))
             };
             match built {

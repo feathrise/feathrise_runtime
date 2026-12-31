@@ -136,19 +136,17 @@ pub(super) fn cancel_removed_candidate_world_asset(
     );
 }
 
-/// 记录当前候选根的Bevy实例已完整生成，不在observer内抢先结算。
+/// 每次 World 重生都恢复建筑碰撞，只有当前隐藏候选可以获得联合结算信用。
 pub(super) fn on_placement_instance_ready(
     ready: On<WorldInstanceReady>, // 携带本次完成的根实体和实例ID。
     context: feathrise_scene_core::residency::EntitySceneScope, // 迟到完成按实体归属路由，拒绝写入父图或其他副本。
-    mut pending_roots: Query<
-        (
-            &PlacementPendingRevision,
-            &WorldInstance,
-            &WorldAssetRoot,
-            Option<&mut PlacementBuildingCollisionGeneration>,
-        ),
-        (With<PlacementPendingInstance>, With<WorldAssetRoot>),
-    >, // 公开隔离和私有修订都保留到整批采用，因此每次热更ready都能重新审核。
+    mut roots: Query<(
+        Option<(&PlacementPendingRevision, &PlacementPendingInstance)>,
+        &WorldInstance,
+        &WorldAssetRoot,
+        &ScenePlacementInstance,
+        Option<&mut PlacementBuildingCollisionGeneration>,
+    )>,
     mut invalidations: InstanceResMut<PlacementWorldAssetInvalidations>, // 资产根替换后只接受不同于旧票据的新Ready。
     mut asset_index: ResMut<WorldAssetLifecycleIndex>, // Ready同步授予当前资产epoch，不等待根失效扫尾。
     mut state: InstanceResMut<ScenePlacementRuntimeState>,       // observer同步撤销该根旧Ready信用。
@@ -159,10 +157,9 @@ pub(super) fn on_placement_instance_ready(
     let Some(invalidations) = invalidations.for_instance_mut(instance_scope) else { return; };
     let Some(state) = state.for_instance_mut(instance_scope) else { return; };
     let Some(status) = status.for_instance_mut(instance_scope) else { return; };
-    let Ok((pending, instance, world_asset, collision_generation)) =
-        pending_roots.get_mut(ready.entity)
+    let Ok((pending, instance, world_asset, placement, collision_generation)) = roots.get_mut(ready.entity)
     else {
-        return; // 已采用、已废弃或非placement根不属于本门。
+        return;
     }; // 完成候选根身份读取。
     if **instance != ready.instance_id {
         return; // 同一根已换过WorldAsset时，旧实例的迟到事件不得误放行。
@@ -170,12 +167,25 @@ pub(super) fn on_placement_instance_ready(
     if !invalidations.accept_ready(ready.entity, ready.instance_id) {
         return; // WorldAssetRoot已Discard但spawner尚未写入新票据时，旧Ready不得重新打开门。
     }
-    if !invalidate_candidate_root_readiness(state, ready.entity, pending) {
-        return; // 事务已换代时不给迟到根留下联合门标记。
-    } // 完成上一次就绪信用撤销。
-    if let Some(mut collision_generation) = collision_generation {
-        collision_generation.world_ready = collision_generation.world_ready.wrapping_add(1).max(1); // 首载与每次真实热更各推进一代，零值只保留给尚未完成。
+    // Avian 构造完成后移除一次性请求。热更会销毁原子树，已经采用并清掉候选标记的建筑也须重建。
+    let rebuild = collision_generation.as_ref().is_some_and(|generation| generation.world_ready != 0)
+        && placement.has_building_preset() && !placement.uses_async_mesh_collision();
+    let current = pending.is_some_and(|(revision, _)| {
+        invalidate_candidate_root_readiness(state, ready.entity, revision)
+    });
+    if !current && !(rebuild && placement.is_active()) {
+        return; // 已退役或不属于当前候选的根不领取新一代信用。
     }
+    if rebuild {
+        commands.entity(ready.entity).insert(super::building_collision_hierarchy());
+    }
+    if let Some(mut collision_generation) = collision_generation {
+        // 连续替换尚未处理的请求只保留一个待完成代，避免多等一次永远不会发生的回执。
+        if !rebuild || collision_generation.collision_ready == collision_generation.world_ready {
+            collision_generation.world_ready = collision_generation.world_ready.wrapping_add(1).max(1);
+        }
+    }
+    if !current { return; } // 活动建筑保留代次用于下次复用，只给隐藏候选登记待结算标记。
     let epoch = asset_index.mark_world_ready(ready.entity, world_asset.0.id());
     commands
         .entity(ready.entity)
@@ -257,14 +267,11 @@ pub(super) fn on_builtin_visual_ready(
 pub(super) fn on_placement_building_collision_ready(
     ready: On<ColliderConstructorHierarchyReady>,
     context: feathrise_scene_core::residency::EntitySceneScope, // 迟到完成按实体归属路由，拒绝写入父图或其他副本。
-    mut roots: Query<
-        (
-            &PlacementPendingRevision,
-            &ScenePlacementInstance,
-            &mut PlacementBuildingCollisionGeneration,
-        ),
-        With<PlacementPendingInstance>,
-    >,
+    mut roots: Query<(
+        Option<(&PlacementPendingRevision, &PlacementPendingInstance)>,
+        &ScenePlacementInstance,
+        &mut PlacementBuildingCollisionGeneration,
+    )>,
     state: InstanceRes<ScenePlacementRuntimeState>,
     mut commands: Commands,
     terrain_shapes: Query<(
@@ -276,7 +283,7 @@ pub(super) fn on_placement_building_collision_ready(
     let instance_scope = context.instance(ready.entity);
     let Some(state) = state.for_instance(instance_scope) else { return; };
     let Ok((pending, instance, mut collision_generation)) = roots.get_mut(ready.entity) else {
-        return; // F12预览、已采用或已退役根不参与正式候选门。
+        return;
     };
     let async_shape = terrain_shapes.get(ready.entity);
     if (instance.uses_async_mesh_collision() || async_shape.is_ok())
@@ -288,10 +295,14 @@ pub(super) fn on_placement_building_collision_ready(
         return; // 迟到的通用碰撞完成信号不能给新网格请求授信。
     }
     let matches_current = (instance.is_building() || async_shape.is_ok())
-        && state.staging.as_ref().is_some_and(|staging| {
+        && pending.zip(state.staging.as_ref()).is_some_and(|((pending, _), staging)| {
             staging.generation == pending.generation && staging.revision == pending.revision
         });
-    if matches_current {
+    // 活动建筑重生时同样记录真实构造完成。下次候选复用它时，不能拿旧碰撞为新模型授信。
+    let live_rebuild = instance.is_active() && instance.has_building_preset()
+        && !instance.uses_async_mesh_collision()
+        && collision_generation.world_ready != collision_generation.collision_ready;
+    if matches_current || live_rebuild {
         collision_generation.collision_ready = if async_shape.is_ok() {
             // 三维地形自行以网格请求票据拒绝旧完成；同一World代的Mesh热更可多次重烘焙。
             collision_generation.world_ready

@@ -131,14 +131,15 @@ fn spawn_direct_root(
 
 /// 只在完整图元组生成之后启动真实网格碰撞；此前候选保持隐藏且没有 Ready 信用。
 fn finish_direct_root(commands: &mut Commands, root: Entity, plan: &PendingPlacementPlan) -> bool {
-    let requires_collision = plan.motion.is_none() && (plan.record.building_preset_id.is_some()
-        || plan.record.terrain_patch.is_some() || plan.route.static_gltf_collision);
+    let static_collision = plan.route.static_gltf_collision
+        || (plan.motion.is_none() && plan.record.terrain_patch.is_some());
+    let requires_collision = static_collision || plan.record.building_preset_id.is_some();
     let mut root_commands = commands.entity(root);
     if let Some(collision) = building_placement_collision(&plan.record) {
         root_commands.insert(collision).insert(PlacementBuildingCollisionGeneration::default())
             .observe(super::super::settlement::on_placement_building_collision_ready);
     }
-    if plan.motion.is_none() && let Some(collision) = super::super::terrain_placement_collision(&plan.record) {
+    if static_collision && let Some(collision) = super::super::terrain_placement_collision(&plan.record) {
         root_commands.insert(collision).insert(PlacementBuildingCollisionGeneration::default())
             .observe(super::super::settlement::on_placement_building_collision_ready);
     }

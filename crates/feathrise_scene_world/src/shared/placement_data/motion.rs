@@ -71,7 +71,7 @@ pub(super) fn spawn(
             ChildOf(body),
         )).id()
     });
-    let animates_material = record.asset_target.is_builtin_mesh() && motion.has_material();
+    let animates_material = record.supports_scene_motion_material() && motion.has_material();
     root.insert(MotionPlatform {
         motion, collider, kinematic, animates_material, origin: transform,
         elapsed: None, binding: None, routing: None, enabled: false,

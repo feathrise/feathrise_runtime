@@ -155,7 +155,7 @@ fn shared_mesh_profile_reclamation_checks_only_one_cache_record_per_frame() {
 fn drive_fixture() -> App {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
-        .init_asset::<Mesh>().init_asset::<StandardMaterial>().init_asset::<Image>()
+        .init_asset::<Mesh>().init_asset::<GltfMesh>().init_asset::<StandardMaterial>().init_asset::<Image>()
         .init_asset::<TreeWindMaterial>().init_asset::<VegetationMeshBillboardMaterial>()
         .init_resource::<DynamicMeshProfileCache>().init_resource::<VegetationMeshPrototypeRegistry>()
         .init_instance_resource::<DynamicMeshProfileRequests>()

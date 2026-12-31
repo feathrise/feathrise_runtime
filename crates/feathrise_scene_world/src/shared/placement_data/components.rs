@@ -561,9 +561,13 @@ pub(super) struct BuiltinPlacementVisual;
 /// 正式根和作者预览共用单子节点地址，附加作者子树再宽也不扫描Children。
 /// 地址使用前仍须核验可视标记和真实ChildOf，失效或被重挂的节点不再属于原根。
 #[derive(Component)]
-pub(super) struct BuiltinPlacementVisualRoot(pub(super) Entity, pub(super) Option<Box<AnimatedBuiltinMaterial>>);
+pub(super) struct BuiltinPlacementVisualRoot(pub(super) Entity);
 
-pub(super) struct AnimatedBuiltinMaterial {
+/// 每个图元独立记住覆盖前的材质。多个图元可共享源资产，也可具有不同的透明度和纹理。
+#[derive(Component, Default)]
+pub(super) struct PlacementMotionMaterial(pub(super) Option<Box<AnimatedPlacementMaterial>>);
+
+pub(super) struct AnimatedPlacementMaterial {
     pub(super) source: Handle<StandardMaterial>,
     pub(super) animated: Handle<StandardMaterial>,
     pub(super) sampled: SceneMotionMaterialSample,
@@ -627,7 +631,7 @@ pub(super) struct PlacementWorldInstanceReady(pub(super) u64); // 资产epoch让
 /// Ready 标记给新层级授信。两个真实完成边沿各推进一次计数，只有计数相等时才属于同一代。
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub(super) struct PlacementBuildingCollisionGeneration {
-    pub(super) world_ready: u64, // 每次真实 WorldInstanceReady 推进，新 Scene 不能借旧碰撞。
+    pub(super) world_ready: u64, // 新层级不能借旧碰撞，未执行的层级构造可被最新请求替代。
     pub(super) collision_ready: u64, // 每次 ColliderConstructorHierarchyReady 推进。
 }
 

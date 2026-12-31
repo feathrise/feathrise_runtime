@@ -31,12 +31,9 @@ pub fn rebind_scene_native_geometry_hash(
     let Some(marker) = scene_marker(&before)? else {
         return Ok(None);
     };
-    if before["nodes"][marker]["extras"][GEOMETRY_HASH].as_str()
-        != Some(geometry_hash(&before, old_bin).as_str())
-    {
-        return Ok(None); // 不重新认领外部已改变的旧配方。
-    }
-    let original_scene = author_reader::inspect(&before, old_bin)?.ok_or("场景作者配方已失效")?;
+    let Some(original_scene) = author_reader::inspect(&before, old_bin)? else {
+        return Ok(None); // 不重新认领无法核验的配方。
+    };
     let (mut after, new_bin) = read_chunks(updated)?;
     let before_nodes = array(&before, "nodes")?;
     let after_nodes = array(&after, "nodes")?;
@@ -164,6 +161,18 @@ mod tests {
         document["nodes"][2]["mesh"] = json!(new_mesh);
         document["buffers"][0]["byteLength"] = json!(bin.len());
         write_chunks_preserving(&document, &bin, original).unwrap()
+    }
+
+    #[test]
+    fn native_copy_after_standard_pbr_edit_rebinds_the_verified_author_surface() {
+        let bytes = fixture();
+        let (mut document, bin) = read_chunks(&bytes).unwrap();
+        document["materials"][0]["pbrMetallicRoughness"]["roughnessFactor"] = json!(0.123);
+        let original = write_chunks(&document, bin).unwrap();
+        let rebound = rebind_scene_native_geometry_hash(&original, &native_copy(&original), 2).unwrap().unwrap();
+        let record = read_scene_author_mesh_node(&rebound, 1).unwrap().unwrap();
+        assert_eq!(builtin_material(&record.asset_target).1, 123);
+        verify_scene_author_geometry_preserved(&original, &rebound).unwrap();
     }
 
     #[test]

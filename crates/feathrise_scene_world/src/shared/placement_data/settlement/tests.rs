@@ -198,6 +198,70 @@ fn world_ready_survives_asset_backlog_but_not_a_queued_removal() {
     }
 }
 
+/// 共享同一 GLB 的大批次尚未采用时，建筑可先生成，再收到同句柄第二次真实实例化。
+#[test]
+fn reloaded_pending_building_reconstructs_collider_for_the_new_mesh() {
+    use avian3d::prelude::{Collider, PhysicsPlugins};
+    use bevy::{camera::visibility::VisibilityPlugin, mesh::MeshPlugin, world_serialization::WorldSerializationPlugin};
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, AssetPlugin::default(), WorldSerializationPlugin,
+        TransformPlugin, VisibilityPlugin, MeshPlugin, PhysicsPlugins::default()));
+    crate::shared::world_asset_lifecycle::install_world_asset_lifecycle(&mut app);
+    install_settlement_runtime(&mut app);
+    app.add_observer(invalidate_candidate_world_asset_epoch);
+    let model = |world: &mut World, size: f32| {
+        let mut source = World::new();
+        let mesh = world.resource_mut::<Assets<Mesh>>().add(Cuboid::from_size(Vec3::splat(size)));
+        source.spawn(Mesh3d(mesh));
+        WorldAsset::new(source)
+    };
+    let world = app.world_mut();
+    let scene = model(world, 1.);
+    let asset = world.resource_mut::<Assets<WorldAsset>>().add(scene);
+    let id = asset.id();
+    let staging = world.spawn_empty().id();
+    let gate = PlacementInstanceGate::new(false);
+    let record = building_record("reloaded-building");
+    let root = world.spawn((
+        ScenePlacementInstance::new_pending(&SceneId("MAP-settlement-test".into()), &record, gate.clone()),
+        PlacementPendingInstance, PlacementPendingRevision {generation: 4, revision: 7},
+        WorldAssetRoot(asset), PlacementBuildingCollisionGeneration::default(),
+        super::super::building_placement_collision(&record).unwrap(),
+    )).observe(on_placement_instance_ready).observe(on_placement_building_collision_ready).id();
+    world.insert_resource(state_with_candidate(staging, root, 4, 7, false, gate));
+    let ready = |app: &App| app.world().resource::<ScenePlacementRuntimeState>()
+        .staging.as_ref().unwrap().ready_roots.contains(&root);
+    for _ in 0..6 { app.update(); }
+    let original = app.world().get::<Children>(root).unwrap()[0];
+    assert!(ready(&app) && app.world().get::<Collider>(original).is_some());
+    let changed = model(app.world_mut(), 2.);
+    app.world_mut().resource_mut::<Assets<WorldAsset>>().insert(id, changed).unwrap();
+    app.update();
+    app.update();
+    assert!(!ready(&app), "不能用原子树的碰撞为新模型授信");
+    for _ in 0..4 { app.update(); }
+    let updated = app.world().get::<Children>(root).unwrap()[0];
+    assert_ne!(original, updated);
+    assert!(app.world().get::<Collider>(updated).is_some());
+    assert!(ready(&app), "Avian 已为新子树生成碰撞，当前候选应重新获得就绪信用");
+
+    // 正式采用后会清理候选标记，此后重生的子节点同样需要实际碰撞。
+    app.world_mut().resource_mut::<ScenePlacementRuntimeState>().staging.take().unwrap().gate.activate();
+    app.world_mut().entity_mut(root).remove::<(PlacementPendingRevision, PlacementPendingInstance)>();
+    let previous = app.world().get::<PlacementBuildingCollisionReady>(root).unwrap().0;
+    let active = model(app.world_mut(), 3.);
+    app.world_mut().resource_mut::<Assets<WorldAsset>>().insert(id, active).unwrap();
+    for _ in 0..6 { app.update(); }
+    let live = app.world().get::<Children>(root).unwrap()[0];
+    assert_ne!(updated, live);
+    assert!(app.world().get::<Collider>(live).is_some(), "活动建筑同样不能在换代后失去碰撞");
+    // 未变建筑可能被下一批沿用。新 World 与新碰撞必须已成对换代，不能继续沿用旧标记。
+    let generation = app.world().get::<PlacementBuildingCollisionGeneration>(root).unwrap();
+    assert_ne!(generation.world_ready, previous);
+    assert_eq!(generation.collision_ready, generation.world_ready);
+    assert_eq!(app.world().get::<PlacementBuildingCollisionReady>(root).unwrap().0, generation.world_ready);
+}
+
 #[test]
 fn source_grounding_only_settles_after_matching_propagated_epoch() {
     use super::super::source_grounding::{SourceGroundingReady, SourceGroundingRequired};

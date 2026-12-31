@@ -32,24 +32,6 @@ struct BuiltinPrimitiveCache {
     material_order: VecDeque<([u8; 3], u16, bool)>,
 }
 
-/// 参数立方体改用作者三角源后，仍保留Bevy Cuboid六个面的原UV0朝向；不改变已编辑网格的历史UV0。
-fn parameter_cuboid_uv0(geometry: &EditableMeshGeometry) -> Vec<[f32; 2]> {
-    geometry.triangles_with_faces().iter().flat_map(|&(face, triangle)| {
-        triangle.map(|vertex| {
-            let [x, y, z] = [(vertex & 1) as f32, ((vertex >> 1) & 1) as f32, ((vertex >> 2) & 1) as f32];
-            match face {
-                0 => [1.0 - y, 1.0 - z], // -X
-                1 => [y, z],             // +X
-                2 => [1.0 - x, 1.0 - z], // -Y
-                3 => [x, z],             // +Y
-                4 => [1.0 - x, 1.0 - y], // -Z
-                5 => [x, y],             // +Z
-                _ => unreachable!("参数立方体只有六个固定作者面"),
-            }
-        })
-    }).collect()
-}
-
 /// 为内置目标安装根组件或更新唯一可视子节点；外部 GLB 目标返回 false。
 ///
 /// 根必须先持有匹配的ScenePlacementInstance。正式候选的所有内置碰撞归隐藏容器的禁用静态刚体，
@@ -400,7 +382,9 @@ mod tests {
             assert_eq!((pair[3][0] / 4.0).floor() as u8, 0b011, "次三角顶点2的对边是同一对角线");
         }
         let VertexAttributeValues::Float32x2(uv0) = mesh.attribute(Mesh::ATTRIBUTE_UV_0).unwrap() else { unreachable!() };
-        assert!(uv0.chunks_exact(3).all(|triangle| triangle == [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]));
+        assert!(uv0.chunks_exact(6).all(|face| face == [
+            [0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0], [1.0, 1.0], [0.0, 1.0],
+        ]));
         assert!(mesh.attribute(Mesh::ATTRIBUTE_COLOR).is_none());
     }
 

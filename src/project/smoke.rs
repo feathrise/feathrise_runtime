@@ -128,20 +128,34 @@ fn ready(world: &mut World) -> bool {
 }
 
 /// 只回读 Blender 专项的单个台阶。场景根引用正确仍不能证明游戏使用了模型的实际材质。
-fn model_colors(world: &World, root: Entity) -> Vec<[f32; 3]> {
+#[derive(Default)]
+struct BlenderMesh {
+    colors: Vec<[f32; 3]>,
+    bounds: Vec<[[f32; 3]; 2]>,
+}
+
+fn visible_mesh(world: &World, root: Entity) -> BlenderMesh {
     let mut stack = vec![root];
-    let mut colors = Vec::new();
+    let mut result = BlenderMesh::default();
     while let Some(entity) = stack.pop() {
         if let Some(children) = world.get::<Children>(entity) { stack.extend(children.iter()); }
         if let Some(handle) = world.get::<MeshMaterial3d<StandardMaterial>>(entity)
             && let Some(material) = world.resource::<Assets<StandardMaterial>>().get(handle.id())
             && world.get::<InheritedVisibility>(entity).is_some_and(|visibility| visibility.get())
+            && world.get::<ViewVisibility>(entity).is_some_and(|visibility| visibility.get())
+            && let Some(bounds) = world.get::<bevy::camera::primitives::Aabb>(entity)
+            && let Some(transform) = world.get::<GlobalTransform>(entity)
         {
             let color = material.base_color.to_linear();
-            colors.push([color.red, color.green, color.blue]);
+            result.colors.push([color.red, color.green, color.blue]);
+            // 读取实际剔除盒，按绝对轴向展开半尺寸，负缩放的薄台阶也不能沿用旧方块范围。
+            let affine = transform.affine();
+            let center = affine.transform_point3a(bounds.center);
+            let extent = affine.matrix3.abs() * bounds.half_extents;
+            result.bounds.push([(center - extent).to_array(), (center + extent).to_array()]);
         }
     }
-    colors
+    result
 }
 
 /// 显式验收才在完整就绪帧采集状态，普通玩法帧不做全量证据收集。
@@ -192,14 +206,14 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
         .count();
     // 自有小场景验收同时核对真实正式实例；仅源文件指纹相同不能证明新对象已进入游戏World。
     let blender_mesh = std::env::var("FEATHRISE_BLENDER_MESH_VALIDATION").as_deref() == Ok("1");
-    let mut blender_colors = Vec::new();
+    let mut blender_model = BlenderMesh::default();
     let mut instance_query = world.query::<(Entity, &feathrise_scene::ScenePlacementInstance, &GlobalTransform,
         Option<&PointLight>, Option<&SpotLight>, Option<&RectLight>, Option<&feathrise_scene_content::LocalWindZone>)>();
     let instances = instance_query.iter(world)
         .filter(|(_, instance, ..)| instance.scene_id().as_str() == map && instance.is_active())
         .map(|(root, instance, transform, point, spot, rect, zone)| {
             if blender_mesh && instance.id() == "blender-roundtrip-source" {
-                blender_colors = model_colors(world, root);
+                blender_model = visible_mesh(world, root);
             }
             // 回读实际渲染组件，光学参数不能仅以作者记录或落盘 GLB 代替。
             let light = point.map(|p| (p.color, p.intensity, p.range, None))
@@ -264,7 +278,7 @@ fn snapshot(world: &mut World, passed: bool, reason: &str) -> serde_json::Value 
         "runtime":runtime,"placements":placements,"vegetation":vegetation,"water":water,"gate":gate,"loading":loading,
         "gate_lifecycle":"生产加载完成可移除SceneStartupGate与LoadingProgress；无门时仍验唯一中性视图、真实网格和场景各域Ready",
         "primary_scene_view_count":views.len(),"primary_scene_views":views,"mesh_entities":mesh_entities,"placement_instances":instances,
-        "blender_mesh_colors":blender_colors,
+        "blender_mesh_colors":blender_model.colors,"blender_mesh_bounds":blender_model.bounds,
         "subscene_instances":subscenes,
         "excluded_scope":"player movement, character initialization, inventory, equipment, skills and combat",
         "preset_catalogs":preset_catalogs,

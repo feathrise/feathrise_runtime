@@ -7,6 +7,7 @@ use super::super::mesh_profiles::{
 use super::*;
 use bevy::{
     asset::AssetPlugin,
+    asset::io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}},
     ecs::{
         schedule::ScheduleCleanupPolicy,
         system::{IntoSystem, System},
@@ -25,7 +26,16 @@ use feathrise_scene_core::residency::{
 use std::time::{Duration, Instant};
 
 fn fixture() -> App {
+    fixture_with_source(None)
+}
+
+fn fixture_with_source(source: Option<Dir>) -> App {
     let mut app = App::new();
+    if let Some(files) = source {
+        app.register_asset_source(AssetSourceId::Default, AssetSourceBuilder::new(move || {
+            Box::new(MemoryAssetReader { root: files.clone() })
+        }));
+    }
     feathrise_scene_terrain::install(&mut app);
     app.add_plugins((
         MinimalPlugins,
@@ -268,6 +278,52 @@ fn wait_ready(
 }
 
 #[test]
+fn mesh_profile_material_follows_current_primitive_unless_explicitly_pinned() {
+    let mut catalog: VegetationPresetCatalogAsset =
+        serde_json::from_str(crate::test_fixtures::VEGETATION_CATALOG_JSON).unwrap();
+    let preset = catalog.presets.iter_mut().find(|p| p.id == "hn01_tree").unwrap();
+    let id = VegetationPrototypeId(preset.resolved_prototype_id().unwrap());
+    let VegetationPresetRuntime::Mesh { lods, .. } = &mut preset.runtime else { unreachable!() };
+    lods.truncate(1);
+    let parts = &mut lods[0].parts;
+    parts[0].material_path.clear();
+    parts[0].material_overrides.double_sided = Some(true);
+    parts[1].material_path = "gltf/fixture_vegetation.gltf#Material0".into();
+    let saved = serde_json::to_vec(&catalog).unwrap();
+
+    // 同一份目录分别配合三份真实 glTF 加载，覆盖同号、换号及图元省略材质。
+    for (material, expected) in [(Some(0), 0.7), (Some(1), 0.2), (None, 1.0)] {
+        let mut gltf: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gltf/fixture_vegetation.gltf"
+        ))).unwrap();
+        gltf["materials"].as_array_mut().unwrap().push(serde_json::json!({
+            "pbrMetallicRoughness": { "roughnessFactor": 0.2 }
+        }));
+        let primitive = &mut gltf["meshes"][0]["primitives"][0];
+        if let Some(index) = material {
+            primitive["material"] = index.into();
+        } else {
+            primitive.as_object_mut().unwrap().remove("material");
+        }
+        let files = Dir::default();
+        files.insert_asset(std::path::Path::new("gltf/fixture_vegetation.gltf"), serde_json::to_vec(&gltf).unwrap());
+        let mut app = fixture_with_source(Some(files));
+        app.world_mut().resource_mut::<VegetationPresetRegistry>().resolved =
+            ResolvedVegetationPresetCatalog::build(&serde_json::from_slice(&saved).unwrap()).unwrap();
+        let mut schedule = profile_schedule(app.world_mut());
+        let scope = context(app.world_mut(), Some("hn01_tree"));
+        wait_ready(&mut app, &mut schedule, &[scope], &[(scope, "hn01_tree")]);
+        let parts = &app.world().resource::<VegetationMeshPrototypeRegistry>().get(id).unwrap().lods[0].parts;
+        let winds = app.world().resource::<Assets<TreeWindMaterial>>();
+        let base = |i: usize| &winds.get(parts[i].material.asset_id().typed::<TreeWindMaterial>()).unwrap().base;
+        assert_eq!(base(0).perceptual_roughness, expected);
+        assert!(base(0).double_sided && base(0).cull_mode.is_none());
+        assert_eq!(base(1).perceptual_roughness, 0.7, "旧标签固定的来源不得随图元变化");
+        assert!(!base(1).double_sided, "属性覆盖不得修改共享源材质");
+    }
+}
+
+#[test]
 fn independent_terrain_mesh_profiles_load_tree_share_with_sibling_and_release_only_after_last_scope()
  {
     let mut app = fixture();
@@ -387,6 +443,22 @@ fn independent_terrain_mesh_profiles_load_shrub_and_rock_without_overwriting_par
 #[test]
 fn independent_terrain_mesh_profiles_failed_catalog_recovers_after_hot_reload_without_new_request()
 {
+    let missing = "gltf/tree_profile_regression_missing.glb#Mesh0/Primitive0";
+    assert_mesh_profile_failure("tree_profile_regression_missing.glb", |part| part.mesh_path = missing.into());
+}
+
+#[test]
+fn mesh_profile_missing_override_or_primitive_fails_without_substituting_another_material() {
+    assert_mesh_profile_failure("Material99", |part| {
+        part.material_path = "gltf/fixture_vegetation.gltf#Material99/std".into();
+    });
+    assert_mesh_profile_failure("Primitive99", |part| {
+        part.mesh_path = "gltf/fixture_vegetation.gltf#Mesh0/Primitive99".into();
+        part.material_path.clear();
+    });
+}
+
+fn assert_mesh_profile_failure(expected: &str, change: impl FnOnce(&mut feathrise_scene_content::MeshPresetPart)) {
     let mut app = fixture();
     let mut schedule = profile_schedule(app.world_mut());
     let mut catalog: VegetationPresetCatalogAsset = serde_json::from_str(
@@ -403,8 +475,7 @@ fn independent_terrain_mesh_profiles_failed_catalog_recovers_after_hot_reload_wi
         unreachable!()
     };
     // 只替换测试内存目录；正式加载器仍读取自建GLTF，混合失败/成功请求也须安全收口。
-    lods[0].parts[0].mesh_path =
-        "gltf/tree_profile_regression_missing.glb#Mesh0/Primitive0".to_owned();
+    change(&mut lods[0].parts[0]);
     app.world_mut()
         .resource_mut::<VegetationPresetRegistry>()
         .resolved = ResolvedVegetationPresetCatalog::build(&catalog).unwrap();
@@ -420,7 +491,7 @@ fn independent_terrain_mesh_profiles_failed_catalog_recovers_after_hot_reload_wi
             assert!(
                 status
                     .detail
-                    .contains("tree_profile_regression_missing.glb"),
+                    .contains(expected),
                 "释放句柄前必须保留实际损坏模型的路径和失败原因：{}",
                 status.detail
             );

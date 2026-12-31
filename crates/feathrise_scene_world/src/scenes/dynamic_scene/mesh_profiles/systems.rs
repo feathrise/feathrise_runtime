@@ -1,7 +1,7 @@
 //! 动态场景正式Mesh profile的按需串行加载、登记与离场释放。
 
 use feathrise_scene_core::residency::{InstanceRes, InstanceResMut}; // 每个子场景借用独立状态，父图保留原资源。
-use bevy::{diagnostic::FrameCount, prelude::*};
+use bevy::{diagnostic::FrameCount, gltf::GltfMesh, prelude::*};
 use feathrise_environment::mesh_wind::{TreeWindMaterial, TreeWindNoiseTexture};
 use feathrise_environment::vegetation::VegetationMeshBillboardMaterial;
 use feathrise_environment::vegetation::{VegetationMeshPrototypeRegistry, VegetationPrototypeId};
@@ -52,6 +52,7 @@ pub(in crate::scenes::dynamic_scene) fn drive_dynamic_mesh_profiles(
     mut cache: ResMut<DynamicMeshProfileCache>,
     mut registry: ResMut<VegetationMeshPrototypeRegistry>,
     mut meshes: ResMut<Assets<Mesh>>,
+    gltf_meshes: Res<Assets<GltfMesh>>,
     mut standard_materials: ResMut<Assets<StandardMaterial>>,
     mut wind_materials: ResMut<Assets<TreeWindMaterial>>,
     mut billboard_materials: ResMut<Assets<VegetationMeshBillboardMaterial>>,
@@ -66,7 +67,7 @@ pub(in crate::scenes::dynamic_scene) fn drive_dynamic_mesh_profiles(
         return;
     };
     // 根图没有请求也须轮询退役网格的真实加载，全场景始终只占一个槽。
-    cache.advance(frame.0, &asset_server, presets, &mut registry, &mut meshes,
+    cache.advance(frame.0, &asset_server, presets, &mut registry, &mut meshes, &gltf_meshes,
         &mut standard_materials, &mut wind_materials, &mut billboard_materials, &noise);
     if requests.requested_count() == 0 { return; }
     let mut failure = validate_requested_profiles(&requests, presets).err();

@@ -12,7 +12,7 @@ use super::*;
 mod native;
 pub use native::{rebind_scene_native_geometry_hash, scene_node_has_valid_author_recipe};
 mod author_reader;
-pub use author_reader::read_scene_author_mesh_node;
+pub use author_reader::{read_scene_author_mesh_node, scene_has_verified_author_geometry};
 
 /// 只编辑一个有可信作者配方的节点。旧共享 mesh 和其他节点索引保持不变。
 pub fn replace_scene_author_mesh(
@@ -32,9 +32,6 @@ struct AuthorMeshEdit<'a> {
 fn replace_scene_author_mesh_batch(bytes: &[u8], edits: &[AuthorMeshEdit<'_>]) -> Result<Option<Vec<u8>>, String> {
     let (mut document, original_bin) = read_chunks(bytes)?;
     let marker = scene_marker(&document)?.ok_or("场景 GLB 缺少作者根")?;
-    if document["nodes"][marker]["extras"][GEOMETRY_HASH].as_str() != Some(geometry_hash(&document, original_bin).as_str()) {
-        return Err("场景网格已变化，作者配方不能直接采用".into());
-    }
     // 只读取可核验的作者配方；其他原生节点可以包含多图元或不可分解仿射。
     let mut expected = author_reader::inspect(&document, original_bin)?
         .ok_or("场景网格已变化，作者配方不能直接采用")?;
@@ -46,7 +43,11 @@ fn replace_scene_author_mesh_batch(bytes: &[u8], edits: &[AuthorMeshEdit<'_>]) -
         let record = expected.records.get_mut(&edit.node_index).ok_or("作者对象已变化")?;
         if record.id != edit.expected_id { return Err("作者对象身份已变化".into()); }
         if &record.asset_target != edit.before { return Err("作者网格来源已变化".into()); }
-        if apply_author_mesh(&mut document, &mut bin, edit)? {
+        if edit.before != edit.after {
+            let mesh = append_author_mesh(&mut document, &mut bin, edit.node_index, edit.expected_id, edit.before, edit.after)?;
+            let node = &mut document["nodes"][edit.node_index];
+            node["mesh"] = json!(mesh);
+            builtin::bind(&mut node["extras"], mesh, builtin::encode(edit.after)?, edit.after);
             record.asset_target = edit.after.clone();
             changed = true;
         }
@@ -103,8 +104,11 @@ fn author_patch_preserves_others(
     Ok(true)
 }
 
-fn apply_author_mesh(document: &mut Value, bin: &mut Vec<u8>, edit: &AuthorMeshEdit<'_>) -> Result<bool, String> {
-    let AuthorMeshEdit { node_index, expected_id, before, after } = *edit;
+/// 全量写入和局部补丁都先验证旧源，再从旧图元和旧材质合并，仅更换作者实际修改的部分。
+pub(super) fn append_author_mesh(
+    document: &mut Value, bin: &mut Vec<u8>, node_index: usize, expected_id: &str,
+    before: &ScenePlacementAssetTarget, after: &ScenePlacementAssetTarget,
+) -> Result<usize, String> {
     let node = array(&document, "nodes")?.get(node_index).ok_or("场景节点已变化")?;
     if node["extras"][PLACEMENT_ID].as_str() != Some(expected_id) {
         return Err("场景节点身份已变化".into());
@@ -113,34 +117,35 @@ fn apply_author_mesh(document: &mut Value, bin: &mut Vec<u8>, edit: &AuthorMeshE
         return Err("作者网格来源已变化".into());
     }
     after.validate()?;
-    if before == after { return Ok(false); }
-    let geometry_changed = before.editable_geometry() != after.editable_geometry();
+    let geometry_changed = before.editable_geometry() != after.editable_geometry()
+        || builtin::is_cuboid(before) != builtin::is_cuboid(after);
     let (old_color, old_roughness, _) = builtin_material(before);
-    let (color, roughness, collision) = builtin_material(after);
+    let (color, roughness, _) = builtin_material(after);
     let material_changed = old_color != color || old_roughness != roughness;
     let mesh = index(node.get("mesh").ok_or("作者节点缺少网格")?)?;
-    if node["extras"][BUILTIN_MESH].as_u64() != Some(mesh as u64)
-        || geometry_changed && node.get("skin").is_some() {
-        return Err("作者网格绑定或蒙皮信息不受支持".into());
+    if node["extras"][BUILTIN_MESH].as_u64() != Some(mesh as u64) {
+        return Err("作者网格绑定不受支持".into());
     }
     let old_mesh = array(&document, "meshes")?.get(mesh).ok_or("作者网格索引无效")?.clone();
     let [primitive] = array(&old_mesh, "primitives")?.as_slice() else { return Err("作者网格的图元数量已变化".into()); };
     let attributes = primitive["attributes"].as_object().ok_or("作者网格缺少顶点属性")?;
-    if geometry_changed && (!attributes.contains_key("POSITION") || !attributes.contains_key("NORMAL")
-        || attributes.keys().any(|key| key != "POSITION" && key != "NORMAL")
+    // inspect 已确认 UV0 与公共生成规则相同。无 UV 的旧版网格首次改写时同时升级。
+    let rebuild = geometry_changed || !attributes.contains_key("TEXCOORD_0");
+    if rebuild && (node.get("skin").is_some()
+        || attributes.keys().any(|key| !matches!(key.as_str(), "POSITION" | "NORMAL" | "TEXCOORD_0"))
         || primitive.get("targets").is_some() || primitive.get("extensions").is_some()
         || old_mesh.get("weights").is_some() || old_mesh.get("extensions").is_some()
         || primitive.get("mode").and_then(Value::as_u64).unwrap_or(4) != 4)
     { return Err("作者网格包含尚不能安全映射的顶点属性或扩展".into()); }
-    let replacement = if geometry_changed || material_changed {
+    let replacement = if rebuild || material_changed {
         let old_material = index(primitive.get("material").ok_or("作者网格缺少材质")?)?;
         let material = array(&document, "materials")?.get(old_material).ok_or("作者材质已变化")?.clone();
-        let (replacement, generated) = if geometry_changed {
+        let (replacement, generated) = if rebuild {
             let buffers = array(&document, "buffers")?;
             if buffers.len() != 1 || buffers[0].get("uri").is_some() {
                 return Err("作者网格补丁需要单个内嵌缓冲".into());
             }
-            let replacement = append_builtin(document, bin, after)?;
+            let replacement = BuiltinResources::default().append(document, bin, after)?;
             (replacement, document["meshes"][replacement]["primitives"][0].clone())
         } else {
             let material = append_builtin_material(document, after)?;
@@ -151,7 +156,8 @@ fn apply_author_mesh(document: &mut Value, bin: &mut Vec<u8>, edit: &AuthorMeshE
         };
         let new_material = index(&generated["material"])?;
         document["materials"][new_material] = merge_author_material(material,
-            &document["materials"][new_material], old_color != color, old_roughness != roughness, geometry_changed)?;
+            &document["materials"][new_material], old_color != color, old_roughness != roughness,
+            builtin::open_surface(before) != builtin::open_surface(after))?;
         let mut mesh_copy = old_mesh;
         for key in ["attributes", "indices", "material"] {
             if let Some(value) = generated.get(key) { mesh_copy["primitives"][0][key] = value.clone(); }
@@ -160,17 +166,13 @@ fn apply_author_mesh(document: &mut Value, bin: &mut Vec<u8>, edit: &AuthorMeshE
         document["meshes"][replacement] = mesh_copy;
         replacement
     } else { mesh }; // 仅碰撞变化不复制网格和材质。
-    document["nodes"][node_index]["mesh"] = json!(replacement);
-    document["nodes"][node_index]["extras"][BUILTIN_RECIPE] = json!(serde_json::to_string(after).map_err(|error| error.to_string())?);
-    document["nodes"][node_index]["extras"][BUILTIN_MESH] = json!(replacement);
-    document["nodes"][node_index]["extras"][COLLISION] = json!(collision);
-    Ok(true)
+    Ok(replacement)
 }
 
 /// 只替换作者实际修改的材质字段，保留透明度、纹理和未被作者配方认领的扩展。
-fn merge_author_material(mut original: Value, generated: &Value, color: bool, roughness: bool, geometry: bool) -> Result<Value, String> {
+fn merge_author_material(mut original: Value, generated: &Value, color: bool, roughness: bool, sidedness: bool) -> Result<Value, String> {
     let object = original.as_object_mut().ok_or("作者材质无效")?;
-    if geometry { object.insert("doubleSided".into(), generated["doubleSided"].clone()); }
+    if sidedness { object.insert("doubleSided".into(), generated["doubleSided"].clone()); }
     if color || roughness {
         let pbr = object.entry("pbrMetallicRoughness").or_insert_with(|| json!({}))
             .as_object_mut().ok_or("作者材质 PBR 属性无效")?;
@@ -194,9 +196,7 @@ pub fn rebind_scene_animation_geometry_hash(original: &[u8], updated: &[u8]) -> 
     if !has_scene_marker(original)? { return Ok(None); }
     let (before, old_bin) = read_chunks(original)?;
     let Some(marker) = scene_marker(&before)? else { return Ok(None); };
-    if before["nodes"][marker]["extras"][GEOMETRY_HASH].as_str() != Some(geometry_hash(&before, old_bin).as_str()) {
-        return Ok(None); // 外部已改过网格，不能重新认领其旧配方。
-    }
+    let Some(old_scene) = author_reader::inspect(&before, old_bin)? else { return Ok(None); };
     let (mut after, new_bin) = read_chunks(updated)?;
     let old_fields = before.as_object().ok_or("GLB JSON 根无效")?;
     let new_fields = after.as_object().ok_or("GLB JSON 根无效")?;
@@ -215,7 +215,6 @@ pub fn rebind_scene_animation_geometry_hash(original: &[u8], updated: &[u8]) -> 
     after["nodes"][marker]["extras"][GEOMETRY_HASH] = json!(geometry_hash(&after, new_bin));
     let result = write_chunks_preserving(&after, new_bin, updated)?;
     // 重新读取能证明更新前有效的作者配方仍可恢复，而不是只改了一段 hash 字符串。
-    let old_scene = author_reader::inspect(&before, old_bin)?.ok_or("场景作者配方已失效")?;
     let (written, written_bin) = read_chunks(&result)?;
     let new_scene = author_reader::inspect(&written, written_bin)?.ok_or("动画保存后场景作者配方失效")?;
     if old_scene.scene_id != new_scene.scene_id || old_scene.records != new_scene.records {
@@ -230,10 +229,7 @@ pub fn verify_scene_author_geometry_preserved(original: &[u8], updated: &[u8]) -
     if !has_scene_marker(original)? { return Ok(()); }
     let (before, old_bin) = read_chunks(original)?;
     let Some(old_marker) = scene_marker(&before)? else { return Ok(()); };
-    if before["nodes"][old_marker]["extras"][GEOMETRY_HASH].as_str() != Some(geometry_hash(&before, old_bin).as_str()) {
-        return Ok(());
-    }
-    let original_scene = author_reader::inspect(&before, old_bin)?.ok_or("场景作者配方已失效")?;
+    let Some(original_scene) = author_reader::inspect(&before, old_bin)? else { return Ok(()); };
     if original_scene.records.is_empty() {
         return Ok(());
     }
@@ -244,8 +240,12 @@ pub fn verify_scene_author_geometry_preserved(original: &[u8], updated: &[u8]) -
     let marker = scene_marker(&after)?.ok_or("结构修改移除了场景作者根")?;
     let old_extras = &before["nodes"][old_marker]["extras"];
     let new_extras = &after["nodes"][marker]["extras"];
+    // 标准材质单改后允许结构操作原样保留旧摘要，但不能让它掩盖这次事务产生的新几何变更。
+    let current = geometry_hash(&after, new_bin);
+    let verified = new_extras[GEOMETRY_HASH].as_str() == Some(current.as_str())
+        || new_extras[GEOMETRY_HASH] == old_extras[GEOMETRY_HASH] && current == geometry_hash(&before, old_bin);
     if old_extras[SCENE_ID] != new_extras[SCENE_ID] || old_extras[SCENE_VERSION] != new_extras[SCENE_VERSION]
-        || new_extras[GEOMETRY_HASH].as_str() != Some(geometry_hash(&after, new_bin).as_str())
+        || !verified
     {
         return Err("结构修改使场景作者网格配方失效".into());
     }
@@ -268,7 +268,7 @@ fn has_scene_marker(bytes: &[u8]) -> Result<bool, String> {
     Ok(scene_marker(&document)?.is_some())
 }
 
-fn scene_marker(document: &Value) -> Result<Option<usize>, String> {
+pub(super) fn scene_marker(document: &Value) -> Result<Option<usize>, String> {
     let Some(scenes) = document.get("scenes").and_then(Value::as_array) else { return Ok(None); };
     let scene = document.get("scene").map(index).transpose()?.unwrap_or(0);
     let Some(scene) = scenes.get(scene) else { return Ok(None); };
@@ -496,6 +496,30 @@ mod tests {
         let extra_attribute = write_chunks(&document, bin).unwrap();
         assert!(replace_scene_author_mesh(&extra_attribute, 1, "a", &before, &after).is_err());
         assert_eq!(read_scene_placements(&original, PATH).unwrap().placements[0].asset_target, before);
+    }
+
+    #[test]
+    fn standard_pbr_change_keeps_structural_and_animation_guards_active() {
+        let (bytes, _) = fixture();
+        let (mut document, bin) = read_chunks(&bytes).unwrap();
+        document["materials"][0]["pbrMetallicRoughness"]["roughnessFactor"] = json!(0.125);
+        assert!(scene_has_verified_author_geometry(&document, bin).unwrap());
+        let edited = write_chunks(&document, bin).unwrap();
+        document["nodes"][1]["name"] = json!("改名");
+        verify_scene_author_geometry_preserved(&edited, &write_chunks(&document, bin).unwrap()).unwrap();
+        let mut missing = document.clone();
+        missing["nodes"][1]["extras"].as_object_mut().unwrap().remove(BUILTIN_RECIPE);
+        assert!(verify_scene_author_geometry_preserved(&edited, &write_chunks(&missing, bin).unwrap()).is_err());
+        let mut detached = document.clone();
+        detached["scenes"][0]["nodes"].as_array_mut().unwrap().retain(|node| node != 1);
+        assert!(!scene_has_verified_author_geometry(&detached, bin).unwrap());
+
+        let (mut document, bin) = read_chunks(&edited).unwrap();
+        let mut bin = bin.to_vec();
+        append_animation(&mut document, &mut bin, 1);
+        let candidate = write_chunks(&document, &bin).unwrap();
+        let saved = rebind_scene_animation_geometry_hash(&edited, &candidate).unwrap().unwrap();
+        assert_eq!(builtin_material(&read_scene_author_mesh_node(&saved, 1).unwrap().unwrap().asset_target).1, 125);
     }
 
     #[test]

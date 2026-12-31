@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize}; // 预设由开发者维护的 JSON 热加�
 
 use crate::SceneVegetationKind; // 运行时后端类别继续复用场景正式枚举。
 
+mod material; // 部件显式材质与源图元的唯一解析规则。
 mod registry; // 已校验目录查询、稳定身份与场景输出派生。
 mod validation; // 结构、数值、路径和跨项身份的原子校验。
 
+pub use material::{MeshPresetMaterialSource, MeshPresetPrimitive};
 pub use registry::{ResolvedVegetationPresetCatalog, stable_vegetation_identity};
 
 /// 当前开发者植被预设目录格式版本。
@@ -416,7 +418,8 @@ pub struct MeshPresetPart {
     /// 当前部件如何从 `mesh_path` 的源网格取得最终运行时网格。
     #[serde(default)]
     pub mesh_derivation: MeshPresetMeshDerivation,
-    /// GLB/GLTF 中的 StandardMaterial 资产路径。
+    /// 非空时固定使用该材质。省略或清空时，每次装配读取 mesh_path 所指图元当前的材质。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub material_path: String,
     /// 对源 StandardMaterial 的显式运行时覆盖；未填写的属性保持资产原值。
     #[serde(default)]

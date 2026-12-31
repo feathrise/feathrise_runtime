@@ -5,8 +5,8 @@
 
 use bevy::asset::{DependencyLoadState, LoadState, RecursiveDependencyLoadState, UntypedHandle};
 use bevy::camera::{primitives::Aabb, visibility::VisibilityRange};
+use bevy::gltf::GltfMesh;
 use bevy::prelude::*;
-use bevy::render::render_resource::Face; // 显式单面覆盖恢复标准背面剔除。
 use feathrise_environment::mesh_wind::{
     MeshWindLodLevel, MeshWindPart, TreeWindMaterial, TreeWindNoiseTexture,
     bind_tree_wind_to_scene, create_tree_wind_material,
@@ -18,8 +18,8 @@ use feathrise_environment::vegetation::{
     create_vegetation_mesh_billboard_material,
 };
 use feathrise_scene_content::{
-    MeshPresetAlphaMode, MeshPresetLod, MeshPresetMaterialOverrides, MeshPresetMeshDerivation,
-    MeshPresetPart, MeshPresetWindPart, VegetationPresetBillboard, VegetationPresetDescriptor,
+    MeshPresetLod, MeshPresetMaterialOverrides, MeshPresetMaterialSource, MeshPresetMeshDerivation,
+    MeshPresetPart, MeshPresetPrimitive, MeshPresetWindPart, VegetationPresetBillboard, VegetationPresetDescriptor,
     VegetationPresetRuntime,
 };
 
@@ -29,7 +29,14 @@ use super::mesh_proxy::{build_rock_ultra_proxy, build_shrub_ultra_proxy}; // 目
 pub(super) struct GenericMeshPartLoad {
     descriptor: MeshPresetPart,         // 完整纯值在目录热更期间保持冻结。
     mesh: Handle<Mesh>,                 // 强句柄保证装配前资产不会被回收。
-    material: Handle<StandardMaterial>, // GLTF 转换后的标准 PBR 材质。
+    material: Option<Handle<StandardMaterial>>, // 跟随源图元时，等父网格就绪后再请求标准材质。
+}
+
+struct PendingMaterial {
+    lod: usize,
+    part: usize,
+    source: MeshPresetPrimitive,
+    mesh: Handle<GltfMesh>,
 }
 
 /// 当前通用预设的一档资产输入。
@@ -45,6 +52,7 @@ pub(super) struct GenericMeshProfileLoad {
     pub(super) prototype_id: VegetationPrototypeId, // 场景层和注册表共享的稳定身份。
     pub(super) lods: Vec<GenericMeshLodLoad>, // 任意数量完整档位。
     handles: Vec<UntypedHandle>,  // 统一失败/依赖就绪检查，不猜具体资产类型。
+    pending: Vec<PendingMaterial>,
 }
 
 /// 完整装配成功、等待原子登记的通用原型与会话材质所有权。
@@ -71,38 +79,54 @@ pub(super) fn request_generic_mesh_profile(
             .ok_or_else(|| format!("Mesh预设{}缺少正式原型ID", preset.id))?,
     );
     let mut handles = Vec::new(); // 资产数量由真实部件决定，不用固定数组或最大计数。
-    let lods = lods
-        .iter()
-        .map(|lod| {
-            let parts = lod
-                .parts
-                .iter()
-                .map(|part| {
-                    let mesh: Handle<Mesh> = asset_server.load(part.mesh_path.clone());
-                    let material: Handle<StandardMaterial> =
-                        asset_server.load(part.material_path.clone());
-                    handles.push(mesh.clone().untyped());
-                    handles.push(material.clone().untyped());
-                    GenericMeshPartLoad {
-                        descriptor: part.clone(),
-                        mesh,
-                        material,
-                    }
-                })
-                .collect();
-            GenericMeshLodLoad {
-                descriptor: lod.clone(),
-                parts,
-            }
-        })
-        .collect();
+    let mut pending = Vec::new();
+    let mut levels = Vec::with_capacity(lods.len());
+    for lod in lods {
+        let mut parts = Vec::with_capacity(lod.parts.len());
+        for part in &lod.parts {
+            let mesh: Handle<Mesh> = asset_server.load(part.mesh_path.clone());
+            handles.push(mesh.clone().untyped());
+            let material = match part.material_source()? {
+                MeshPresetMaterialSource::Explicit(path) => {
+                    let handle = asset_server.load::<StandardMaterial>(path);
+                    handles.push(handle.clone().untyped());
+                    Some(handle)
+                }
+                MeshPresetMaterialSource::Primitive(source) => {
+                    let parent = asset_server.load::<GltfMesh>(source.mesh.clone());
+                    handles.push(parent.clone().untyped());
+                    pending.push(PendingMaterial { lod: levels.len(), part: parts.len(), source, mesh: parent });
+                    None
+                }
+            };
+            parts.push(GenericMeshPartLoad { descriptor: part.clone(), mesh, material });
+        }
+        levels.push(GenericMeshLodLoad { descriptor: lod.clone(), parts });
+    }
     Ok(GenericMeshProfileLoad {
         preset_id: preset.id.clone(),
         catalog_revision,
         prototype_id,
-        lods,
+        lods: levels,
         handles,
+        pending,
     })
+}
+
+impl GenericMeshProfileLoad {
+    /// 父网格和现有请求都已完成后，每帧跟进一个图元。新材质及其纹理继续占用本次加载槽。
+    pub(super) fn request_next_material(
+        &mut self, server: &AssetServer, meshes: &Assets<GltfMesh>,
+    ) -> Result<bool, String> {
+        let Some(pending) = self.pending.pop() else { return Ok(false); };
+        let mesh = meshes.get(&pending.mesh)
+            .ok_or_else(|| format!("源网格 {} 未发布", pending.source.mesh))?;
+        let path = pending.source.material_path(mesh)?;
+        let material = server.get_handle::<StandardMaterial>(path.clone()).unwrap_or_else(|| server.load(path));
+        self.handles.push(material.clone().untyped());
+        self.lods[pending.lod].parts[pending.part].material = Some(material);
+        Ok(true)
+    }
 }
 
 /// 当前通用预设是否有任一根资产或递归依赖明确失败。
@@ -210,24 +234,6 @@ fn wind_part(part: MeshPresetWindPart) -> MeshWindPart {
     }
 }
 
-/// 在克隆的源材质上应用目录覆盖，未声明字段保持作者资产原值。
-fn apply_material_overrides(
-    material: &mut StandardMaterial,
-    overrides: &MeshPresetMaterialOverrides,
-) {
-    if let Some(alpha_mode) = overrides.alpha_mode {
-        material.alpha_mode = match alpha_mode {
-            MeshPresetAlphaMode::Opaque => AlphaMode::Opaque, // 强制关闭源透明模式。
-            MeshPresetAlphaMode::Mask { cutoff } => AlphaMode::Mask(cutoff), // 薄片植被使用可编辑裁剪阈值。
-            MeshPresetAlphaMode::Blend => AlphaMode::Blend, // 显式启用常规透明混合。
-        };
-    }
-    if let Some(double_sided) = overrides.double_sided {
-        material.double_sided = double_sided; // 同步标准材质正反面光照语义。
-        material.cull_mode = (!double_sided).then_some(Face::Back); // `false`同样是强制覆盖，不能残留源材质的双面剔除状态。
-    }
-}
-
 /// 根据目录声明直接复用或确定性生成一个当前会话 Mesh。
 fn resolve_runtime_mesh(
     descriptor: &MeshPresetPart,
@@ -290,11 +296,12 @@ pub(super) fn build_generic_mesh_profile(
                             &label,
                         )?;
                         let source_aabb = mesh_aabb(meshes, &runtime_mesh, &label)?;
+                        let material = part.material.as_ref().ok_or_else(|| format!("{label} 尚未解析源材质"))?;
                         let mut base = standard_materials
-                            .get(&part.material)
+                            .get(material)
                             .cloned()
                             .ok_or_else(|| format!("{label} StandardMaterial尚未进入Assets"))?;
-                        apply_material_overrides(&mut base, &part.descriptor.material_overrides);
+                        part.descriptor.material_overrides.apply(&mut base);
                         let billboard = billboard_mode(part.descriptor.billboard);
                         let dynamic_billboard = billboard.is_some_and(|mode| mode.requires_camera());
                         if dynamic_billboard && part.descriptor.wind.is_some() {
@@ -346,7 +353,7 @@ pub(super) fn build_generic_mesh_profile(
                                 let material = if part.descriptor.material_overrides
                                     == MeshPresetMaterialOverrides::default()
                                 {
-                                    part.material.clone() // 无覆盖时继续复用 GLTF 原材质句柄。
+                                    material.clone() // 无覆盖时继续复用 GLTF 原材质句柄。
                                 } else {
                                     let handle = standard_materials.add(base); // 静态覆盖材质由当前预设会话拥有。
                                     generated_materials.push(handle.clone()); // 热替换和离场精确回收。

@@ -2,7 +2,7 @@
 
 use super::*;
 use super::super::super::{
-    components::{PlacementDirectVisuals, PlacementPrimitiveSource, ScenePlacementPrimitiveVisual},
+    components::{PlacementDirectVisuals, PlacementMotionMaterial, PlacementPrimitiveSource, ScenePlacementPrimitiveVisual},
     direct_mesh::spawn_primitive,
     resources::{PendingPlacementRevision, PlacementReuseState, PreparedDirectVisual},
 };
@@ -17,7 +17,7 @@ pub(crate) struct DirectViews<'w, 's> {
     )>,
     visuals: InstanceQuery<'w, 's, (
         &'static ChildOf, &'static EmbeddedPrimitive, Option<&'static MeshMaterial3d<StandardMaterial>>,
-        &'static PlacementPrimitiveSource, &'static Mesh3d,
+        &'static PlacementPrimitiveSource, &'static Mesh3d, Option<&'static PlacementMotionMaterial>,
     ), With<ScenePlacementPrimitiveVisual>>,
 }
 
@@ -70,7 +70,7 @@ impl DirectViews<'_, '_> {
             }
         }
         for item in &staging.reuse.prepared {
-            let (parent, meta, _, source, mesh) = self.visuals.get(item.entity).map_err(|_| "原图元已失效")?;
+            let (parent, meta, _, source, mesh, _) = self.visuals.get(item.entity).map_err(|_| "原图元已失效")?;
             if parent.parent() != item.root || meta.index != item.primitive {
                 return Err("换源期间原图元归属已改变".into());
             }
@@ -82,12 +82,16 @@ impl DirectViews<'_, '_> {
             commands.entity(staging.roots[slot]).insert(PlacementDirectSource(pending.plans[slot].scene.clone()));
         }
         for item in staging.reuse.prepared.drain(..) {
-            let (_, _, bound, original, ..) = self.visuals.get(item.entity).expect("已核对整批图元");
+            let (_, _, bound, original, _, animation) = self.visuals.get(item.entity).expect("已核对整批图元");
             let mut visual = commands.entity(item.entity);
             // Mesh3d 插入事件负责重新登记 LOD 和包围盒。运行中被接管或移除的材质保持原样。
             let source = item.asset.source();
-            if bound.is_some_and(|current| current.0.id() == original.material) {
-                visual.insert((Mesh3d(item.asset.mesh), MeshMaterial3d(item.asset.material), source));
+            // 本实例的动画副本也属于原来源。换源后下次采样须从新材质复制，不能再恢复旧句柄。
+            if bound.is_some_and(|current| current.0.id() == original.material
+                || animation.and_then(|state| state.0.as_deref()).is_some_and(|value|
+                    value.animated == current.0 && value.source.id() == original.material)) {
+                visual.insert((Mesh3d(item.asset.mesh), MeshMaterial3d(item.asset.material), source,
+                    PlacementMotionMaterial::default()));
             } else {
                 visual.insert((Mesh3d(item.asset.mesh), source));
             }

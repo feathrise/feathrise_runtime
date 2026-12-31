@@ -106,9 +106,14 @@ pub fn building_placement_collision(
     }
     Some((
         RigidBody::Static, // 建筑作者变换后通过重建或预览根重新应用，不参与动态求解。
-        ColliderConstructorHierarchy::new(ColliderConstructor::TrimeshFromMeshWithConfig(
-            TrimeshFlags::FIX_INTERNAL_EDGES,
-        )), // 每个真实可见网格独立生成Trimesh，模型门洞和空腔按拓扑保留。
+        building_collision_hierarchy(),
+    ))
+}
+
+/// 初建和 World 热重载共用同一三角碰撞，保留模型门洞和空腔。
+fn building_collision_hierarchy() -> ColliderConstructorHierarchy {
+    ColliderConstructorHierarchy::new(ColliderConstructor::TrimeshFromMeshWithConfig(
+        TrimeshFlags::FIX_INTERNAL_EDGES,
     ))
 }
 

@@ -24,6 +24,8 @@ pub(super) fn update(
         old_fields.as_object().ok_or("原摆放记录无效")?,
         new_fields.as_object().ok_or("新摆放属性无效")?);
 
+    // 这个标记只描述 GLB 旧占位符的歧义，旧摆放 JSON 的业务模型中没有对应字段。
+    copy_optional(fields.as_object_mut().unwrap(), new_fields.as_object().unwrap(), EXPLICIT_ID_NAME);
     let node = document["nodes"][node_index].as_object_mut().ok_or("场景节点无效")?;
     if old.editor.name != new.editor.name {
         copy_optional(node, template.as_object().ok_or("新节点无效")?, "name");
@@ -31,7 +33,7 @@ pub(super) fn update(
     if mesh_changed { copy_optional(node, template.as_object().ok_or("新节点无效")?, "mesh"); }
     let extras = node.entry("extras").or_insert_with(|| json!({})).as_object_mut().ok_or("场景节点 extras 无效")?;
     let template_extras = template["extras"].as_object().ok_or("新节点 extras 无效")?;
-    for key in [PLACEMENT_ID, COLLISION, BUILTIN_RECIPE, BUILTIN_MESH, RECT_LIGHT, WIND_ZONE] {
+    for key in [PLACEMENT_ID, COLLISION, BUILTIN_RECIPE, BUILTIN_MESH, "feathrise_builtin_source", RECT_LIGHT, WIND_ZONE] {
         copy_optional(extras, template_extras, key);
     }
     extras.insert(PLACEMENT_FIELDS.into(), json!(serde_json::to_string(&fields).map_err(|error| error.to_string())?));

@@ -7,6 +7,48 @@ fn fixture_catalog_asset() -> VegetationPresetCatalogAsset {
         .expect("中性植被夹具必须符合当前JSON格式")
 }
 
+#[test]
+fn mesh_material_paths_preserve_author_choices_and_omit_only_following_references() {
+    let mut catalog = fixture_catalog_asset();
+    let tree = catalog.presets.iter_mut().find(|p| p.id == "hn01_tree").unwrap();
+    let VegetationPresetRuntime::Mesh { lods, .. } = &mut tree.runtime else { unreachable!() };
+    let part = &mut lods[0].parts[0];
+    for source in [
+        "gltf/fixture_vegetation.gltf#Material0/std",
+        "gltf/fixture_vegetation.gltf#Material0",
+        "叶片.glb#Material12/std",
+        "树干.glb#DefaultMaterial",
+    ] {
+        part.material_path = source.into();
+        let json = serde_json::to_value(&*part).unwrap();
+        assert_eq!(json["material_path"], source);
+        assert_eq!(serde_json::from_value::<MeshPresetPart>(json).unwrap(), *part);
+        let MeshPresetMaterialSource::Explicit(path) = part.material_source().unwrap() else { panic!() };
+        assert_eq!(path.to_string(), format!("{}/std", source.trim_end_matches("/std")));
+    }
+    part.material_path.clear();
+    let json = serde_json::to_value(&*part).unwrap();
+    assert!(json.get("material_path").is_none());
+    let reopened: MeshPresetPart = serde_json::from_value(json).unwrap();
+    assert_eq!(&reopened, part);
+    let MeshPresetMaterialSource::Primitive(source) = reopened.material_source().unwrap() else { panic!() };
+    assert_eq!(source.mesh.to_string(), "gltf/fixture_vegetation.gltf#Mesh0");
+    ResolvedVegetationPresetCatalog::build(&catalog).unwrap();
+}
+
+#[test]
+fn mesh_material_follow_requires_a_real_primitive_label() {
+    for mesh in ["tree.glb", "tree.glb#Mesh0", "tree.glb#Mesh0/Primitive-1", "tree.png#Mesh0/Primitive0"] {
+        let mut catalog = fixture_catalog_asset();
+        let tree = catalog.presets.iter_mut().find(|p| p.id == "hn01_tree").unwrap();
+        let VegetationPresetRuntime::Mesh { lods, .. } = &mut tree.runtime else { unreachable!() };
+        let part = &mut lods[0].parts[0];
+        part.mesh_path = mesh.into();
+        part.material_path.clear();
+        assert!(ResolvedVegetationPresetCatalog::build(&catalog).is_err(), "{mesh}");
+    }
+}
+
 /// 从一份已校验数据预设复制任意稳定身份，目录数量测试不依赖隐藏 Rust 适配器。
 fn editable_preset(template: &VegetationPresetDescriptor, id: &str) -> VegetationPresetDescriptor {
     let mut preset = template.clone(); // 完整LOD、外观与运动来自自行合成的合法模板。

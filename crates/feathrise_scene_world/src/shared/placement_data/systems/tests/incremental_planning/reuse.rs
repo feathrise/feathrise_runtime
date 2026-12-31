@@ -92,12 +92,22 @@ fn placement_reuse_matches_original_candidate_checks() {
 #[test]
 fn direct_route_uses_the_motion_accepted_by_the_planner() {
     let (_app, clips) = crate::shared::placement_data::motion::manual_motion_app();
-    let expected = PlacementMotion::Glb(clips.placement("door").unwrap().clone());
-    assert!(clips.automatic().is_empty());
+    // 纯材质片段不需要移动碰撞盒。两条路径均须验证规划最终接受的轨道和碰撞门。
+    let node = serde_json::json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],
+        "nodes":[{"extras":{"feathrise_scene_id":"SCENE-motion","feathrise_scene_animation":true,
+            "feathrise_scene_animation_draft":{"name":"颜色","duration_seconds":1.0,"playback":"once","auto_play":false,
+                "feathrise_material_tracks":{"door":{"color":[{"time":0.0,"value":[1.0,0.0,0.0]}]}}}}},
+            {"extras":{"feathrise_id":"door","feathrise_placement":r#"{"asset_target":{"kind":"primitive","mesh":0,"primitive":0}}"#}}]
+    });
+    let file = bevy::gltf::gltf::Gltf::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
+    let material = feathrise_scene_content::SceneMotionAsset::from_standard_glb(&file, default());
     let map = SceneId::parse("SCENE-motion").unwrap();
     let registry = empty_building_registry();
     // 同一份手动 GLB 位置轨没有移动碰撞盒。开启碰撞后必须回退到静态图元，不能提前冻结为可复用。
-    for collision in [false, true] {
+    for (clips, collision) in [(&clips, false), (&clips, true), (&material.clips, false), (&material.clips, true)] {
+        let expected = PlacementMotion::Glb(clips.placement("door").unwrap().clone());
+        assert!(clips.automatic().is_empty());
         let mut row = record(0);
         row.id = "door".into();
         row.asset_target = ScenePlacementAssetTarget::Primitive { mesh: 0, primitive: 0, material: None, collision };
@@ -116,7 +126,7 @@ fn direct_route_uses_the_motion_accepted_by_the_planner() {
         assert_eq!(plan.route.source, PlacementSource::DirectMesh);
         assert_eq!(plan.route.static_gltf_collision, collision);
         assert_eq!(plan.route.allows_reuse(1, 1), !collision);
-        if collision {
+        if collision && !expected.has_material() {
             assert!(plan.motion.is_none());
         } else {
             assert!(plan.motion.as_ref().unwrap().shares_definition(&expected));

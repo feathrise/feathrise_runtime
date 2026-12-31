@@ -30,14 +30,12 @@ pub(super) fn inspect(document: &Value, bin: &[u8]) -> Result<Option<AuthorScene
     if extras[SCENE_VERSION].as_u64() != Some(u64::from(SCENE_SCHEMA_VERSION)) {
         return Err(format!("场景 {scene_id} 的 GLB 格式版本无效"));
     }
-    if extras[GEOMETRY_HASH].as_str() != Some(geometry_hash(document, bin).as_str()) {
-        return Ok(None);
-    }
+    let mut recipes = builtin::Reader::new(document, bin, extras);
+    if !recipes.enabled { return Ok(None); }
     let nodes = array(document, "nodes")?;
     let mut parents = vec![None; nodes.len()];
     let mut ids = HashSet::new();
     let mut records = HashMap::new();
-    let mut recipes = HashMap::new();
     for (node_index, parent) in placements::nodes_in_order(document)? {
         parents[node_index] = parent;
         let node = &nodes[node_index];
@@ -50,14 +48,24 @@ pub(super) fn inspect(document: &Value, bin: &[u8]) -> Result<Option<AuthorScene
             || node["extras"][BUILTIN_MESH] != node["mesh"]
         { continue; }
         // 配方属于节点的局部网格；临时使用单位姿态读取可保留任意合法世界仿射。
-        let record = read_node(document, node, Mat4::IDENTITY, "scene.glb", true, &mut recipes)?
+        let record = read_node(document, node, Mat4::IDENTITY, "scene.glb", &mut recipes)?
             .ok_or("作者网格的场景对象已变化")?;
-        if id.as_deref() != Some(record.id.as_str()) || !record.asset_target.is_builtin_mesh() {
+        if !recipes.verified && !record.asset_target.is_builtin_mesh() { return Ok(None); }
+        if node["extras"][PLACEMENT_ID].as_str() != Some(record.id.as_str()) || !record.asset_target.is_builtin_mesh() {
             return Err("作者网格配方与当前节点或碰撞属性不一致".into());
         }
         records.insert(node_index, record);
     }
+    // 旧摘要只能由全部配方的逐项证据恢复。脱离默认场景、改绑或格式未知的配方不能一并认领。
+    if !recipes.verified && (records.is_empty()
+        || records.len() != nodes.iter().filter(|node| node["extras"].get(BUILTIN_RECIPE).is_some()).count())
+    { return Ok(None); }
     Ok(Some(AuthorScene { scene_id, records, parents }))
+}
+
+/// 供已拆分 GLB 的编辑事务复核场景作者源。标准 PBR 可精确回读且全部作者面角一致时可恢复过期摘要。
+pub fn scene_has_verified_author_geometry(document: &Value, bin: &[u8]) -> Result<bool, String> {
+    Ok(inspect(document, bin)?.is_some())
 }
 
 /// 在后台核验场景和节点绑定。
@@ -83,9 +91,13 @@ pub fn read_scene_author_mesh_node(bytes: &[u8], node_index: usize) -> Result<Op
     let mut world = Mat4::IDENTITY;
     for index in chain.into_iter().rev() { world *= node_transform(&document["nodes"][index])?; }
     if !world.is_finite() || !world.inverse().is_finite() { return Err("作者网格的节点变换不可逆".into()); }
-    if placement_transform(world).is_err() { return Ok(Some(record.clone())); }
-    let mut recipes = HashMap::new();
-    read_node(&document, node, world, "scene.glb", true, &mut recipes)
+    let mut record = record.clone();
+    if let Ok((translation, rotation, scale)) = placement_transform(world) {
+        record.translation = translation;
+        record.scale = scale;
+        record.set_rotation(rotation)?;
+    }
+    Ok(Some(record))
 }
 
 #[cfg(test)]
@@ -130,7 +142,11 @@ mod tests {
         let bytes = fixture();
         let (mut document, bin) = read_chunks(&bytes).unwrap();
         document["nodes"][1]["extras"].as_object_mut().unwrap().remove(PLACEMENT_ID);
-        assert!(read_scene_author_mesh_node(&write_chunks(&document, bin).unwrap(), 1).is_err());
+        let missing = write_chunks(&document, bin).unwrap();
+        assert!(read_scene_author_mesh_node(&missing, 1).is_err());
+        assert!(scene_has_verified_author_geometry(&document, bin).is_err());
+        let draft = read_scene_placements(&bytes, "scene.glb").unwrap();
+        assert!(write_scene_placements_glb(&draft, "scene.glb", Some(&missing)).is_err());
 
         let (mut document, bin) = read_chunks(&bytes).unwrap();
         document["scenes"][0]["nodes"].as_array_mut().unwrap().retain(|node| node.as_u64() != Some(1));

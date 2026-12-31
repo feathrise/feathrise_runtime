@@ -153,17 +153,20 @@ impl PlacementPlanner for BatchPlanner {
                 return Err(format!("场景动画对象 {} 必须是独立的普通摆放", record.id));
             }
             let motion = if let Some(clips) = &planning.motion_clips {
-                clips.placement(&record.id).and_then(|tracks| {
+                if let Some(tracks) = clips.placement(&record.id) {
                     let motion = PlacementMotion::Glb(tracks.clone());
                     let needs_collider = record.asset_target.has_gltf_collision()
                         || matches!(&record.asset_target, ScenePlacementAssetTarget::EditableCuboid { collision: true, .. }
                             | ScenePlacementAssetTarget::EditableMesh { collision: true, .. });
-                    // 材质片段沿用静态碰撞。仅有被外部工具保留的旧配方标记时，以正式摆放类型为准。
-                    let available = motion.transform_track().map_or(record.asset_target.is_builtin_mesh(), |first| {
+                    // 材质片段沿用静态碰撞。来源与轨道不再匹配时不能把带键的材质静默丢掉。
+                    let available = motion.transform_track().is_none_or(|first| {
                         automatic.is_some_and(|track| track.has_transform()) || !needs_collider || first.collider_for(&record).is_some()
                     });
+                    if motion.has_material() && (!record.supports_scene_motion_material() || !available) {
+                        return Err(format!("场景动画的材质目标 {} 与当前摆放类型或运动碰撞不兼容", record.id));
+                    }
                     (independent && available).then_some(motion)
-                })
+                } else { None }
             } else {
                 automatic.cloned().map(PlacementMotion::Legacy)
             };
@@ -176,7 +179,7 @@ impl PlacementPlanner for BatchPlanner {
                 }
             }
             planning.plans.push(PendingPlacementPlan {
-                route: crate::reuse_placement(&record, motion.is_some()),
+                route: crate::reuse_placement(&record, motion.as_ref().and_then(PlacementMotion::transform_track).is_some()),
                 motion,
                 record,       // 已校验完整快照移入候选计划。
                 scene,                        // Scene0锚点与上述记录的asset_path精确对应。

@@ -12,7 +12,7 @@ fn fixture() -> App {
     let mut app = App::new();
     feathrise_scene_vegetation::install(&mut app);
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
-        .init_asset::<Image>().init_asset::<Mesh>().init_asset::<StandardMaterial>()
+        .init_asset::<Image>().init_asset::<Mesh>().init_asset::<bevy::gltf::GltfMesh>().init_asset::<StandardMaterial>()
         .init_asset::<TreeWindMaterial>().init_asset::<VegetationMeshBillboardMaterial>()
         .init_resource::<DynamicMeshProfileRequests>().init_resource::<DynamicMeshProfileState>()
         .init_resource::<DynamicMeshProfileStatus>().init_resource::<DynamicMeshProfileCache>()

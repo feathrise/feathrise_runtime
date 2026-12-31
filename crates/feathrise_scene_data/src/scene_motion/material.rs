@@ -3,10 +3,24 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::ScenePlacementAssetTarget;
+use crate::{ScenePlacementAssetTarget, ScenePlacementRecord};
 
 pub const SCENE_MOTION_MATERIAL_TRACKS_EXTRA: &str = "feathrise_material_tracks";
 pub type SceneMotionMaterialTracks = BTreeMap<String, SceneMotionMaterialTrack>;
+
+impl ScenePlacementRecord {
+    /// 材质轨道只作用于独立摆放自己登记的图元。完整场景、建筑等子树不能按名字猜测目标。
+    pub fn supports_scene_motion_material(&self) -> bool {
+        self.terrain_patch.is_none() && self.building_preset_id.is_none() && self.courtyard.is_none()
+            && (self.asset_target.is_builtin_mesh() || self.asset_target.is_direct_mesh())
+    }
+}
+
+impl ScenePlacementAssetTarget {
+    pub(super) fn is_direct_mesh(&self) -> bool {
+        matches!(self, Self::Primitive { .. } | Self::Mesh { .. })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SceneMotionKey {
@@ -25,6 +39,21 @@ pub struct SceneMotionMaterialTrack {
 }
 
 impl SceneMotionMaterialTrack {
+    /// 独立模型使用节点索引。旧场景只允许接管按摆放 ID 寻址的片段。
+    pub fn is_model_target(id: &str) -> bool {
+        id.strip_prefix("node:").is_some_and(|index| index.parse::<usize>().is_ok())
+    }
+
+    /// 文件内普通网格和配方网格都归当前节点。外链只接受指定图元，不展开整份场景。
+    pub fn supports_node(has_mesh: bool, skinned: bool, placement: Option<&str>) -> bool {
+        #[derive(Deserialize)]
+        struct LinkedPlacement {
+            asset_target: ScenePlacementAssetTarget,
+        }
+        !skinned && (has_mesh || placement.is_some_and(|raw|
+            serde_json::from_str::<LinkedPlacement>(raw).is_ok_and(|link| link.asset_target.is_direct_mesh())))
+    }
+
     pub fn is_empty(&self) -> bool { self.color.is_empty() && self.roughness.is_empty() }
 
     pub fn validate(&self) -> Result<(), String> {
