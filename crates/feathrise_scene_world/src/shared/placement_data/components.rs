@@ -200,6 +200,22 @@ impl ScenePlacementInstance {
         Some(self.updated_snapshot(record))
     }
 
+    /// 作者手柄只预览姿态。沿用正式碰撞根、组件快照和两个批次门，未保存的组件仍待正式热改采用。
+    pub fn with_author_preview_transform_record(
+        mut self, scene_id: &SceneId, record: &ScenePlacementRecord,
+    ) -> Option<Self> {
+        if self.scene_id != *scene_id || !self.same_source(record) || !self.same_structure(record) {
+            return None;
+        }
+        if !self.matches_transform(record) {
+            self.translation = record.translation;
+            self.rotation = record.rotation();
+            self.scale = record.scale;
+            self.authoring_version = Some(AuthoringVersion::default()); // 旧保存不能收走后来拖动或取消的根。
+        }
+        Some(self)
+    }
+
     /// 热改只撤销旧作者版本的保存回收权，原批次门和取消后仍有效的旧门一并保留。
     fn updated_snapshot(&self, record: &ScenePlacementRecord) -> Self {
         let mut updated = Self::new_pending(&self.scene_id, record, self.gate.clone());
@@ -267,7 +283,11 @@ impl ScenePlacementInstance {
         self.scene_id == *scene_id // 跨场景同名placement首先失败关闭。
             && self.same_source(record)
             && self.same_structure(record)
-            && self.translation == record.translation // 平移变化必须由对应预览或正式候选证明。
+            && self.matches_transform(record)
+    }
+
+    fn matches_transform(&self, record: &ScenePlacementRecord) -> bool {
+        self.translation == record.translation // 平移变化必须由对应预览或正式候选证明。
             && self.rotation == record.rotation() // 旋转变化不能借用旧根Ready。
             && self.scale == record.scale // 缩放变化不能借用旧根Ready。
     }
@@ -411,17 +431,32 @@ mod builtin_record_update_tests {
         changed.yaw_degrees = 20.;
         changed.scale[1] = 2.;
         let updated = carried.with_updated_transform_record(&changed).unwrap();
+        let mut draft = changed.clone();
+        Arc::make_mut(&mut draft.editor).components.insert("game.gold".into(), serde_json::json!(50));
+        assert!(carried.with_updated_transform_record(&draft).is_none());
+        let moved = carried.clone().with_author_preview_transform_record(&map, &draft).unwrap();
+        assert!(moved.matches_record(&map, &draft));
+        assert!(Arc::ptr_eq(&moved.editor, &original.editor));
+        assert_ne!(moved.authoring_version(), original.authoring_version());
+        let stable = moved.clone().with_author_preview_transform_record(&map, &draft).unwrap();
+        assert_eq!(stable.authoring_version(), moved.authoring_version());
+        let cancelled = stable.with_author_preview_transform_record(&map, &record()).unwrap();
+        assert!(cancelled.matches_record(&map, &record()));
+        assert_ne!(cancelled.authoring_version(), moved.authoring_version());
         assert!(!carried.matches_record(&map, &changed));
         assert!(updated.matches_record(&map, &changed));
         assert_ne!(original.authoring_version(), updated.authoring_version());
         next.retire();
         assert!(updated.is_active() && !updated.is_pending());
+        assert!(cancelled.is_active() && moved.is_active());
         old.retire();
         assert!(!updated.is_active() && !updated.is_pending());
+        assert!(!cancelled.is_active() && !moved.is_active());
 
         let preview = ScenePlacementInstance::new(&map, &changed);
         assert!(preview.matches_record(&map, &changed));
         assert!(!preview.matches_record(&SceneId("MAP-other".into()), &changed));
+        assert!(preview.clone().with_author_preview_transform_record(&SceneId("MAP-other".into()), &changed).is_none());
         let changes: [fn(&mut ScenePlacementRecord); 7] = [
             |r| r.id.push('2'),
             |r| r.asset_path = "other.glb".into(),
@@ -436,6 +471,7 @@ mod builtin_record_update_tests {
             edit(&mut other);
             assert!(!preview.matches_record(&map, &other));
             assert!(preview.with_updated_transform_record(&other).is_none());
+            assert!(preview.clone().with_author_preview_transform_record(&map, &other).is_none());
         }
         Arc::make_mut(&mut changed.editor).components.insert("game.test".into(), serde_json::json!(1));
         assert!(preview.matches_record(&map, &changed));
