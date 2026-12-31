@@ -40,6 +40,7 @@ struct GameSmoke {
     writer: Option<Task<Result<(), String>>>,
     completed: bool,
     saved_play: bool,
+    interrupt_nonce: Option<String>,
     return_requested: Option<Instant>,
     volume_requirements: std::sync::Arc<volume::Requirements>,
 }
@@ -66,6 +67,15 @@ pub(super) fn install(
         || directory == project.root
     {
         return Err("运行验收输出不得覆盖工程根或作者资产目录".into());
+    }
+    // 只有保存前退出专项的独占样例可以等待作者进程中断，其余验收保持原 F12 返回。
+    let interrupt_nonce = std::env::var("FEATHRISE_VALIDATION_GAME_INTERRUPT").ok();
+    if let Some(nonce) = &interrupt_nonce
+        && (!saved_play || nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            || directory.parent().and_then(Path::parent) != project.root.parent()
+            || !project.root.join(".native-fixture-provenance.json").is_file())
+    {
+        return Err("游戏中断验收缺少本轮独占工程身份".into());
     }
     let startup = app.world().resource::<SavedGameStartup>();
     let source = source_evidence(project, &startup.entry)?;
@@ -95,6 +105,7 @@ pub(super) fn install(
         writer: None,
         completed: false,
         saved_play,
+        interrupt_nonce,
         return_requested: None,
         volume_requirements,
     })
@@ -386,7 +397,11 @@ fn advance(world: &mut World) {
             .is_some_and(|started| started.elapsed() > Duration::from_secs(10))
         {
             world.resource_mut::<GameSmoke>().return_requested = None;
-            eprintln!("完整运行验收未通过：原F12返回入口未结束运行");
+            if world.resource::<GameSmoke>().interrupt_nonce.is_some() {
+                eprintln!("游戏中断验收未通过：等待作者进程中断超时");
+            } else {
+                eprintln!("完整运行验收未通过：原F12返回入口未结束运行");
+            }
             world.write_message(AppExit::error());
         }
         return;
@@ -399,7 +414,10 @@ fn advance(world: &mut World) {
         world.resource_mut::<GameSmoke>().completed = true;
         match result {
             Ok(()) => {
-                if world.resource::<GameSmoke>().saved_play {
+                if world.resource::<GameSmoke>().interrupt_nonce.is_some() {
+                    // 已核对父级启动记录并发布真实就绪回执。沿用上方十秒退出时限，避免残留窗口。
+                    world.resource_mut::<GameSmoke>().return_requested = Some(Instant::now());
+                } else if world.resource::<GameSmoke>().saved_play {
                     let window = world
                         .query_filtered::<Entity, With<bevy::window::PrimaryWindow>>()
                         .single(world);
@@ -515,6 +533,7 @@ fn captured(
     };
     let image = event.image.clone(); // 仅显式验收一帧快照；编码/文件写入移入唯一IO任务。
     let directory = smoke.directory.clone();
+    let interrupt_nonce = smoke.interrupt_nonce.clone();
     let project = project.clone();
     smoke.writer = Some(IoTaskPool::get().spawn(async move {
         let width = image.width();
@@ -533,6 +552,23 @@ fn captured(
         // 地形私有文件的完整指纹只在显式验收后台采集，不把文件读取放进游戏帧。
         append_terrain_sources(&project, &mut report)?;
         report["reason"] = "SceneRuntimePlugin已就绪，真实GPU截图与报告均已落盘".into();
+        if let Some(nonce) = interrupt_nonce {
+            let launch: serde_json::Value = serde_json::from_slice(
+                &fs::read(directory.join("launch.json")).map_err(|e| e.to_string())?,
+            ).map_err(|e| e.to_string())?;
+            let pid = std::process::id();
+            if launch["pid"] != pid || launch["nonce"] != nonce || launch["project_id"] != project.id
+                || launch["project_root"] != serde_json::json!(project.root) || launch["scene_id"] != report["scene_id"]
+            {
+                return Err("实际游戏与本轮父进程启动记录不符".into());
+            }
+            report["interrupt"] = launch;
+            report["return_input"] = "awaiting owned process interruption".into();
+            // 本轮作者进程会在游戏仍存活时读取，完整写完再交给它核对。
+            let pending = directory.join("game.pending.json");
+            write_json(&pending, &report)?;
+            return fs::rename(pending, directory.join("game.json")).map_err(|e| e.to_string());
+        }
         write_json(&directory.join("game.json"), &report)
     }));
 }

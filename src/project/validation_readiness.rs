@@ -84,7 +84,7 @@ impl Observation {
     }
 }
 
-pub(super) struct ReadinessPlugin;
+pub struct ReadinessPlugin;
 impl Plugin for ReadinessPlugin {
     fn build(&self, app: &mut App) { app.init_resource::<Observation>(); }
     fn finish(&self, app: &mut App) {
@@ -176,6 +176,11 @@ pub(super) fn poll_readiness(world: &mut World, ticket: u64) -> (bool, Value) {
         world.remove_resource::<Request>();
         return (false, json!({"ready":false,"reason":"唯一正式相机尚未建立","ticket":ticket}));
     };
+    poll_camera_readiness(world, ticket, camera)
+}
+
+/// 作者场景使用离屏相机。由调用方给出当前相机，沿用独立游戏的渲染身份、附件和管线回执。
+pub fn poll_camera_readiness(world: &mut World, ticket: u64, camera: Entity) -> (bool, Value) {
     let Some(render_camera) = world.get::<RenderEntity>(camera).map(RenderEntity::id) else {
         return (false, json!({"ready":false,"reason":"相机尚未登记RenderEntity","ticket":ticket}));
     };

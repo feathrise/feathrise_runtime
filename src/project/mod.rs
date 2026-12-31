@@ -16,6 +16,8 @@ mod smoke;
 #[cfg(feature = "validation")]
 mod validation_readiness;
 #[cfg(feature = "validation")]
+pub use validation_readiness::{ReadinessPlugin, poll_camera_readiness};
+#[cfg(feature = "validation")]
 mod validation_height_source;
 #[cfg(feature = "validation")]
 pub use validation_height_source::validation_height_fingerprint;
