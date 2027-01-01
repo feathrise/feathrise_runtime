@@ -7,6 +7,14 @@ use super::*;
 
 mod interrupted;
 
+// 与真实事务同一测试线程的单次断点，避免靠睡眠或并发改写碰运气。普通构建没有注入入口。
+std::thread_local! {
+    pub(super) static BEFORE_CLEANUP: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    pub(super) static BEFORE_CHECKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    #[cfg(windows)]
+    pub(super) static AFTER_RETRY_WAIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {

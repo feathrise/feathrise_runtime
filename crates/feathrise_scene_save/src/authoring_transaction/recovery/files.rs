@@ -8,6 +8,21 @@ use std::path::Path;
 
 pub(super) const DIRECTORY: &str = ".feathrise-save";
 
+/// 写凭据、清残件都要跨越多次读盘。Windows 不共享写，路径改名另由原句柄与文件号核对。
+pub(super) fn without_shared_writes() -> fs::OpenOptions {
+    let options = File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+        let mut options = options;
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        options
+    }
+    #[cfg(not(windows))]
+    options
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Stamp {
@@ -86,6 +101,20 @@ pub(in crate::authoring_transaction) fn confirmed_id(path: &Path, file: &File) -
         return Err(format!("事务文件与原写入句柄不符，已保留现场：{}", path.display()));
     }
     Ok(id)
+}
+
+/// 阻止外部可写句柄随暂存或备份一起进入正式路径。返回值持有到本次替换或删除结束。
+pub(super) fn guarded(path: &Path, known: &Stamp, check_target: impl FnOnce() -> Result<(), String>)
+    -> Result<File, String> {
+    if !exists(path, false)? { return Err(format!("事务文件缺失：{}", path.display())); }
+    let file = without_shared_writes().read(true).open(path)
+        .map_err(|e| format!("保护事务文件{}失败：{e}", path.display()))?;
+    expect(path, Some(known))?;
+    check_target()?;
+    if confirmed_id(path, &file)? != known.id {
+        return Err(format!("事务文件已被替换：{}", path.display()));
+    }
+    Ok(file)
 }
 
 pub(super) fn stamp(path: &Path) -> Result<Option<Stamp>, String> {

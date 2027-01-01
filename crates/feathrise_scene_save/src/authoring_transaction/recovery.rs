@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use store::{CHECKED, COMMITTED, PENDING, Store};
+#[cfg(all(test, windows))]
+pub(super) use store::pending_path;
 
 #[cfg(test)]
 std::thread_local! {
@@ -42,6 +44,8 @@ pub(super) struct Journal {
     header: Header,
     stages: Vec<Stamp>,
     copies: Vec<Option<Stamp>>,
+    // 本次清理确实标记成功之后，退役失败的回执才可以核 CHECKED。
+    checked_here: bool,
 }
 
 fn preflight(target: &Path, message: String) -> TransactionFailure {
@@ -58,6 +62,8 @@ fn target_name(root: &Path, canonical: &Path, path: &Path) -> Result<String, Str
     validate(canonical, &name)?;
     Ok(name)
 }
+
+pub(super) enum Finish { Pending, Published, ResumeCommitted }
 
 impl Journal {
     pub fn begin(root: &Path, tag: &str, items: &[StagedWrite]) -> Result<Self, TransactionFailure> {
@@ -83,7 +89,7 @@ impl Journal {
         };
         // 首个生成器运行前先刷两份意图。每个已完成的 stage、backup 按序各占一行。
         store.append(&header, true).map_err(first)?;
-        Ok(Self { store, header, stages: Vec::new(), copies: Vec::new() })
+        Ok(Self { store, header, stages: Vec::new(), copies: Vec::new(), checked_here: false })
     }
 
     pub(super) fn check_path(&self, index: usize) -> Result<(), String> {
@@ -135,27 +141,36 @@ impl Journal {
         Ok(())
     }
 
-    pub fn check_publish(&self, item: &StagedWrite, index: usize) -> Result<(), String> {
+    pub fn check_publish(&self, item: &StagedWrite, index: usize) -> Result<fs::File, String> {
         self.store.verify(PENDING)?;
         self.check_path(index)?;
         expect(&item.backup, self.copies[index].as_ref())?;
-        expect(&item.stage, Some(&self.stages[index]))?;
-        expect(&item.target, self.header.targets[index].old.as_ref())
+        let stage = &self.stages[index];
+        files::guarded(&item.stage, stage, || expect(&item.target, self.header.targets[index].old.as_ref()))
     }
 
-    pub fn check_undo(&self, item: &StagedWrite, index: usize) -> Result<(), String> {
+    pub fn check_undo(&self, item: &StagedWrite, index: usize) -> Result<fs::File, String> {
+        // 回滚同样可能在 Windows 共享冲突后重试，不能沿用等待前的双凭据。
+        self.store.verify(PENDING)?;
         self.check_path(index)?;
-        expect(&item.backup, self.copies[index].as_ref())?;
-        expect(&item.target, Some(&self.stages[index]))
+        let stage = &self.stages[index];
+        match &self.copies[index] {
+            Some(copy) => files::guarded(&item.backup, copy, || expect(&item.target, Some(stage))),
+            None => files::guarded(&item.target, stage, || expect(&item.backup, None)),
+        }
     }
 
     pub fn commit(&self, items: &[StagedWrite]) -> Result<(), String> {
-        for (index, item) in items.iter().enumerate() {
-            self.check_undo(item, index)?;
-            sync_parent(&item.target)?;
-        }
-        // 只有回读整批新件、旧副本与清单后，才将可回滚的凭据原子改为已提交。
-        self.store.mark(PENDING, COMMITTED)
+        // 整批新件、旧副本与清单必须对应实际提交这一次尝试。清单仍只整读一次。
+        self.store.mark(PENDING, COMMITTED, |_| {
+            for (i, item) in items.iter().enumerate() {
+                self.check_path(i)?;
+                expect(&item.backup, self.copies[i].as_ref())?;
+                expect(&item.target, Some(&self.stages[i]))?;
+                sync_parent(&item.target)?;
+            }
+            Ok(())
+        })
     }
 
     fn old_or_restored(&self, item: &StagedWrite, index: usize, actual: Option<Stamp>) -> Result<(), String> {
@@ -171,10 +186,20 @@ impl Journal {
         Err(format!("正式目标已被外部改写，保留事务：{}", item.target.display()))
     }
 
-    fn artifacts(&self, items: &[StagedWrite], remove: bool) -> Result<(), String> {
+    fn check_target(&self, item: &StagedWrite, i: usize, phase: &str) -> Result<(), String> {
+        self.check_path(i)?;
+        if phase == COMMITTED {
+            expect(&item.target, self.stages.get(i))
+        } else {
+            self.old_or_restored(item, i, stamp(&item.target)?)
+        }
+    }
+
+    fn artifacts(&self, items: &[StagedWrite], cleanup: Option<&str>) -> Result<(), String> {
         for (i, item) in items.iter().enumerate() {
             self.check_path(i)?;
             let copy = self.copies.get(i).and_then(Option::as_ref);
+            let mut unchecked = cleanup;
             for (path, expected) in [(&item.stage, self.stages.get(i)), (&item.backup, copy)] {
                 if !exists(path, false)? {
                     if path == &item.backup && item.published && item.had_original {
@@ -184,44 +209,69 @@ impl Journal {
                 }
                 // 未完成的外部生成器可能没来得及登记文件号，不能只凭文件名删除。
                 let known = expected.ok_or_else(|| format!("未登记的暂存或备份，请保留：{}", path.display()))?;
-                expect(path, Some(known))?;
-                if remove {
-                    fs::remove_file(path).map_err(|e| format!("清理{}失败：{e}", path.display()))?;
-                    sync_parent(path)?;
-                }
+                let Some(phase) = cleanup else { expect(path, Some(known))?; continue; };
+                let file = files::guarded(path, known, || self.check_target(item, i, phase))?;
+                fs::remove_file(path).map_err(|e| format!("清理{}失败：{e}", path.display()))?;
+                drop(file);
+                sync_parent(path)?;
+                unchecked = None;
             }
+            // 纯新增、已换回等情形没有残件可触发上方检查，仍须确认正式件。
+            if let Some(phase) = unchecked { self.check_target(item, i, phase)?; }
         }
         Ok(())
     }
 
-    pub fn finish(&self, items: &[StagedWrite], committed: bool) -> Result<(), String> {
-        let phase = if committed { COMMITTED } else { PENDING };
+    pub(super) fn finish(&mut self, items: &[StagedWrite], mode: Finish) -> Result<(), String> {
+        let phase = if matches!(mode, Finish::Pending) { PENDING } else { COMMITTED };
         self.store.verify(phase)?;
         for (i, item) in items.iter().enumerate() {
-            self.check_path(i)?;
-            if committed {
-                expect(&item.target, self.stages.get(i))?;
-            } else {
-                self.old_or_restored(item, i, stamp(&item.target)?)?;
-                if self.copies.len() == items.len() {
-                    sync_parent(&item.target)?;
-                }
+            self.check_target(item, i, phase)?;
+            if phase == PENDING && self.copies.len() == items.len() {
+                sync_parent(&item.target)?;
             }
         }
-        self.artifacts(items, false)?;
-        self.artifacts(items, true)?;
-        self.store.mark(phase, CHECKED)?;
+        self.artifacts(items, None)?;
+        #[cfg(test)]
+        if let Some(action) = super::tests::BEFORE_CLEANUP.take() { action(); }
+        self.store.verify(phase)?;
+        self.artifacts(items, Some(phase))?;
+        #[cfg(test)]
+        if let Some(action) = super::tests::BEFORE_CHECKED.take() { action(); }
+        self.store.mark(phase, CHECKED, |retry| {
+            // 续清或回滚时，先清过的正式件可能在处理后续项时又被改写，首标前也要复核。
+            // 刚在原进程提交成功的正常路径沿用逐项检查；遇占用重试始终重查。
+            if retry || !matches!(mode, Finish::Published) {
+                for (i, item) in items.iter().enumerate() { self.check_target(item, i, phase)?; }
+            }
+            Ok(())
+        })?;
+        self.checked_here = true;
         self.store.retire()
     }
 
     pub fn abort_preparation(&mut self, items: &[StagedWrite], error: &mut String) {
         self.store.close_writers();
-        if let Err(reason) = self.finish(items, false) {
+        if let Err(reason) = self.finish(items, Finish::Pending) {
             error.push_str(&format!("；保留未核实的事务：{reason}"));
         }
     }
 
-    pub fn undo(&self, items: &mut [StagedWrite]) -> Result<(), String> {
+    /// 仅在撤回或收尾报错时复算。发布依次进行，未恢复清单只列曾发布的前缀，
+    /// 而允许旧版资源重新交接还要求未发布路径和两份凭据都可验证。
+    pub(super) fn rollback_receipt(&self, items: &[StagedWrite], published: usize) -> (bool, Vec<PathBuf>) {
+        let mut complete = self.store.verify(if self.checked_here { CHECKED } else { PENDING }).is_ok();
+        let mut unrestored = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            if item.published || self.check_target(item, i, PENDING).is_err() {
+                complete = false;
+                if i < published { unrestored.push(item.target.clone()); }
+            }
+        }
+        (complete, unrestored)
+    }
+
+    pub fn undo(&mut self, items: &mut [StagedWrite]) -> Result<(), String> {
         // 同进程失败只认发布循环已记下的正式件，不按用户文件猜测它是否发布过。
         for (i, item) in items.iter().enumerate() {
             if item.published {
@@ -233,14 +283,14 @@ impl Journal {
     }
 
     // 各入口已核过正式件。整批备份通过后，逐件实际回滚时仍复查正式件和备份。
-    fn rollback_verified(&self, items: &mut [StagedWrite]) -> Result<(), String> {
+    fn rollback_verified(&mut self, items: &mut [StagedWrite]) -> Result<(), String> {
         self.store.verify(PENDING)?;
-        self.artifacts(items, false)?;
+        self.artifacts(items, None)?;
         let errors = rollback_all(items, Some(self));
         if !errors.is_empty() {
             return Err(errors.join("；"));
         }
-        self.finish(items, false)
+        self.finish(items, Finish::Pending)
     }
 }
 
@@ -271,7 +321,7 @@ fn read_journal(mut store: Store, phase: &str) -> Result<(Journal, Vec<StagedWri
     if copies.len() > items.len() {
         return Err("场景事务清单存在多余记录".into());
     }
-    Ok((Journal { store, header, stages, copies }, items))
+    Ok((Journal { store, header, stages, copies, checked_here: false }, items))
 }
 
 /// 独立运行、导出在扫描前只读核对。返回后不持有锁，工程版本与快照仍由调用方验证。
@@ -291,14 +341,20 @@ pub fn recover_interrupted_writes(root: &Path) -> Result<usize, String> {
     }
     let mut store = Store::acquire(root, false)?;
     let Some(phase) = store.load()? else { return Ok(0); };
-    let (journal, mut items) = read_journal(store, phase)?;
+    let (mut journal, mut items) = read_journal(store, phase)?;
     if phase == CHECKED {
+        // 已核标记只会在最后一件残件删除后出现。若两者并存，不能凭改名退役凭据。
+        for item in &items {
+            if exists(&item.stage, false)? || exists(&item.backup, false)? {
+                return Err(format!("已核标记与事务残件冲突，请保留现场：{}", item.target.display()));
+            }
+        }
         journal.store.retire()?;
     } else if phase == COMMITTED {
         if journal.copies.len() != items.len() {
             return Err("已提交事务缺少完整的写入清单".into());
         }
-        journal.finish(&items, true)?;
+        journal.finish(&items, Finish::ResumeCommitted)?;
     } else {
         // 清单未收齐时正式发布尚未开始。只核实原件并清理已经登记的临时件。
         let ready = journal.copies.len() == items.len();

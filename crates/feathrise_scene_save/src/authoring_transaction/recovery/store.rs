@@ -34,6 +34,11 @@ pub(super) struct Store {
     pub bytes: Vec<u8>,
 }
 
+#[cfg(all(test, windows))]
+pub(in crate::authoring_transaction) fn pending_path(root: &Path) -> PathBuf {
+    Store::acquire(root, true).unwrap().witness(PENDING)
+}
+
 fn state_root() -> Result<PathBuf, String> {
     #[cfg(windows)]
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
@@ -116,15 +121,8 @@ impl Store {
         sync_parent(self.directory())?;
         // 全程只向 create_new 得到的原始句柄写入，生成器执行期间不按路径重新打开写端。
         let local = self.witness(PENDING);
-        let mut options = File::options();
+        let mut options = super::files::without_shared_writes();
         options.write(true).create_new(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
-            // 追加期间不共享写。允许读取和改名，后者由每次追加前的原文件号检查拦截。
-            options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
-        }
         let writers = [options.open(&local).map_err(io)?, options.open(&self.manifest).map_err(io)?];
         self.ids = RecordIds {
             directory: file_id(self.directory(), true)?,
@@ -232,8 +230,13 @@ impl Store {
         Ok(Some(phase))
     }
 
-    pub fn mark(&self, from: &str, to: &str) -> Result<(), String> {
-        atomic_replace_checked(&self.witness(from), &self.witness(to), || self.verify(from))
+    pub fn mark(&self, from: &str, to: &str, targets: impl Fn(bool) -> Result<(), String>) -> Result<(), String> {
+        let mut retry = false;
+        atomic_replace_checked(&self.witness(from), &self.witness(to), || {
+            targets(retry)?;
+            retry = true;
+            self.verify(from)
+        })
     }
 
     pub fn retire(&self) -> Result<(), String> {

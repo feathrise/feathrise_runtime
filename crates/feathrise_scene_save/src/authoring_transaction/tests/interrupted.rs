@@ -3,6 +3,8 @@
 use super::*;
 use std::path::Path;
 
+mod retry;
+
 fn write(root: &Path, name: &str) -> PreparedWrite<'static> {
     PreparedWrite::borrowed(root.join(name), b"new")
 }
@@ -21,7 +23,11 @@ fn artifact(root: &Path, suffix: &str) -> PathBuf {
 
 fn interrupted() -> Fixture {
     let dir = Fixture::new();
-    let root = &dir.0;
+    publish_prefix(&dir.0);
+    dir
+}
+
+fn publish_prefix(root: &Path) {
     fs::write(root.join("first"), b"old").unwrap();
     fs::write(root.join("last"), b"untouched").unwrap();
     let stopped = std::panic::catch_unwind(|| {
@@ -38,7 +44,6 @@ fn interrupted() -> Fixture {
     assert_eq!(fs::read(root.join("added")).unwrap(), b"new");
     assert_eq!(fs::read(root.join("last")).unwrap(), b"untouched");
     assert_eq!(fs::read_to_string(manifest(root)).unwrap().lines().count(), 7);
-    dir
 }
 
 fn assert_recovered(root: &Path) {

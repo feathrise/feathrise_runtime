@@ -126,21 +126,24 @@ where
                 Ok(())
             });
         if let Err(error) = result {
-            let rollback_targets = staged
+            let rollback_targets: Vec<_> = staged
                 .iter()
                 .filter(|item| item.published)
                 .map(|item| item.target.clone())
                 .collect(); // 回滚前冻结确实可能已被AssetServer读到的新正式路径。
-            let rollback_errors = match &journal {
+            let rollback_errors = match &mut journal {
                 Some(log) => log.undo(&mut staged).err().into_iter().collect(),
                 None => rollback_all(&mut staged, None),
             };
-            let rollback_complete = rollback_errors.is_empty(); // 混合磁盘版本绝不能进入“旧资源已恢复”交接门。
-            // rollback_all 仅在恢复成功时撤回 published。保留精确子集，不把部分回滚等同于整批失败。
-            let unrestored = staged.iter().filter(|item| item.published)
-                .map(|item| item.target.clone()).collect();
+            // 清理错误不等于正式件混版，但也不能凭 published 全部撤回就允许交接。
+            let (rollback_complete, unrestored) = match (&journal, rollback_errors.is_empty()) {
+                (_, true) => (true, Vec::new()),
+                (Some(log), false) => log.rollback_receipt(&staged, rollback_targets.len()),
+                (None, false) => (false, staged.iter().filter(|item| item.published)
+                    .map(|item| item.target.clone()).collect()),
+            };
             return Err(TransactionFailure::after_rollback(
-                append_rollback_errors(error, rollback_errors),
+                append_rollback_errors(error, rollback_errors, rollback_complete),
                 rollback_targets,
                 rollback_complete,
             ).at(FailurePhase::Replace, &staged[index].target, unrestored));
@@ -148,9 +151,9 @@ where
     }
 
     // 全部正式目标都已原子发布后才删除旧版本；完整新批次不能因清理诊断被误报成保存失败。
-    if let Some(log) = &journal {
+    if let Some(log) = &mut journal {
         // 标记已经提交，即使本次清理受占用，下一次也只核实正式件并续清理。
-        let _ = log.finish(&staged, true);
+        let _ = log.finish(&staged, recovery::Finish::Published);
     } else {
         cleanup_after_success(&staged);
     }
@@ -172,11 +175,11 @@ where
     atomic_replace_checked(&staged.stage, &staged.target, || {
         before_replace(index + 1, &staged.target)?;
         if let Some(log) = journal {
-            log.check_publish(staged, index)?;
+            return log.check_publish(staged, index).map(Some);
         } else if staged.stage_id != Some(recovery::file_id(&staged.stage, false)?) {
             return Err(format!("发布前暂存文件已被替换：{}", staged.stage.display()));
         }
-        Ok(())
+        Ok(None)
     })?;
     staged.stage_id = None;
     staged.published = true;
@@ -225,10 +228,7 @@ fn backup_file(source: &Path, backup: &Path) -> Result<[u64; 2], String> {
 fn rollback_all(staged: &mut [StagedWrite], journal: Option<&Journal>) -> Vec<String> {
     let mut errors = Vec::new();
     for (index, item) in staged.iter_mut().enumerate().rev() {
-        let guard = || match journal {
-            Some(log) => log.check_undo(item, index),
-            None => Ok(()),
-        };
+        let guard = || journal.map(|log| log.check_undo(item, index)).transpose();
         if item.published && item.had_original {
             if let Err(error) = atomic_replace_checked(&item.backup, &item.target, guard) {
                 errors.push(format!(
@@ -240,10 +240,10 @@ fn rollback_all(staged: &mut [StagedWrite], journal: Option<&Journal>) -> Vec<St
             item.backup_ready = false; // replace已把backup移动回正式目标。
             item.published = false;
         } else if item.published {
-            if let Err(error) = guard() {
-                errors.push(error);
-                continue;
-            }
+            let _guard = match guard() {
+                Ok(guard) => guard,
+                Err(error) => { errors.push(error); continue; }
+            };
             if let Err(error) = std::fs::remove_file(&item.target)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
@@ -280,9 +280,11 @@ fn cleanup_after_success(staged: &[StagedWrite]) {
     }
 }
 
-fn append_rollback_errors(error: String, rollback_errors: Vec<String>) -> String {
+fn append_rollback_errors(error: String, rollback_errors: Vec<String>, complete: bool) -> String {
     if rollback_errors.is_empty() {
         format!("{error}；已恢复保存前全部场景文件")
+    } else if complete {
+        format!("{error}；已恢复保存前全部场景文件，事务清理待重试：{}", rollback_errors.join("；"))
     } else {
         format!(
             "{error}；场景保存回滚不完整：{}",

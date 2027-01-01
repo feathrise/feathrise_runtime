@@ -11,10 +11,10 @@ pub(super) fn atomic_replace(source: &Path, destination: &Path) -> Result<(), St
 }
 
 #[cfg(windows)] // Windows 文件句柄共享规则需要短暂重试。
-pub(super) fn atomic_replace_checked(
+pub(super) fn atomic_replace_checked<Guard>(
     source: &Path,      // 已经完整刷新并关闭句柄的阶段文件或备份。
     destination: &Path, // 不能在替换前删除正式路径。
-    before_attempt: impl FnMut() -> Result<(), String>, // 每次尝试均检查当前正式版本。
+    before_attempt: impl FnMut() -> Result<Guard, String>, // 回调可返回只对本次换入有效的文件句柄。
 ) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt; // Win32 要求以 NUL 结尾的 UTF-16。
     use windows_sys::Win32::Storage::FileSystem::{
@@ -54,12 +54,12 @@ pub(super) fn atomic_replace_checked(
 }
 
 #[cfg(not(windows))] // 其他平台保留原同目录 rename 路径，不增加重试语义。
-pub(super) fn atomic_replace_checked(
+pub(super) fn atomic_replace_checked<Guard>(
     source: &Path,                                          // 完整阶段文件。
     destination: &Path,                                     // 同目录正式文件。
-    mut before_attempt: impl FnMut() -> Result<(), String>, // 与 Windows 使用相同版本检查合同。
+    mut before_attempt: impl FnMut() -> Result<Guard, String>,
 ) -> Result<(), String> {
-    before_attempt()?; // 失败必须零覆盖。
+    let _guard = before_attempt()?; // 核对通过后保持原句柄到改名结束。
     std::fs::rename(source, destination)
         .map_err(|error| replacement_error(source, destination, error)) // 文件系统提供原子 rename。
 }
@@ -73,18 +73,22 @@ fn replacement_error(source: &Path, destination: &Path, error: std::io::Error) -
 }
 
 #[cfg(any(windows, test))] // 非 Windows 测试通过注入错误验证相同的重试状态机。
-fn retry_windows_replace(
+fn retry_windows_replace<Guard>(
     source: &Path,                                          // 错误诊断中的阶段文件。
     destination: &Path,                                     // 错误诊断中的正式文件。
-    mut before_attempt: impl FnMut() -> Result<(), String>, // 等待后重新核对版本。
+    mut before_attempt: impl FnMut() -> Result<Guard, String>,
     mut replace: impl FnMut() -> std::io::Result<()>,       // 单次真实 MoveFileExW 或测试故障注入。
     mut wait: impl FnMut(std::time::Duration), // 测试无需实际等待，生产只在 IO 线程等待。
 ) -> Result<(), String> {
     const DELAYS_MS: [u64; 5] = [10, 20, 40, 80, 160]; // 总等待 310 ms，不无限等待外部占用。
     for attempt in 0..=DELAYS_MS.len() {
         // 首次调用加五次短暂重试。
-        before_attempt()?; // 版本变化立即退出，不能覆盖等待期间的新内容。
-        match replace() {
+        let result = {
+            // 写句柄能随文件号跨过改名。保护换入源直至系统调用返回，等待时不占用旧句柄。
+            let _guard = before_attempt()?;
+            replace()
+        };
+        match result {
             // 每次都执行同一个原子操作。
             Ok(()) => return Ok(()), // 真正发布成功后不再等待。
             Err(error) => {
@@ -93,6 +97,8 @@ fn retry_windows_replace(
                 if sharing_conflict && let Some(delay) = DELAYS_MS.get(attempt) {
                     // 持续拒绝只耗尽短窗口。
                     wait(std::time::Duration::from_millis(*delay)); // 后台让出 CPU 等待其他句柄释放。
+                    #[cfg(all(windows, test))]
+                    if let Some(action) = super::tests::AFTER_RETRY_WAIT.take() { action(); }
                 } else {
                     // 永久权限错误最终仍通过同一事务失败和回滚路径返回。
                     return Err(replacement_error(source, destination, error)); // 不改 ACL、不跳过错误、不偷偷复制覆盖。
