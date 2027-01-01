@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use super::*;
 
+mod interrupted;
+
 struct Fixture(PathBuf);
 
 impl Fixture {

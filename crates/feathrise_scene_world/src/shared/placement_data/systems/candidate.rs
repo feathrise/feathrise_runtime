@@ -261,7 +261,7 @@ fn spawn_placement_batch(
                     None => (spawn_direct_root(commands, &pending.scene_id, plan, staging.root, &staging.gate,
                         staging.generation, staging.revision), None),
                 };
-                let builder = SceneDirectMeshBuilder::for_scene_asset(&plan.record, &plan.scene).ok_or("GLB 图元来源无效")?;
+                let builder = SceneDirectMeshBuilder::for_asset(&plan.record, &plan.scene).ok_or("GLB 图元来源无效")?;
                 staging.direct_mesh = Some(PlacementDirectMeshSpawn {
                     root, builder, previous, visuals: default(),
                 });

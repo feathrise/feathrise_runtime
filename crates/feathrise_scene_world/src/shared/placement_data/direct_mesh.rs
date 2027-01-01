@@ -62,11 +62,10 @@ impl SceneDirectMeshBuilder {
             source, next: 0, waiting: None, preview_visuals: default() })
     }
 
-    /// 原作者路径只用于身份和保存；直接图元也必须从同一已选 Scene 来源读取网格与材质。
-    pub(super) fn for_scene_asset(record: &ScenePlacementRecord,
-        scene: &Handle<bevy::world_serialization::WorldAsset>) -> Option<Self> {
+    /// 正式场景与作者草稿沿用已选资源的来源，只去掉标签。转成文件名会丢失内嵌来源或误读井号。
+    pub fn for_asset<A: Asset>(record: &ScenePlacementRecord, asset: &Handle<A>) -> Option<Self> {
         let mut builder = Self::for_record(record)?;
-        if let Some(path) = scene.path() { builder.path = path.without_label().clone_owned(); }
+        if let Some(path) = asset.path() { builder.path = path.without_label().clone_owned(); }
         Some(builder)
     }
 

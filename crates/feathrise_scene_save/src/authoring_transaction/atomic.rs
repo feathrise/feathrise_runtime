@@ -5,6 +5,7 @@
 
 use std::path::Path; // 原子替换源与目标已经由事务验证为同目录。
 
+#[cfg(test)]
 pub(super) fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
     atomic_replace_checked(source, destination, || Ok(())) // 回滚仍使用相同原子平台能力。
 }
