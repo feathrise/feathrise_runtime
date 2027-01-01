@@ -11,6 +11,7 @@ use feathrise_environment::vegetation::blade::{
 use feathrise_scene_content::{
     BladePresetAppearance, BladePresetLod, BladePresetMotion, BladePresetUltraLodBudget,
     BladePresetViewLod, VegetationPresetDescriptor, VegetationPresetRuntime,
+    gltf_source::{asset_path_label, project_asset_path},
 }; // 开发者 JSON 的完整 Blade 描述由场景内容 crate 唯一定义。
 
 /// 当前场景修订使用的一档拥有名称所有权的 Blade 候选窗口。
@@ -102,9 +103,7 @@ pub fn load_blade_preset(
                 },
                 meshes,     // 全部强句柄已发起异步请求。
                 appearance, // 十个 vec4 固定内容常量不随实例量增长。
-                base_color_texture: texture_path
-                    .as_ref()
-                    .map(|path| asset_server.load(path.clone())), // 显式纹理页异步请求一次。
+                base_color_texture: texture_path.as_deref().map(|path| load_blade_texture(asset_server, path)).transpose()?,
                 base_color_texture_path: texture_path, // 稳定路径用作批次分组键。
             })
         }
@@ -113,6 +112,19 @@ pub fn load_blade_preset(
             preset.id
         )), // 后端类别分叉必须保持显式，禁止错误资产悄然走另一条管线。
     }
+}
+
+/// blade 的旧式引用可以直指 GLB 内的 TextureN。只拆末尾标签，保留物理文件名和登记根。
+fn load_blade_texture(server: &AssetServer, reference: &str) -> Result<Handle<Image>, String> {
+    let (file, suffix) = asset_path_label(reference);
+    let mut path = project_asset_path(file).ok_or_else(|| format!("叶片纹理路径无效：{reference}"))?.into_owned();
+    if let Some(label) = suffix.strip_prefix('#') {
+        if label.is_empty() || label.contains("://") {
+            return Err(format!("叶片纹理标签无效：{reference}"));
+        }
+        path = path.with_label(label.to_owned());
+    }
+    Ok(server.load(path))
 }
 
 /// 把数据目录的可变档按显式 level 排序，并验证转换后 level 恰好覆盖 0..n-1。
@@ -220,7 +232,63 @@ fn view_lod_from_data(value: &BladePresetViewLod) -> GpuBladeViewLodConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::*; // 纯运动转换测试不启动 RenderApp 或请求真实资产。
+    use super::*;
+
+    #[test]
+    fn blade_texture_keeps_the_model_label_and_registered_file_root() {
+        use bevy::{asset::{AssetPlugin, io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}}},
+            gltf::GltfPlugin, image::{CompressedImageFormats, ImageLoader}};
+        use image::ImageEncoder;
+        use std::{path::Path, time::{Duration, Instant}};
+
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[7, 13, 23, 255], 1, 1, image::ExtendedColorType::Rgba8).unwrap();
+        let mut json = serde_json::to_vec(&serde_json::json!({
+            "asset":{"version":"2.0"}, "buffers":[{"byteLength":png.len()}],
+            "bufferViews":[{"buffer":0,"byteLength":png.len()}],
+            "images":[{"bufferView":0,"mimeType":"image/png"}], "textures":[{"source":0}]
+        })).unwrap();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut bin = png.clone();
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let mut glb = b"glTF".to_vec();
+        for n in [2, (28 + json.len() + bin.len()) as u32, json.len() as u32] { glb.extend(n.to_le_bytes()); }
+        glb.extend(b"JSON"); glb.extend(json); glb.extend((bin.len() as u32).to_le_bytes()); glb.extend(b"BIN\0"); glb.extend(bin);
+        let mut app = App::new();
+        for source in [AssetSourceId::Default, AssetSourceId::from("root1")] {
+            let files = Dir::default();
+            files.insert_asset(Path::new("models/草#1.glb"), glb.clone());
+            files.insert_asset(Path::new("textures/leaf#1.png"), png.clone());
+            app.register_asset_source(source, AssetSourceBuilder::new(move || Box::new(MemoryAssetReader { root: files.clone() })));
+        }
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), GltfPlugin::default()))
+            .init_asset::<Image>().register_asset_loader(ImageLoader::new(CompressedImageFormats::NONE))
+            .init_asset::<Mesh>().init_asset::<StandardMaterial>().init_asset::<AnimationClip>()
+            .init_asset::<bevy::world_serialization::WorldAsset>()
+            .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>();
+        app.finish();
+        app.cleanup();
+        let server = app.world().resource::<AssetServer>().clone();
+        let embedded = load_blade_texture(&server, "models/草#1.glb#Texture0").unwrap();
+        let separate = load_blade_texture(&server, "root1://textures/leaf#1.png").unwrap();
+        let water = feathrise_scene_content::load_water_micro_normal(&server, "root1://textures/leaf#1.png".into());
+        assert_eq!(water.id(), separate.id());
+        assert_eq!(embedded.path().unwrap().path(), Path::new("models/草#1.glb"));
+        assert_eq!(embedded.path().unwrap().label(), Some("Texture0"));
+        assert_eq!(separate.path().unwrap().source().as_str(), Some("root1"));
+        assert_eq!(separate.path().unwrap().label(), None);
+        assert!(load_blade_texture(&server, "root1://../other.png").is_err());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for handle in [embedded, separate] {
+            while !server.is_loaded_with_dependencies(handle.id()) {
+                assert!(Instant::now() < deadline, "{:?}", server.load_state(handle.id()));
+                app.update();
+                std::thread::yield_now();
+            }
+            assert_eq!(app.world().resource::<Assets<Image>>().get(&handle).unwrap().data.as_deref(), Some(&[7, 13, 23, 255][..]));
+        }
+    }
 
     #[test]
     fn wind_preset_puts_speed_and_tip_limit_in_the_gpu_profile() {

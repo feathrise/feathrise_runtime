@@ -88,8 +88,7 @@ impl AssetLoader for Loader {
     ) -> Result<Self::Asset, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        let definition =
-            serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?;
+        let definition = feathrise_scene_content::authoring_io::parse_json_bytes(&bytes)?;
         Ok(ControllerAsset::new(definition)?)
     }
     fn extensions(&self) -> &[&str] {
@@ -695,7 +694,7 @@ fn prepare_actors(
             pending.sources = asset
                 .references
                 .iter()
-                .map(|clip| (clip.path.clone(), sources.server.load(clip.path.clone())))
+                .map(|clip| (clip.path.clone(), sources.server.load(std::path::PathBuf::from(&clip.path))))
                 .collect();
             pending.key = Some(GraphKey {
                 previous: previous_fields(active, binding.player, &rig),

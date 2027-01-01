@@ -7,10 +7,8 @@ use bevy::ecs::error::BevyError;
 use bevy::prelude::*;
 
 use crate::{SparseHeightManifest, SparseHeightManifestAsset, SparseHeightTile, SparseHeightTileAsset};
-use crate::authoring_io::bytes_hash;
+use crate::authoring_io::{bytes_hash, parse_json_bytes};
 use crate::loaders::read_bounded;
-
-const MAX_MANIFEST_BYTES: usize = 32 * 1024 * 1024; // 允许 65536 个非空块，但不能读取无界 JSON。
 
 /// 新场景专用 `.scene_height_manifest.json` 资产加载器。
 #[derive(Default, TypePath)]
@@ -29,9 +27,9 @@ impl AssetLoader for SparseHeightManifestLoader {
         load_context: &mut LoadContext<'_>, // 路径用于验证场景目录身份。
     ) -> Result<Self::Asset, Self::Error> {
         let (path_scene_id, terrain_id) = SparseHeightManifestAsset::parse_path(load_context.path().path())?;
-        let bytes = read_bounded(reader, MAX_MANIFEST_BYTES, "稀疏高度清单").await?;
-        let json = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes); // 与作者 IO 一样接受 UTF-8 BOM。
-        let manifest: SparseHeightManifest = serde_json::from_slice(json)?;
+        // 清单与作者保存按同一规格校验页索引；二进制高度块另有由页尺寸决定的上限。
+        let bytes = read_bounded(reader, usize::MAX, "稀疏高度清单").await?;
+        let manifest: SparseHeightManifest = parse_json_bytes(&bytes)?;
         manifest.validate().map_err(invalid_data)?;
         if manifest.scene_id != path_scene_id || manifest.terrain_id != terrain_id {
             return Err(invalid_data("高度清单场景 ID 与资产目录不一致").into());

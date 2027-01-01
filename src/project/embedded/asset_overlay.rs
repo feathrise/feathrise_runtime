@@ -9,7 +9,7 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     io::{Error, ErrorKind, SeekFrom},
-    path::{Component, Path},
+    path::Path,
     pin::Pin,
     sync::{
         Arc, Mutex,
@@ -69,16 +69,7 @@ pub(super) fn source_key(path: &Path) -> Option<Cow<'_, str>> {
     })
 }
 
-pub(super) fn valid_path(value: &str) -> bool {
-    !value.is_empty()
-        && !value.contains([':', '#', '\\'])
-        && Path::new(value)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-        && !value
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-}
+pub(super) use feathrise_scene_content::gltf_source::is_physical_asset_file as valid_path;
 
 pub(crate) struct ArcReader {
     bytes: Arc<Vec<u8>>,

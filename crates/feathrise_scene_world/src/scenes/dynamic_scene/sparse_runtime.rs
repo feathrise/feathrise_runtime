@@ -440,7 +440,7 @@ pub(super) fn drive_sparse_clipmap(
         clipmap.scene_id = Some(scene_id.clone());
         clipmap.root = Some(root);
         clipmap.path = Some(path.to_owned());
-        clipmap.manifest = Some(asset_server.load(path.to_owned()));
+        clipmap.manifest = Some(asset_server.load(std::path::PathBuf::from(path)));
         clipmap.applied = None; // 新根没有任何正式显示身份。
         clipmap.failed = None; // 新场景从独立事务重新开始。
         clipmap.bounds = None;

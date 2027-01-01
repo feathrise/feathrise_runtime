@@ -18,6 +18,7 @@ pub const SURFACE_PRESET_SCHEMA_VERSION: u32 = 1;
 #[derive(Asset, TypePath, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[type_path = "feathrise_scene_content::surface_presets"]
 pub struct SurfacePresetCatalogAsset {
+    #[serde(deserialize_with = "crate::types::deserialize_version::<_, SURFACE_PRESET_SCHEMA_VERSION>")]
     pub schema_version: u32,
     /// 三张数组的每层统一尺寸；保存时会把各源图重采样到该尺寸。
     pub texture_resolution: [u32; 2],

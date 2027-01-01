@@ -128,13 +128,13 @@ fn changed(
         }
         if let Some(path) = request.0.iter().find(|path| {
             !path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("glb"))
-                || path.contains(['\\', ':', '#']) || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                || !feathrise_scene_content::gltf_source::is_physical_asset_file(path)
         }) {
             status.error = Some(format!("防具需要资产根下的相对 GLB 路径：{path}"));
             continue;
         }
         for path in &request.0 {
-            let handle = server.load(GltfAssetLabel::Scene(0).from_asset(path.clone()));
+            let handle = server.load(GltfAssetLabel::Scene(0).from_asset(std::path::PathBuf::from(path)));
             work.watchers.entry(handle.id()).or_default().insert(owner);
             state.requested.push(handle);
         }

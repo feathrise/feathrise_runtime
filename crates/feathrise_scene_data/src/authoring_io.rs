@@ -1,6 +1,14 @@
 //! 无窗口工具和编辑器共用的作者锁、路径边界、流式摘要与JSON读取。
 
-use serde::{Serialize, de::DeserializeOwned};
+mod edit;
+mod keys;
+#[cfg(test)]
+#[path = "authoring_io/tests.rs"]
+mod edit_tests;
+
+pub use edit::{edit_json_bytes, edit_json_file, edit_manifest_bytes, merge_json_value};
+pub use serde_json::value::RawValue;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Write};
@@ -163,8 +171,12 @@ fn strip_json_bom(bytes: &[u8]) -> &[u8] {
 }
 
 /// 解析已有的 JSON 字节，接受 Windows 作者工具写入的 UTF-8 BOM。
-pub fn parse_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
-    serde_json::from_slice(strip_json_bom(bytes))
+pub fn parse_json_bytes<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> serde_json::Result<T> {
+    let bytes = strip_json_bom(bytes);
+    let mut keys = keys::Keys::default();
+    keys.check(bytes)?;
+    keys.check(&[])?;
+    serde_json::from_slice(bytes)
 }
 
 /// 从同一读取流解析 JSON，流下层的摘要和取消检查覆盖原始字节。
@@ -180,12 +192,22 @@ pub fn parse_json_reader<T: DeserializeOwned>(mut reader: impl Read) -> serde_js
             Err(error) => return Err(serde_json::Error::io(error)),
         }
     }
-    serde_json::from_reader(strip_json_bom(&prefix[..length]).chain(reader))
+    let stream = strip_json_bom(&prefix[..length]).chain(reader);
+    serde_json::from_reader(BufReader::new(keys::Checked(stream, keys::Keys::default())))
+        .map_err(|error| {
+            // 还原键校验穿过 Read 边界前的文件行列，真正的磁盘或取消错误仍按 I/O 报告。
+            if !error.is_io() { return error; }
+            let io = std::io::Error::from(error);
+            match io.downcast::<serde_json::Error>() {
+                Ok(inner) => inner,
+                Err(io) => serde_json::Error::io(io),
+            }
+        })
 }
 
 pub fn read_json_file<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     let file = File::open(path).map_err(|error| format!("读取{}失败：{error}", path.display()))?;
-    parse_json_reader(BufReader::new(file))
+    parse_json_reader(file)
         .map_err(|error| format!("解析{}失败：{error}", path.display()))
 }
 

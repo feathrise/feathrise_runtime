@@ -12,7 +12,7 @@ use super::spec::{SparseHeightSpec, SparseHeightTileKey}; // 全局格点和世�
 use super::tile::{SparseHeightManifest, SparseHeightTile, maximum_tile_file_bytes};
 use super::sparse_height_manifest_asset_path;
 use crate::SceneId;
-use crate::authoring_io::{bytes_hash, compare_content_hash, file_hash, safe_content_path};
+use crate::authoring_io::{bytes_hash, compare_content_hash, file_hash, parse_json_bytes, safe_content_path};
 
 /// 可在 F12 后台任务或未来独立编辑器中使用的局部高度作者会话。
 pub struct SparseHeightDocument {
@@ -44,8 +44,6 @@ pub struct SparseHeightSaveInput<'a> {
 #[doc(hidden)]
 pub type SparseHeightWriter =
     fn(SparseHeightSaveInput<'_>) -> Result<(SparseHeightManifest, String, File), String>;
-
-const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024; // 最多 65536 个作者块清单也不得造成无界读取。
 
 impl SparseHeightDocument {
     /// 新建空白场景只建立清单元数据；调用 save_dirty 才写盘。
@@ -98,17 +96,10 @@ impl SparseHeightDocument {
         if super::sparse_height_manifest_terrain_id(scene_id, source_path)?.as_ref() != terrain_id { return Err("高度版本路径与地形身份不一致".into()); }
         let root = canonical_asset_root(asset_root)?;
         let path = safe_content_path(&root, &source_path)?;
-        let file = File::open(&path)
+        // 与资产加载器共用 JSON 和页索引校验。原始字节（含 BOM 与空白）还要用于并发写入检查。
+        let bytes = std::fs::read(&path)
             .map_err(|error| format!("读取高度清单{}失败：{error}", path.display()))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_MANIFEST_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("读取高度清单{}失败：{error}", path.display()))?;
-        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-            return Err("高度清单超过 32 MiB 读取预算".into());
-        }
-        let json = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes); // 与其他作者 JSON 一样接受 UTF-8 BOM。
-        let manifest: SparseHeightManifest = serde_json::from_slice(json)
+        let manifest: SparseHeightManifest = parse_json_bytes(&bytes)
             .map_err(|error| format!("解析高度清单{}失败：{error}", path.display()))?;
         manifest.validate()?;
         if &manifest.scene_id != scene_id || manifest.terrain_id.as_ref() != terrain_id {
@@ -143,7 +134,10 @@ impl SparseHeightDocument {
         let destination = safe_content_path(&self.asset_root, path)?;
         if file_hash(&destination)? != "missing" { return Err("高度分支版本已存在，未覆盖旧文件".into()); }
         self.verify_source_version()?;
-        self.origin_guard = Some((safe_content_path(&self.asset_root, &self.source_path)?, self.disk_hash.clone()));
+        // 首次发布前可重新选择版本名。中间目标尚不存在，不能替代真正加载过的基线。
+        if self.origin_guard.is_none() {
+            self.origin_guard = Some((safe_content_path(&self.asset_root, &self.source_path)?, self.disk_hash.clone()));
+        }
         self.source_path = path.to_owned(); self.disk_hash = "missing".into(); self.manifest_dirty = true;
         Ok(())
     }
@@ -401,6 +395,9 @@ impl SparseHeightDocument {
 
     /// 仅在IO阶段比较清单基线，拒绝把旧作者会话用于外部已经换代的磁盘版本。
     pub(super) fn verify_source_version(&self) -> Result<(), String> {
+        if let Some((origin, expected)) = &self.origin_guard {
+            compare_content_hash(expected, &file_hash(origin)?)?;
+        }
         let path = safe_content_path(
             &self.asset_root,
             &self.source_path,

@@ -94,7 +94,7 @@ pub(crate) fn drive_layered_collision(
         state.scene_id = Some(scene_id.clone()); // 新图身份。
         state.root = Some(root); // 新根身份。
         state.path = Some(path.clone()); // 新高度源。
-        state.manifest = Some(assets.server.load(path)); // IO异步读取。
+        state.manifest = Some(assets.server.load(std::path::PathBuf::from(path))); // IO异步读取。
         region.enabled = true; // 清单加载期间也阻止无承托下落。
         region.supported_bounds.clear(); // 未完成候选不提供伪承托。
         region.supported_polygon.clear(); // 切换场景时不沿用旧圆形承托边界。

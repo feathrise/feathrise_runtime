@@ -29,7 +29,10 @@ fn record(id: &str) -> feathrise_scene_content::ScenePlacementRecord {
 }
 
 fn candidate_app() -> App {
-    let mut app = App::new();
+    init_candidate_app(App::new())
+}
+
+fn init_candidate_app(mut app: App) -> App {
     app.add_plugins((MinimalPlugins, AssetPlugin::default(), MeshPlugin))
         .init_resource::<Assets<StandardMaterial>>()
         .insert_resource(crate::BuiltinMeshBuilder(feathrise_mesh::editable_mesh_mesh))

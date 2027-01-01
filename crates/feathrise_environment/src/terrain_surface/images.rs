@@ -1,7 +1,7 @@
 //! 通用地表图片加载设置与完整状态判定。
 
 use bevy::asset::{
-    AssetEvent, AssetEventSystems, Assets, DependencyLoadState, LoadState,
+    AssetEvent, AssetEventSystems, AssetPath, Assets, DependencyLoadState, LoadState,
     RecursiveDependencyLoadState,
 };
 use bevy::ecs::message::{MessageCursor, Messages};
@@ -146,6 +146,15 @@ fn load_image(
     label: &'static str,
     shape: ImageShape,
 ) -> Handle<Image> {
+    // 通用渲染层不依赖场景格式。只取 AssetServer 已登记的工程源，文件本身不解析井号。
+    let path = if let Some((source, file)) = path.split_once("://")
+        && source.strip_prefix("root").is_some_and(|n| !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
+        && !file.contains([':', '\\']) && file.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && let Ok(source) = asset_server.get_source(source.to_owned()) {
+        AssetPath::from_path_buf(file.into()).with_source(source.id())
+    } else {
+        AssetPath::from_path_buf(path.into())
+    };
     asset_server
         .load_builder()
         .with_settings(move |settings: &mut ImageLoaderSettings| {

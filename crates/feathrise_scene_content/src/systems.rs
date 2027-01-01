@@ -1,6 +1,8 @@
 //! 场景目录首次加载、热更新和失败诊断系统。
 
-use std::collections::{BTreeMap, BTreeSet}; // 校验重复ID并构建确定性句柄表。
+use std::path::PathBuf;
+
+use std::collections::BTreeMap; // 句柄表按稳定场景 ID 排列。
 
 use bevy::asset::{AssetEvent, AssetLoadFailedEvent}; // 资产首次加载、热更与失败消息。
 use bevy::prelude::*; // ECS系统参数和日志。
@@ -13,7 +15,7 @@ use crate::{
     CourtyardPresetCatalogAsset,
     CourtyardPresetRegistry,
     SCENE_CATALOG_ASSET_PATH,
-    SCENE_SCHEMA_VERSION,
+
     SceneBoundariesAsset,
     SceneCatalogAsset,
     SceneContentHandles,
@@ -470,47 +472,24 @@ pub(crate) fn apply_scene_catalog(
     let Some(catalog) = catalogs.get(&registry.catalog) else {
         return;
     };
-    if catalog.schema_version != SCENE_SCHEMA_VERSION {
-        registry.last_error = Some(format!(
-            "场景目录版本{}与运行时版本{}不一致",
-            catalog.schema_version, SCENE_SCHEMA_VERSION
-        ));
+    if let Err(error) = catalog.validate() {
+        registry.last_error = Some(error);
         return;
     }
-    let mut unique_ids = BTreeSet::new();
     let mut next_scenes = BTreeMap::new();
     for entry in &catalog.scenes {
-        if entry.id.as_str().is_empty() || !unique_ids.insert(entry.id.clone()) {
-            registry.last_error = Some(format!("场景目录包含空ID或重复ID：{}", entry.id));
-            return;
-        }
-        if let Err(error) = entry.validate_asset_paths() {
-            registry.last_error = Some(error);
-            return;
-        }
         next_scenes.insert(
             entry.id.clone(),
             SceneContentHandles {
                 characters_path: entry.characters_path.clone(), // 只保留受检兼容引用，typed资产由游戏显式请求。
-                manifest: asset_server.load::<SceneManifestAsset>(entry.manifest_path()),
-                portals: asset_server.load::<ScenePortalsAsset>(entry.portals_path()),
-                placements: asset_server.load::<ScenePlacementsAsset>(entry.placements_path()),
-                surface: entry
-                    .surface_path
-                    .as_ref()
-                    .map(|path| asset_server.load::<SceneSurfaceAsset>(path.clone())),
-                vegetation: entry
-                    .vegetation_path
-                    .as_ref()
-                    .map(|path| asset_server.load::<SceneVegetationAsset>(path.clone())),
-                water: entry
-                    .water_path
-                    .as_ref()
-                    .map(|path| asset_server.load::<SceneWaterAsset>(path.clone())),
-                boundaries: entry
-                    .boundary_path
-                    .as_ref()
-                    .map(|path| asset_server.load::<SceneBoundariesAsset>(path.clone())),
+                // 目录字段记录物理文件。把完整路径交给 Bevy，避免把文件名或目录中的 # 当成标签。
+                manifest: asset_server.load::<SceneManifestAsset>(PathBuf::from(entry.manifest_path())),
+                portals: asset_server.load::<ScenePortalsAsset>(PathBuf::from(entry.portals_path())),
+                placements: asset_server.load::<ScenePlacementsAsset>(PathBuf::from(entry.placements_path())),
+                surface: entry.surface_path.as_ref().map(|path| asset_server.load::<SceneSurfaceAsset>(PathBuf::from(path))),
+                vegetation: entry.vegetation_path.as_ref().map(|path| asset_server.load::<SceneVegetationAsset>(PathBuf::from(path))),
+                water: entry.water_path.as_ref().map(|path| asset_server.load::<SceneWaterAsset>(PathBuf::from(path))),
+                boundaries: entry.boundary_path.as_ref().map(|path| asset_server.load::<SceneBoundariesAsset>(PathBuf::from(path))),
             },
         );
     }

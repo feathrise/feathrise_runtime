@@ -52,7 +52,8 @@ fn validate_preset(preset: &BuildingPresetDescriptor) -> Result<(), String> {
     {
         return Err(format!("建筑预设 {} 的 ID、别名或名称无效", preset.id)); // UI 与场景引用都需要稳定有界身份。
     }
-    if preset.asset_target.is_builtin() || !safe_scene_asset_path(&preset.asset_path) {
+    if preset.asset_target.is_builtin() || preset.asset_path.len() > MAX_BUILDING_ASSET_PATH_BYTES
+        || crate::gltf_source::placement_asset_path(&preset.asset_path).is_none() {
         return Err(format!("建筑预设 {} 的模型路径无效", preset.id)); // 只允许 assets 根内可摆放场景文件。
     }
     if !valid_rect(preset.footprint) || !valid_rect(preset.vegetation_clearance) {
@@ -131,20 +132,6 @@ fn valid_rect(rect: BuildingFootprintRect) -> bool {
             .half_extents
             .iter()
             .all(|value| *value > 0.0 && *value <= MAX_BUILDING_LOCAL_DISTANCE) // OBB 计算不得接收退化轴。
-}
-
-/// 校验路径位于 assets 根且指向 GLB/GLTF。
-fn safe_scene_asset_path(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > MAX_BUILDING_ASSET_PATH_BYTES
-        || value.starts_with('/')
-        || value.contains("..")
-        || value.contains('\\')
-    {
-        return false; // 分配小写副本前先用常数时间长度门拒绝异常输入。
-    }
-    let lowercase = value.to_ascii_lowercase(); // 四 KiB 上限确保小写化分配有界。
-    lowercase.ends_with(".glb") || lowercase.ends_with(".gltf") // 与普通摆放支持的场景格式保持一致。
 }
 
 /// 返回切片中全部浮点数是否有限。

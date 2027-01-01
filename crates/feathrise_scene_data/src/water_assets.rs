@@ -195,6 +195,7 @@ fn has_asset_extension(path: &str, expected: &str) -> bool {
 impl SceneWaterAsset {
     /// 校验作者数据的身份、预算和全部资产路径；失败数据不得进入后台建网格任务。
     pub fn validate(&self, expected_scene_id: &SceneId) -> Result<(), String> {
+        crate::types::check_version(self.schema_version, SCENE_SCHEMA_VERSION)?;
         if &self.scene_id != expected_scene_id {
             return Err(format!(
                 "水域文件场景ID{}与当前场景{}不一致",

@@ -222,6 +222,11 @@ fn assert_warm_change_applies_once(path: &str, change: WarmAssetChange) {
 fn placement_paths_stay_inside_assets_and_use_scene_formats() {
     assert!(validate_asset_path("gltf/树木/tree.glb"));
     assert!(validate_asset_path("scenes/MAP-1/private.gltf"));
+    assert!(validate_asset_path("root1://models/山..谷/tree#青.gltf"));
+    for invalid in ["root0://tree.glb", "root01://tree.glb", "root+1://tree.glb", "root1://../tree.glb",
+        "root1:///tree.glb", "root1://root2://tree.glb", "file://tree.glb", "root1://tree#青.gltf#Scene0"] {
+        assert!(!validate_asset_path(invalid), "{invalid}");
+    }
     assert!(!validate_asset_path("../secret.glb"));
     assert!(!validate_asset_path("textures/tree.png"));
 }

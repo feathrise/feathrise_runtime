@@ -220,10 +220,11 @@ pub(crate) fn begin_authored_skybox_requests(
                 runtime.active_mode = Some(AuthoredSkyMode::Dynamic); // 旧 IBL 在新两件套就绪前继续服务动态天空。
             }
         }
+        let load = |path: &str| asset_server.load(feathrise_scene_content::gltf_source::asset_file_request(path.to_owned()));
         let visible_handle = (request.mode == AuthoredSkyMode::Skybox)
-            .then(|| asset_server.load(paths.source.clone())); // 只有天空盒模式请求主 Cube，动态模式不产生无用解码与上传。
-        let diffuse_handle = asset_server.load(paths.diffuse.clone()); // 漫反射使用离线余弦卷积Cube。
-        let specular_handle = asset_server.load(paths.specular.clone()); // 镜面使用离线GGX完整Mip链。
+            .then(|| load(&paths.source)); // 只有天空盒模式请求主 Cube，动态模式不产生无用解码与上传。
+        let diffuse_handle = load(&paths.diffuse); // 漫反射使用离线余弦卷积Cube。
+        let specular_handle = load(&paths.specular); // 镜面使用离线GGX完整Mip链。
         runtime.tracked = Some(TrackedAuthoredSkybox {
             mode: request.mode,         // 冻结本次可见来源，采用时不重新读取请求。
             paths: paths.clone(),       // 加载失败和修复事件按两件套各自回显实际路径。

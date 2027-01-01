@@ -1,7 +1,7 @@
 //! 正式保存路径从工程资产根重开子场景清单，核对空容器与旧版本拒绝。
 
 use super::*;
-use crate::{SCENE_SCHEMA_VERSION, SceneCatalogAsset, SceneCatalogEntry, SceneTerrainDescriptor};
+use crate::{SCENE_SCHEMA_VERSION, SceneCatalogAsset, SceneCatalogEntry, SceneTerrainDescriptor, saved_scene_referrers};
 use std::{fs, time::{SystemTime, UNIX_EPOCH}};
 
 #[test]
@@ -26,8 +26,26 @@ fn saved_subscene_accepts_explicit_empty_container_and_rejects_legacy_manifest()
     child.id = id("SCENE-child");
     parent.subscenes = Arc::from([instance("sub-1", "SCENE-child", 3.0, 0.0)]);
 
-    fs::write(&path, serde_json::to_vec(&child).unwrap()).unwrap();
+    // 结束括号正好落在原 8 MiB 之外。保存和删除都必须读完，同样拒绝末尾损坏的文件。
+    let mut bytes = b"\xef\xbb\xbf".to_vec();
+    serde_json::to_writer(&mut bytes, &child).unwrap();
+    assert_eq!(bytes.pop(), Some(b'}'));
+    bytes.resize(8 * 1024 * 1024, b' ');
+    bytes.push(b'}');
+    fs::write(&path, &bytes).unwrap();
     let expanded = validate_saved_scene_instances(&root, &catalog, &parent);
+    assert!(saved_scene_referrers(&root, &catalog, &parent.id).unwrap().is_empty());
+    bytes.push(b'!');
+    fs::write(&path, &bytes).unwrap();
+    assert!(validate_saved_scene_instances(&root, &catalog, &parent).is_err());
+    assert!(saved_scene_referrers(&root, &catalog, &parent.id).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    // 即使损坏处不指向删除目标，也不能仅看场景 ID 就放行删除。
+    child.subscenes = Arc::from([instance("self", "SCENE-child", 0., 0.)]);
+    fs::write(&path, serde_json::to_vec(&child).unwrap()).unwrap();
+    assert!(saved_scene_referrers(&root, &catalog, &parent.id).unwrap_err().contains("循环"));
+    child.subscenes = Arc::from([]);
     child.schema_version = SCENE_SCHEMA_VERSION - 1;
     fs::write(&path, serde_json::to_vec(&child).unwrap()).unwrap();
     let legacy = validate_saved_scene_instances(&root, &catalog, &parent);

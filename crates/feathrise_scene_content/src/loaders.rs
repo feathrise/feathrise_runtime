@@ -16,7 +16,6 @@ use crate::{
 };
 
 const MAX_SCENE_WATER_MASK_BYTES: usize = usize::MAX; // 兼容读取入口；水R8不再设置内容字节总门。
-const MAX_SCENE_JSON_BYTES: usize = 8 * 1024 * 1024; // 其他场景JSON沿用8MiB结构门；水网和placement绑定正文按实际可分配性读取。
 const ASSET_READ_CHUNK_BYTES: usize = 8 * 1024; // 固定栈缓冲逐块读取，不按损坏文件声明预分配。
 
 fn append_bounded(
@@ -105,12 +104,8 @@ macro_rules! json_asset_loader {
                 _settings: &Self::Settings,
                 _load_context: &mut LoadContext<'_>,
             ) -> Result<Self::Asset, Self::Error> {
-                // 水网与摆放记录按实际内容读取，不通过 JSON 字节数限制数量。
-                let max_bytes = match $extension {
-                    "scene_water.json" | "scene_placements.json" => usize::MAX,
-                    _ => MAX_SCENE_JSON_BYTES,
-                };
-                let bytes = read_bounded(reader, max_bytes, "场景JSON").await?;
+                // 与保存端一样按数据结构校验。资产任务逐块尝试扩容，只有读到 EOF 才解析完整文档。
+                let bytes = read_bounded(reader, usize::MAX, $extension).await?;
                 Ok(parse_json_bytes(&bytes)?)
             }
 
@@ -163,7 +158,7 @@ impl AssetLoader for WorldEnvironmentLoader {
         _settings: &Self::Settings,
         _load_context: &mut LoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error> {
-        let bytes = read_bounded(reader, MAX_SCENE_JSON_BYTES, "世界环境JSON").await?;
+        let bytes = read_bounded(reader, usize::MAX, "世界环境JSON").await?;
         let asset: WorldEnvironmentAsset = parse_json_bytes(&bytes)?;
         asset.validate().map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
         Ok(asset)
@@ -195,7 +190,7 @@ impl AssetLoader for SceneManifestLoader {
         _settings: &Self::Settings,
         load_context: &mut LoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error> {
-        let bytes = read_bounded(reader, MAX_SCENE_JSON_BYTES, "场景清单").await?;
+        let bytes = read_bounded(reader, usize::MAX, "场景清单").await?;
         let manifest = parse_scene_manifest(&bytes)?;
         crate::scene_motion::load_with_manifest(load_context, &manifest.id).await;
         Ok(manifest)
@@ -214,7 +209,7 @@ impl AssetLoader for SceneVoxelTerrainSourceLoader {
     type Settings = ();
     type Error = BevyError;
     async fn load(&self, reader: &mut dyn Reader, _: &Self::Settings, _: &mut LoadContext<'_>) -> Result<Self::Asset, Self::Error> {
-        let bytes = read_bounded(reader, MAX_SCENE_JSON_BYTES, "体素作者清单").await?;
+        let bytes = read_bounded(reader, usize::MAX, "体素作者清单").await?;
         let source: Self::Asset = parse_json_bytes(&bytes)?;
         source.validate().map_err(|message| Error::new(ErrorKind::InvalidData, message))?;
         Ok(source)
@@ -262,6 +257,109 @@ mod tests {
     use crate::{SCENE_SCHEMA_VERSION, SCENE_SURFACE_SCHEMA_VERSION};
     use serde::{Serialize, de::DeserializeOwned};
     use serde_json::{Value, json};
+
+    #[test]
+    fn scene_json_loaders_read_to_eof_across_former_limits() {
+        use bevy::asset::{AssetApp, AssetPlugin, LoadState};
+        use crate::{SceneId, SparseHeightManifest, SparseHeightManifestAsset, SparseHeightSpec,
+            SparseTerrainAuthorSession, sparse_height_manifest_asset_path, sparse_height_loaders::SparseHeightManifestLoader};
+        use std::{fs, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+
+        // 在本轮独占的资产根用正式加载器读磁盘。最后一字节决定成功或失败，不能截断为合法前缀。
+        fn load<A: Asset + Clone>(app: &mut App, path: &str) -> Option<A> {
+            let server = app.world().resource::<AssetServer>().clone();
+            let handle = server.load::<A>(path.to_owned());
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                app.update();
+                let asset = app.world().resource::<Assets<A>>().get(&handle);
+                if let Some(LoadState::Failed(_)) = server.get_load_state(handle.id()) {
+                    assert!(asset.is_none(), "读取失败不能发布半份资产");
+                    return None;
+                }
+                if asset.is_some() { return asset.cloned(); }
+                assert!(Instant::now() < deadline, "等待 {path} 加载超时");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let root = std::env::temp_dir().join(format!("feathrise-json-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();
+        let mut app = App::new();
+        app.add_plugins((TaskPoolPlugin::default(), AssetPlugin {
+            file_path: root.to_str().unwrap().to_owned(), watch_for_changes_override: Some(false), ..default()
+        }))
+        .init_asset::<SceneCatalogAsset>().init_asset_loader::<SceneCatalogLoader>()
+        .init_asset::<SparseHeightManifestAsset>().init_asset_loader::<SparseHeightManifestLoader>();
+
+        let limit = 8 * 1024 * 1024;
+        let mut bytes = b"\xef\xbb\xbf".to_vec();
+        serde_json::to_writer(&mut bytes, &SceneCatalogAsset::default()).unwrap();
+        for size in [limit - 1, limit, limit + 1, limit + 2] {
+            let name = format!("{size}.scene_catalog.json");
+            let valid = size <= limit + 1;
+            bytes.resize(size, if valid { b' ' } else { b'!' });
+            fs::write(root.join(&name), &bytes).unwrap();
+            assert_eq!(load::<SceneCatalogAsset>(&mut app, &name).is_some(), valid, "{size}");
+            fs::remove_file(root.join(name)).unwrap();
+        }
+
+        let id = SceneId::parse("SCENE-large").unwrap();
+        let name = sparse_height_manifest_asset_path(&id);
+        let path = root.join(&name);
+        let terrain = path.parent().unwrap();
+        fs::create_dir_all(terrain).unwrap();
+        let spec = SparseHeightSpec::new([-1.; 2], [1.; 2], 1., -1., 2.).unwrap();
+        let height = SparseHeightManifest::empty(id.clone(), spec).unwrap();
+        bytes.truncate(3);
+        serde_json::to_writer(&mut bytes, &height).unwrap();
+        bytes.resize(32 * 1024 * 1024, b' ');
+        fs::write(&path, &bytes).unwrap();
+        let old = SparseTerrainAuthorSession::load(&root, &id).unwrap();
+        old.verify_source_version().unwrap();
+        bytes.push(b'\n');
+        fs::write(&path, &bytes).unwrap();
+        assert!(old.verify_source_version().is_err(), "超出旧上限的空白仍参与原件摘要");
+        SparseTerrainAuthorSession::load(&root, &id).unwrap().verify_source_version().unwrap();
+        assert_eq!(load::<SparseHeightManifestAsset>(&mut app, &name).unwrap().manifest, height);
+        *bytes.last_mut().unwrap() = b'!';
+        fs::write(&path, &bytes).unwrap();
+        assert!(SparseTerrainAuthorSession::load(&root, &id).is_err());
+        assert!(fs::read(&path).unwrap() == bytes);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(terrain).unwrap();
+        fs::remove_dir(root.join("scenes/SCENE-large")).unwrap();
+        fs::remove_dir(root.join("scenes")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn short_read_then_io_failure_rejects_even_a_complete_json_prefix() {
+        use bevy::asset::io::{ReaderNotSeekableError, SeekableReader};
+        use bevy::tasks::{block_on, futures_lite::AsyncRead};
+        use std::{pin::Pin, task::{Context, Poll}};
+
+        struct ShortReader(&'static [u8]);
+        impl AsyncRead for ShortReader {
+            fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, out: &mut [u8]) -> Poll<std::io::Result<usize>> {
+                if out.is_empty() { return Poll::Ready(Ok(0)); }
+                let Some((&next, rest)) = self.0.split_first() else {
+                    return Poll::Ready(Err(Error::other("尾部读取失败")));
+                };
+                out[0] = next;
+                self.0 = rest;
+                Poll::Ready(Ok(1))
+            }
+        }
+        impl Reader for ShortReader {
+            fn seekable(&mut self) -> Result<&mut dyn SeekableReader, ReaderNotSeekableError> {
+                Err(ReaderNotSeekableError)
+            }
+        }
+        let mut reader = ShortReader(b"{}");
+        let error = block_on(read_bounded(&mut reader, usize::MAX, "场景JSON")).unwrap_err();
+        assert_eq!(error.to_string(), "尾部读取失败");
+    }
 
     #[test]
     fn manifest_loader_accepts_only_the_scene_runtime_name() {

@@ -50,7 +50,7 @@ pub fn load_water_micro_normal(
                 ..Default::default()                      // 保留Bevy其余兼容采样器字段。
             }); // 完成专用微法线采样器设置。
         }) // 完成ImageLoaderSettings覆盖。
-        .load(path) // 以唯一设置请求或复用对应图片资产。
+        .load(crate::gltf_source::asset_file_request(path)) // 以唯一设置请求或复用对应图片资产。
 } // 完成正式与草稿共用的微法线加载入口。
 
 /// 开发者维护的全局水体预设目录。
@@ -58,6 +58,7 @@ pub fn load_water_micro_normal(
 #[type_path = "feathrise_scene_content::water_presets"]
 pub struct WaterPresetCatalogAsset {
     /// 目录格式版本。
+    #[serde(deserialize_with = "crate::types::deserialize_version::<_, WATER_PRESET_SCHEMA_VERSION>")]
     pub schema_version: u32,
     /// 任意数量的水体预设；场景从不持久化数组下标。
     pub presets: Vec<WaterPresetDescriptor>,

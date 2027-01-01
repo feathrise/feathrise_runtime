@@ -58,7 +58,8 @@ impl SceneDirectMeshBuilder {
                 (*mesh, Source::Mesh(materials.clone())),
             _ => return None,
         };
-        Some(Self { id: record.id.clone(), path: std::path::PathBuf::from(&record.asset_path).into(), mesh,
+        let path = feathrise_scene_content::gltf_source::placement_asset_path(&record.asset_path)?.into_owned();
+        Some(Self { id: record.id.clone(), path, mesh,
             source, next: 0, waiting: None, preview_visuals: default() })
     }
 

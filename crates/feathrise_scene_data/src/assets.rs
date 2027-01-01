@@ -24,7 +24,35 @@ pub struct SceneCatalogAsset {
     #[serde(deserialize_with = "crate::types::deserialize_scene_schema_version")]
     pub schema_version: u32,
     /// 按作者顺序保存的场景入口。
+    #[serde(deserialize_with = "SceneCatalogAsset::deserialize_scenes")]
     pub scenes: Vec<SceneCatalogEntry>,
+}
+
+impl SceneCatalogAsset {
+    fn deserialize_scenes<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<SceneCatalogEntry>, D::Error> {
+        let entries = Vec::deserialize(input)?;
+        Self::check_entries(&entries).map_err(serde::de::Error::custom)?;
+        Ok(entries)
+    }
+
+    // 文件操作与运行时必须在同一处排除重复身份，否则一次改名或删除可能命中错误场景。
+    fn check_entries(entries: &[SceneCatalogEntry]) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        for (i, entry) in entries.iter().enumerate() {
+            SceneId::parse(entry.id.as_str()).map_err(|e| format!("scenes[{i}].id {e}"))?;
+            if !seen.insert(entry.id.as_str()) {
+                return Err(format!("scenes[{i}].id 为空或重复场景ID：{}", entry.id));
+            }
+            entry.validate_asset_paths().map_err(|e| format!("scenes[{i}] {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// 运行时也可以直接发布内存资产，此时没有文件反序列化步骤。
+    pub fn validate(&self) -> Result<(), String> {
+        crate::types::check_version(self.schema_version, SCENE_SCHEMA_VERSION)?;
+        Self::check_entries(&self.scenes)
+    }
 }
 
 impl Default for SceneCatalogAsset {
@@ -1034,7 +1062,7 @@ impl ScenePlacementAssetTarget {
         }
         if let Some(path) = self.animation_controller()
             && (!path.ends_with(".animation_controller.json")
-                || path.contains(['\\', ':', '#'])
+                || path.contains(['\\', ':', '\0'])
                 || path.split('/').any(|part| matches!(part, "" | "." | "..")))
         {
             return Err(format!("动画控制器必须引用工程资产根下的控制器文件：{path}"));

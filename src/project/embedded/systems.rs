@@ -383,16 +383,17 @@ fn publish_snapshot(world: &mut World, runtime: &mut Runtime) -> Result<(), Stri
     for path in &pending.value.reload_paths[pending.cursor..end] {
         // 生产场景常只持有 GLB 的 Scene0 子资产；根句柄可已释放，不能因此跳过新版本就绪。
         // 本次来源暂持根 Gltf，确保所有子资产经过真实 loader，并以其资产事件作为完成依据。
+        let physical = bevy::asset::AssetPath::from_path(path.as_ref());
         if path.ends_with(".glb") && pending.value.files.contains_key(path) {
-            let existing = server.get_handle_untyped(path.clone()).is_some();
+            let existing = server.get_handle_untyped(&physical).is_some();
             runtime
                 .source_handles
-                .push(server.load::<Gltf>(path.clone()).untyped());
+                .push(server.load::<Gltf>(physical.clone_owned()).untyped());
             if existing {
-                server.reload(path.clone());
+                server.reload(physical);
             }
         } else {
-            server.reload(path);
+            server.reload(physical);
         }
     }
     pending.cursor = end;
@@ -495,7 +496,7 @@ fn poll_source_readiness(world: &World, runtime: &mut Runtime) {
             runtime.source_ready_frame = runtime.frames;
             break;
         };
-        if let Some(handle) = server.get_handle_untyped(path) {
+        if let Some(handle) = server.get_handle_untyped(bevy::asset::AssetPath::from_path(path.as_ref())) {
             let source = runtime.source_reads.get(path);
             if let Some(source) = source {
                 if source.failed.load(std::sync::atomic::Ordering::Acquire) {

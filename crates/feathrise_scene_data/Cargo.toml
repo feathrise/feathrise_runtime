@@ -15,5 +15,5 @@ toml = { version = "1.1.4", optional = true }
 bevy = { workspace = true }
 feathrise_mesh_core = { workspace = true }
 serde = { workspace = true, features = ["rc"] } # 子场景引用在IO线程冻结为Arc，主帧共享来源快照。
-serde_json = { workspace = true, features = ["float_roundtrip"] } # 几何版本摘要和米制格距需在JSON往返后保持同一浮点值。
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] } # 保留几何浮点精度，并借用作者原文中未编辑的字段。
 sha2 = { workspace = true } # 公共作者事务使用流式内容摘要，不复制完整JSON字节。

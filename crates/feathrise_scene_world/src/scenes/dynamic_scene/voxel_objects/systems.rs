@@ -102,7 +102,7 @@ pub(in crate::scenes::dynamic_scene) fn drive(
         return;
     };
     if runtime.source_path.as_deref() != Some(&descriptor.source_path) {
-        runtime.source = Some(assets.server.load(descriptor.source_path.clone()));
+        runtime.source = Some(assets.server.load(std::path::PathBuf::from(&descriptor.source_path)));
         runtime.source_path = Some(descriptor.source_path.clone());
         runtime.revision = runtime.revision.wrapping_add(1);
     }

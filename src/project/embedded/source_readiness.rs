@@ -100,7 +100,7 @@ pub(super) fn record_applied(source: &SourceEvidence) {
 }
 
 pub(super) fn loading(server: &AssetServer, path: &str) -> bool {
-    let Some(handle) = server.get_handle_untyped(path.to_owned()) else {
+    let Some(handle) = server.get_handle_untyped(AssetPath::from_path(path.as_ref())) else {
         return false;
     };
     server
@@ -135,7 +135,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    const SOURCE: &str = "embedded-source-probe/root.readiness-probe";
+    const SOURCE: &str = "embedded-source-probe/root#1.readiness-probe";
     const MISSING: &str = "embedded-source-probe/missing.readiness-probe";
 
     #[derive(Asset, TypePath)]
@@ -238,7 +238,7 @@ mod tests {
         runtime.sources_ready = false;
         app.insert_non_send(runtime);
         // PathBuf 在 Windows 写入原生分隔符，回执需匹配快照的斜杠键。
-        let native_path = Path::new("embedded-source-probe").join("root.readiness-probe");
+        let native_path = Path::new("embedded-source-probe").join("root#1.readiness-probe");
         let server = app.world().resource::<AssetServer>().clone();
         let handle = server.load::<ProbeAsset>(native_path.clone());
         assert_eq!(server.get_path(handle.id()).unwrap().path().as_os_str(), native_path.as_os_str());

@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "map_id": "MAP-bridge",
+  "portals": [
+    {
+      "id": "east",
+      "label": "东桥头",
+      "position": [8, 0, 0],
+      "arrival": [10, 0, 0],
+      "target": {"map_id": "MAP-bridge", "portal_id": "west", "author_note": 1.25000},
+      "color_srgba": [0, 1, 0, 1],
+      "arrow_degrees": 90
+    },
+    {
+      "id": "west",
+      "label": "西桥头",
+      "position": [-8, 0, 0],
+      "arrival": [-10, 0, 0],
+      "target": {"map_id": "MAP-bridge", "portal_id": "east"},
+      "color_srgba": [1, 0, 0, 1],
+      "arrow_degrees": 270
+    }
+  ]
+}

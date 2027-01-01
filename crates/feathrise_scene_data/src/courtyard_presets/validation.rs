@@ -115,21 +115,12 @@ fn validate_member(member: &CourtyardMemberDescriptor, preset_id: &str) -> Resul
 
 /// 只允许位于 assets 根内的相对 GLB/GLTF 文件，不接受 Bevy 标签或路径穿越。
 fn safe_scene_asset_path(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > MAX_COURTYARD_ASSET_PATH_BYTES
-        || value.contains(&['\\', '#', '?', ':'][..])
-        || value.chars().any(char::is_control)
-    {
-        return false; // 排除绝对盘符、子资产后缀、查询和控制字符。
-    }
-    if value
-        .split('/')
-        .any(|part| part.is_empty() || part == "." || part == "..")
-    {
-        return false; // 首段空串、双斜杠与任意穿越段全部拒绝。
-    }
-    let lowercase = value.to_ascii_lowercase(); // 有 4 KiB 上限，扩展名检查分配有界。
-    lowercase.ends_with(".glb") || lowercase.ends_with(".gltf") // 与显式摆放资产来源一致。
+    value.len() <= MAX_COURTYARD_ASSET_PATH_BYTES
+        && crate::gltf_source::is_physical_asset_file(value)
+        && !value.contains('?') && !value.chars().any(char::is_control)
+        && std::path::Path::new(value).extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf")
+        })
 }
 
 /// 目录只能声明已知目标形状与有界 GLTF 编号；静态性在实际资产加载时检查。

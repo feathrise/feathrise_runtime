@@ -120,7 +120,7 @@ fn merge(
         Arc::make_mut(&mut comparable.editor).rotation_offset = record.editor.rotation_offset;
         comparable != **record
     }).cloned().collect::<Vec<_>>();
-    let encoded = encode_nodes(&mut document, &mut bin, asset_path, &templates, &indices, marker)?;
+    let (encoded, light_sources) = encode_nodes(&mut document, &mut bin, asset_path, &templates, &indices, marker)?;
     let mut templates = templates.into_iter().zip(encoded).map(|(record, node)| (record.id, node)).collect::<HashMap<_, _>>();
     let scene = document.get("scene").map(index).transpose()?.unwrap_or(0);
     for record in &desired.placements {
@@ -182,7 +182,7 @@ fn merge(
         if stale_recipes { return Err("场景旧网格配方已失效，不能重新认领并保存新增几何".into()); }
         document["nodes"][marker]["extras"][GEOMETRY_HASH] = json!(geometry);
     }
-    let result = write_chunks_preserving(&document, &bin, bytes)?;
+    let result = write_chunks_with_lights(&document, &bin, bytes, &light_sources)?;
     let reopened = read_scene_placements(&result, asset_path)?;
     if reopened.placements.len() != desired.placements.len()
         || reopened.placements.iter().zip(&desired.placements).any(|(actual, expected)| !equivalent(actual, expected))

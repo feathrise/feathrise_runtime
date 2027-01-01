@@ -77,20 +77,21 @@ pub(super) fn normalize_placement_names(document: &mut Value) -> Result<bool, St
         let extras = &node["extras"];
         let Some(id) = extras[PLACEMENT_ID].as_str() else { continue; };
         let Some(encoded) = extras[PLACEMENT_FIELDS].as_str() else { continue; };
-        let mut fields = serde_json::from_str::<feathrise_scene_data::unique_json::UniqueValue>(encoded)
-            .map_err(|error| format!("摆放 {id} 的属性无效：{error}"))?.0;
+        let mut fields: Value = parse_json_bytes(encoded.as_bytes())
+            .map_err(|error| format!("摆放 {id} 的属性无效：{error}"))?;
         let Some(editor) = fields.get_mut("editor").and_then(Value::as_object_mut) else { continue; };
         let Some(legacy) = editor.remove("name") else { continue; };
         let legacy = legacy.as_str().ok_or("旧摆放名称不是字符串")?;
         // 与 read_node 的旧文件回退一致。标准名优先，缺名或仅有 ID 占位才采用旧名。
         let fallback = !legacy.is_empty() && node["name"].as_str().is_none_or(|n| n.is_empty() || n == id);
         let explicit_id = fallback && legacy == id;
+        if editor.is_empty() { fields.as_object_mut().unwrap().remove("editor"); }
+        if explicit_id { fields[EXPLICIT_ID_NAME] = json!(true); }
+        let next = edit_placement_fields(encoded, &fields)?;
         if fallback {
             node["name"] = json!(legacy);
         }
-        if editor.is_empty() { fields.as_object_mut().unwrap().remove("editor"); }
-        if explicit_id { fields[EXPLICIT_ID_NAME] = json!(true); }
-        node["extras"][PLACEMENT_FIELDS] = json!(fields.to_string());
+        node["extras"][PLACEMENT_FIELDS] = next;
         changed = true;
     }
     Ok(changed)

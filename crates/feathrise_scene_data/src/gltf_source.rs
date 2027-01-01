@@ -11,7 +11,7 @@ use crate::humanoid::retarget::{InvalidSkeleton, Skeleton, SourceSkeleton};
 mod single_rotation;
 
 use bevy::{
-    asset::LoadContext,
+    asset::{AssetPath, LoadContext},
     ecs::world::EntityWorldMut,
     gltf::{
         GltfLoaderSettings, gltf,
@@ -21,7 +21,62 @@ use bevy::{
     picking::mesh_picking::ray_cast::RayCastBackfaces,
     prelude::*,
 };
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
+
+/// 正式摆放的目标另存于 asset_target。文件和目录中的井号属于原路径，只有扩展名后的
+/// 旧式子资源标签才拆出（保留开头的 #），例如 Tree #1.glb#Mesh0/Primitive0。
+pub fn asset_path_label(value: &str) -> (&str, &str) {
+    let Some(index) = value.rfind('#') else { return (value, ""); };
+    let (path, label) = value.split_at(index);
+    if label.contains('.') || !path.is_empty() && Path::new(path).extension().is_none() {
+        (value, "")
+    } else {
+        (path, label) // 单独的 #Scene0 没有物理文件，交给路径校验拒绝。
+    }
+}
+
+/// 作者快照和模型描述只接收工程内的物理文件。含井号时须有可区分的扩展名，
+/// 不接收 #Scene0 等标签，也不把无扩展名的歧义输入交给加载器猜测。
+pub fn is_physical_asset_file(value: &str) -> bool {
+    crate::authoring_io::validate_content_relative_path(value).is_ok_and(|path| {
+        !value.contains('#') || path.extension().is_some() && asset_path_label(value).1.is_empty()
+    })
+}
+
+/// 仅供已支持工程多资产根的入口。根零是默认源，其余由工程按 root1、root2… 登记；
+/// 只剥离源名，相对路径内的井号原样交给 Bevy，不交给字符串标签解析器。
+pub fn project_asset_path(value: &str) -> Option<AssetPath<'_>> {
+    let Some((source, path)) = value.split_once("://") else {
+        return is_physical_asset_file(value).then(|| AssetPath::from_path(Path::new(value)));
+    };
+    let index = source.strip_prefix("root")?;
+    if !matches!(index.as_bytes().first(), Some(b'1'..=b'9')) || index.parse::<usize>().is_err() {
+        return None;
+    }
+    is_physical_asset_file(path).then(|| AssetPath::from_path_buf(path.into()).with_source(source.to_owned()))
+}
+
+/// 已有的文件加载接口接收拥有型路径。只识别工程明示的 rootN 源，普通文件直接移交原字符串；
+/// 不把自定义前缀或物理井号再送给 Bevy 的字符串解析器做隐式跳转。
+pub fn asset_file_request(value: String) -> AssetPath<'static> {
+    if value.contains("://") && let Some(path) = project_asset_path(&value) {
+        return path.into_owned();
+    }
+    AssetPath::from_path_buf(value.into())
+}
+
+/// 正式摆放的文件必须是模型，子资源一律由 asset_target 指定。
+pub fn placement_asset_path(value: &str) -> Option<AssetPath<'_>> {
+    project_asset_path(value).filter(|path| path.path().extension().is_some_and(|ext|
+        ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf")))
+}
+
+/// owner 与 expected 是同一已登记根内的物理路径，decoded 是 glTF 加载器解码后的完整 URI。
+pub fn matches_model_uri(owner: &str, decoded: &str, expected: &str) -> bool {
+    let owner = AssetPath::from_path(Path::new(owner));
+    owner.resolve_embed_str(decoded).is_ok_and(|path|
+        path.source() == owner.source() && path.path() == Path::new(expected))
+}
 
 /// 场景运行时和独立动画宿主均可安装，任意先后顺序都只登记一套加载钩子。
 pub fn install_gltf_source_identity(app: &mut App) {

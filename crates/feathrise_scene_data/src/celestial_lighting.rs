@@ -193,6 +193,7 @@ pub fn resolve(
 #[type_path = "feathrise_scene_content::celestial_lighting"]
 pub struct WorldEnvironmentAsset {
     /// 全局文件格式版本。
+    #[serde(deserialize_with = "crate::types::deserialize_version::<_, WORLD_ENVIRONMENT_SCHEMA_VERSION>")]
     pub schema_version: u32,
     /// 旧场景按字段继承的天体光照基准。
     pub celestial_lighting: CelestialLightingProfile,

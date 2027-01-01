@@ -132,6 +132,11 @@ impl<'a> PreparedWrite<'a> {
         }) // 输出与原漂亮JSON字节一致，但不保留完整编码副本。
     }
 
+    /// 修改已有作者文件时沿用同一暂存队列，逐份合并扩展数据，后续失败仍由整批事务回滚。
+    pub fn edited_json<T: serde::Serialize + serde::de::DeserializeOwned>(path: PathBuf, value: &'a T) -> Self {
+        Self::deferred(path.clone(), move || crate::authoring_io::edit_json_file(&path, value))
+    }
+
     /// 直接向本事务独占stage流式编码；闭包只能写候选，不能发布正式文件。
     pub fn streaming<F>(path: PathBuf, produce: F) -> Self
     where

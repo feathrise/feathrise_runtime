@@ -30,6 +30,7 @@ pub struct SparseHeightMipTileRef {
 /// 稀疏作者高度的唯一版本化权威清单。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SparseHeightManifest {
+    #[serde(deserialize_with = "deserialize_manifest_version")]
     pub schema_version: u32,                    // 新写v3；未触及的v2内容地址页仍可在新清单中复用。
     pub scene_id: SceneId, // 防止用户把另一场景文件复制到当前目录后被静默采用。
     /// 同场景的高度块按地形隔离；缺省保留旧单地形路径和文件内容。
@@ -40,6 +41,18 @@ pub struct SparseHeightManifest {
     pub height_bounds: Option<[f32; 2]>, // 当前已保存实际高度的保守范围；旧清单缺省沿用原编码域。
     pub tiles: Vec<SparseHeightTileRef>, // 按 key 严格升序的非平地作者块。
     pub mip_tiles: Vec<SparseHeightMipTileRef>, // 按层级和 key 严格升序的非平地派生父页。
+}
+
+fn manifest_version(version: u32) -> Result<u32, String> {
+    // v2 清单的原量程参与旧页解码。保留磁盘版本，仅由显式保存的写端升级清单。
+    if version == LEGACY_TILE_VERSION {
+        return Ok(version);
+    }
+    crate::types::check_version(version, SPARSE_HEIGHT_SCHEMA_VERSION)
+}
+
+fn deserialize_manifest_version<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u32, D::Error> {
+    manifest_version(u32::deserialize(input)?).map_err(serde::de::Error::custom)
 }
 
 impl SparseHeightManifest {
@@ -109,9 +122,7 @@ impl SparseHeightManifest {
     }
 
     fn validate_header(&self) -> Result<(), String> {
-        if ![LEGACY_TILE_VERSION, SPARSE_HEIGHT_SCHEMA_VERSION].contains(&self.schema_version) {
-            return Err(format!("不支持稀疏高度清单版本 {}", self.schema_version));
-        }
+        manifest_version(self.schema_version)?;
         crate::SceneId::parse(self.scene_id.as_str())?;
         if let Some(id) = &self.terrain_id { crate::TerrainId::parse(id.as_str())?; }
         self.spec.validate()?;

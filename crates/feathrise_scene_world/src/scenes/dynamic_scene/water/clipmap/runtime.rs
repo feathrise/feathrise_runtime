@@ -381,7 +381,7 @@ fn request_numeric_image(asset_server: &AssetServer, path: String) -> Handle<Ima
             settings.is_srgb = false;
             settings.sampler = ImageSampler::linear();
         })
-        .load(path)
+        .load(std::path::PathBuf::from(path))
 }
 
 fn fail(

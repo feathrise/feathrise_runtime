@@ -408,7 +408,7 @@ pub(super) fn drive_proxy(
             } else {
                 manifest.mip_tile_asset_path(capture.grid.level, reference.key, &reference.hash)
             };
-            let handle = server.load::<SparseHeightTileAsset>(path);
+            let handle = server.load::<SparseHeightTileAsset>(std::path::PathBuf::from(path));
             runtime.pending_io.push(handle.clone());
             reference.handle = Some(handle);
         }

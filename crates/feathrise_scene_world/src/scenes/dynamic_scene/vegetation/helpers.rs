@@ -242,7 +242,7 @@ pub(super) fn load_numeric_image(asset_server: &AssetServer, path: String) -> Ha
             settings.is_srgb = false;
             settings.sampler = ImageSampler::nearest();
         })
-        .load(path)
+        .load(feathrise_scene_content::gltf_source::asset_file_request(path))
 }
 
 /// 从完整作者定义建立强句柄集合；同一修订内不再重复请求AssetServer。

@@ -183,6 +183,7 @@ impl SceneTerrainObject {
 #[derive(Asset, TypePath, Clone, Debug, Serialize, Deserialize)]
 #[type_path = "feathrise_scene_content::terrain_objects::types"]
 pub struct SceneVoxelTerrainSource {
+    #[serde(deserialize_with = "crate::types::deserialize_scene_schema_version")]
     pub schema_version: u32,
     pub scene_id: SceneId,
     pub terrain_id: TerrainId,

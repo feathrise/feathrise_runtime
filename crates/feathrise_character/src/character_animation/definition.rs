@@ -660,12 +660,7 @@ fn validate_glb_path(path: &str) -> Result<(), String> {
     let glb = path
         .rsplit_once('.')
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("glb"));
-    if !glb
-        || path.contains(['\\', ':', '#'])
-        || path
-            .split('/')
-            .any(|part| part.is_empty() || matches!(part, "." | ".."))
-    {
+    if !glb || !feathrise_scene_content::gltf_source::is_physical_asset_file(path) {
         return Err(format!("控制器需要工程资产根下的相对 GLB 路径：{path}"));
     }
     Ok(())

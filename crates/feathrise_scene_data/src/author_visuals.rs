@@ -137,13 +137,7 @@ impl AuthorLines {
 impl AuthorPrefab {
     pub fn validate(&self) -> Result<(), String> {
         fn path(path: &str) -> bool {
-            !path.is_empty()
-                && path.len() <= 1024
-                && !path.contains(['\\', ':', '\0', '#'])
-                && !path.starts_with('/')
-                && path
-                    .split('/')
-                    .all(|v| !v.is_empty() && v != "." && v != "..")
+            path.len() <= 1024 && crate::gltf_source::is_physical_asset_file(path)
         }
         fn pose(p: &AuthorPose) -> bool {
             p.translation

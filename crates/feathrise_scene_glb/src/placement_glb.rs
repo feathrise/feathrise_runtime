@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use feathrise_scene_data::{
-    placement_node_id, SCENE_SCHEMA_VERSION, SceneId, SceneLocalLight, SceneLocalWindZone, ScenePlacementAssetTarget,
+    authoring_io::{edit_json_bytes, parse_json_bytes}, placement_node_id, SCENE_PLACEMENTS_GLB_FILE_NAME,
+    SCENE_SCHEMA_VERSION, SceneId, SceneLocalLight, SceneLocalWindZone, ScenePlacementAssetTarget,
     ScenePlacementRecord, ScenePlacementsAsset,
 };
 
@@ -146,8 +147,8 @@ fn read_node<'a>(
         return Err(format!("节点 {id} 的局部风区须单独使用空节点"));
     }
     let mut fields: Value = match extras[PLACEMENT_FIELDS].as_str() {
-        Some(fields) => serde_json::from_str::<feathrise_scene_data::unique_json::UniqueValue>(fields)
-            .map_err(|error| format!("节点 {id} 的摆放属性无效：{error}"))?.0,
+        Some(fields) => parse_json_bytes(fields.as_bytes())
+            .map_err(|error| format!("节点 {id} 的摆放属性无效：{error}"))?,
         None => json!({}),
     };
     if !fields.is_object() {
@@ -287,7 +288,7 @@ pub fn write_scene_placements_glb(
         }}]
     });
     let mut bin = Vec::new();
-    let nodes = author_patch::encode_nodes(&mut document, &mut bin, asset_path, &placements.placements, &HashMap::new(), 0)?;
+    let (nodes, _) = author_patch::encode_nodes(&mut document, &mut bin, asset_path, &placements.placements, &HashMap::new(), 0)?;
     document["scenes"][0]["nodes"] = json!((0..=nodes.len()).collect::<Vec<_>>());
     document["nodes"].as_array_mut().unwrap().extend(nodes);
     crate::references::repair_document(&mut document)?;
@@ -528,7 +529,10 @@ fn split_chunks<'a>(bytes: &'a [u8], mut unknown: impl FnMut(&'a [u8])) -> Resul
 }
 
 fn write_chunks(document: &Value, bin: &[u8]) -> Result<Vec<u8>, String> {
-    let mut json = serde_json::to_vec(document).map_err(|error| error.to_string())?;
+    write_encoded_chunks(serde_json::to_vec(document).map_err(|error| error.to_string())?, bin)
+}
+
+fn write_encoded_chunks(mut json: Vec<u8>, bin: &[u8]) -> Result<Vec<u8>, String> {
     json.resize(json.len().next_multiple_of(4), b' ');
     let json_length = u32::try_from(json.len()).map_err(|_| "场景 GLB 结构超过格式容量")?;
     let bin_length = u32::try_from(bin.len()).map_err(|_| "场景 GLB 网格超过格式容量")?;
@@ -558,12 +562,58 @@ fn unknown_chunks(bytes: &[u8]) -> Result<Vec<&[u8]>, String> {
 }
 
 pub(crate) fn write_chunks_preserving(document: &Value, bin: &[u8], original: &[u8]) -> Result<Vec<u8>, String> {
-    let chunks = unknown_chunks(original)?;
-    let mut bytes = write_chunks(document, bin)?;
+    write_chunks_with_lights(document, bin, original, &HashMap::new())
+}
+
+fn raw_lights(mut raw: &[u8]) -> Result<Vec<&serde_json::value::RawValue>, String> {
+    use serde_json::value::RawValue;
+    for key in ["extensions", LIGHTS, "lights"] {
+        let mut fields: HashMap<String, &RawValue> = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+        raw = fields.remove(key).ok_or("GLB 缺少原灯光表")?.get().as_bytes();
+    }
+    serde_json::from_slice(raw).map_err(|e| e.to_string())
+}
+
+/// 共享灯改参时，新定义以原灯的 JSON 原文为基线，让公共编辑器只覆盖变动的已知参数。
+fn light_baseline(json: &[u8], document: &Value, sources: &HashMap<usize, usize>) -> Result<Vec<u8>, String> {
+    let rows = raw_lights(json)?;
+    let count = array(&document["extensions"][LIGHTS], "lights")?.len();
+    if sources.iter().any(|(&new, &old)| old >= rows.len() || !(rows.len()..count).contains(&new)) {
+        return Err("GLB 灯光来源与新增索引不匹配".into());
+    }
+    // RawValue 借自原 GLB 的 JSON 块。全新灯与分支可交错追加，null 只在比较基线中为全新灯占位。
+    let last = rows.last().ok_or("GLB 缺少原灯光定义")?.get();
+    let end = last.as_ptr() as usize - json.as_ptr() as usize + last.len();
+    let mut bytes = json[..end].to_vec();
+    for i in rows.len()..count {
+        bytes.push(b',');
+        let value = sources.get(&i).map_or("null", |&old| rows[old].get());
+        bytes.extend_from_slice(value.as_bytes());
+    }
+    bytes.extend_from_slice(&json[end..]);
+    Ok(bytes)
+}
+
+fn write_chunks_with_lights(
+    document: &Value, bin: &[u8], original: &[u8], sources: &HashMap<usize, usize>,
+) -> Result<Vec<u8>, String> {
+    let mut chunks = Vec::new();
+    let (json, _) = split_chunks(original, |chunk| chunks.push(chunk))?;
+    let baseline = (!sources.is_empty()).then(|| light_baseline(json, document, sources)).transpose()?;
+    // 先在原 JSON 上合入实际改动，后续仍由同一个块编码器校验对齐、长度并写入 BIN。
+    let next = edit_json_bytes(std::path::Path::new(SCENE_PLACEMENTS_GLB_FILE_NAME), baseline.as_deref().unwrap_or(json), document)?;
+    let mut bytes = write_encoded_chunks(next, bin)?;
     for chunk in chunks { bytes.extend_from_slice(chunk); }
     let length = u32::try_from(bytes.len()).map_err(|_| "场景 GLB 超过格式容量")?;
     bytes[8..12].copy_from_slice(&length.to_le_bytes());
     Ok(bytes)
+}
+
+/// 摆放的扩展 JSON 是 extras 中的字符串。外层保留原文并不能保护字符串内的长数字。
+fn edit_placement_fields(original: &str, fields: &Value) -> Result<Value, String> {
+    let path = std::path::Path::new(SCENE_PLACEMENTS_GLB_FILE_NAME);
+    let bytes = edit_json_bytes(path, original.as_bytes(), fields)?;
+    String::from_utf8(bytes).map(Value::String).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -653,6 +703,34 @@ mod tests {
         raw["nodes"][1]["name"] = json!("bank-floor");
         names::normalize_placement_names(&mut raw).unwrap();
         assert_eq!(raw["nodes"][1]["name"], "过期名称");
+    }
+
+    #[test]
+    fn name_migration_and_node_update_keep_extension_numbers_in_both_json_layers() {
+        const EXACT: &str = "18446744073709551615999";
+        let mut scene = dock();
+        let base = write_scene_placements_glb(&scene, PATH, None).unwrap();
+        let (mut doc, bin) = read_chunks(&base).unwrap();
+        doc["asset"]["extras"]["vendor"] = json!("precise");
+        let field = &mut doc["nodes"][1]["extras"][PLACEMENT_FIELDS];
+        let mut data: Value = parse_json_bytes(field.as_str().unwrap().as_bytes()).unwrap();
+        data["editor"]["name"] = json!("旧显示名");
+        data["editor"]["vendor"] = json!({"value": "precise"});
+        *field = Value::String(data.to_string().replace("\"precise\"", EXACT));
+        let json = doc.to_string().replace("\"precise\"", EXACT);
+        let source = write_encoded_chunks(json.into_bytes(), bin).unwrap();
+        let renamed = sync_scene_glb_names(&source, "SCENE-glb", "港口").unwrap().unwrap();
+        std::sync::Arc::make_mut(&mut scene.placements[0].editor).group = "桥头".into();
+        let updated = replace_scene_author_placements(&renamed, PATH, &scene).unwrap().unwrap();
+        for bytes in [&renamed, &updated] {
+            let (json, tail) = split_chunks(bytes, |_| {}).unwrap();
+            assert_eq!(std::str::from_utf8(json).unwrap().matches(EXACT).count(), 2);
+            assert_eq!(tail, bin);
+        }
+        assert_eq!(read_scene_placements(&updated, PATH).unwrap().placements, scene.placements);
+        // 字符串内含转义同名键也不得迁移，更不能据此覆盖标准名称。
+        doc["nodes"][1]["extras"][PLACEMENT_FIELDS] = json!(r#"{"editor":{"name":"甲","\u006eame":"乙"}}"#);
+        assert!(set_scene_glb_name(&mut doc, "SCENE-glb", "冲突图").is_err());
     }
 
     #[test]

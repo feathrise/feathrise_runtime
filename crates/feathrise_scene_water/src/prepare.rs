@@ -33,7 +33,7 @@ pub(super) fn prepare_dynamic_water(
         if *mask_paths != paths {
             *mask_handles = paths
                 .iter()
-                .map(|(id, path)| (id.clone(), asset_server.load(path.clone())))
+                .map(|(id, path)| (id.clone(), asset_server.load(std::path::PathBuf::from(path))))
                 .collect();
             *mask_asset_ids = mask_handles.values().map(Handle::id).collect();
             *mask_paths = paths;

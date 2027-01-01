@@ -4,30 +4,38 @@ use std::fmt; // 调试、日志和UI统一通过Display显示场景稳定ID。
 
 use serde::{Deserialize, Deserializer, Serialize}; // 场景作者文件使用Serde读写JSON。
 
+#[cfg(test)]
+mod schema_tests;
+
 pub(crate) fn deserialize_scene_schema_version<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<u32, D::Error> {
-    deserialize_version(input, crate::SCENE_SCHEMA_VERSION)
+    deserialize_version::<D, { crate::SCENE_SCHEMA_VERSION }>(input)
 }
 
 pub(crate) fn deserialize_surface_schema_version<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<u32, D::Error> {
-    deserialize_version(input, crate::SCENE_SURFACE_SCHEMA_VERSION)
+    deserialize_version::<D, { crate::SCENE_SURFACE_SCHEMA_VERSION }>(input)
 }
 
-fn deserialize_version<'de, D: Deserializer<'de>>(
+/// 每种文件绑定自己的版本常量。允许读旧版的格式在各自的读取器里显式列出例外。
+pub(crate) fn deserialize_version<'de, D: Deserializer<'de>, const CURRENT: u32>(
     input: D,
-    expected: u32,
 ) -> Result<u32, D::Error> {
-    let version = u32::deserialize(input)?;
-    if version != expected {
-        // 编辑器直接读文件、Bevy loader 与 IPC 快照共用类型，统一在解码处拒绝旧版本。
-        return Err(serde::de::Error::custom(format_args!(
-            "场景文件版本为 {version}，需要版本 {expected}"
-        )));
+    check_version(u32::deserialize(input)?, CURRENT).map_err(serde::de::Error::custom)
+}
+
+pub(crate) fn check_version(version: u32, expected: u32) -> Result<u32, String> {
+    if version == expected {
+        return Ok(version);
     }
-    Ok(version)
+    let reason = if version > expected {
+        "文件来自更新版本，请用支持该格式的版本打开"
+    } else {
+        "旧版或未知格式不能直接覆盖，请保留原件并在副本上迁移"
+    };
+    Err(format!("场景文件版本为 {version}，需要版本 {expected}（schema_version）。{reason}"))
 }
 
 /// 公共场景运行方式；不使用任何具体游戏的持久场景枚举。

@@ -875,7 +875,7 @@ pub(crate) fn drive_sparse_height_pages(
     {
         pages.withdraw_request(&mut images);
         pages.begin_target(scene_id.clone(), root, path.to_owned());
-        pages.manifest = Some(asset_server.load(path.to_owned()));
+        pages.manifest = Some(asset_server.load(std::path::PathBuf::from(path)));
     }
     let Some(manifest_handle) = pages.manifest.clone() else {
         return;
@@ -1131,7 +1131,7 @@ pub(crate) fn drive_sparse_height_pages(
             // 父高度页。
             manifest.mip_tile_asset_path(reference.page.level, reference.page.key, &reference.sha256) // 分页层级。
         }; // 请求仅由受检清单构造。
-        let handle = asset_server.load(path); // AssetServer负责共享同一内容地址的实际IO。
+        let handle = asset_server.load(std::path::PathBuf::from(path)); // AssetServer负责共享同一内容地址的实际IO。
         pages.pending_io.push(handle.clone()); // 即使换需求也保留这个真实在途槽。
         pages
             .loading

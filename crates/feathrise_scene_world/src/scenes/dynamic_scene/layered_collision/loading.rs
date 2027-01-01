@@ -110,7 +110,7 @@ fn gather(
                     }
                     let handle = assets
                         .server
-                        .load(manifest.tile_asset_path(key, &reference.sha256));
+                        .load(std::path::PathBuf::from(manifest.tile_asset_path(key, &reference.sha256)));
                     state.leases.insert(
                         key,
                         Lease {

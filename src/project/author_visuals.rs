@@ -74,7 +74,7 @@ fn model(
 ) -> Entity {
     let handle = world
         .resource::<AssetServer>()
-        .load(GltfAssetLabel::Scene(0).from_asset(path));
+        .load(GltfAssetLabel::Scene(0).from_asset(std::path::PathBuf::from(path)));
     world
         .spawn((
             Name::new("外部作者完整模型"),
@@ -144,7 +144,7 @@ pub fn spawn_prefab(world: &mut World, prefab: Arc<AuthorPrefab>, layers: Render
     let animation = prefab
         .idle
         .as_ref()
-        .map(|a| world.resource::<AssetServer>().load(a.asset.clone()));
+        .map(|a| world.resource::<AssetServer>().load(std::path::PathBuf::from(&a.asset)));
     world.entity_mut(root).insert(Preparing {
         prefab,
         layers,

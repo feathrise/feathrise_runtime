@@ -15,10 +15,27 @@ fn immutable_object_height_versions_preserve_original_and_reopen_the_same_namesp
     let root = test_asset_root(); let owner = test_scene_id(); let id = feathrise_scene_data::TerrainId::parse("terrain-a").unwrap();
     let mut original = SparseHeightDocument::create_for_terrain(&root, owner.clone(), Some(id.clone()), test_spec(64.,0.5)).unwrap();
     original.save_dirty().unwrap(); let canonical = original.manifest().asset_path();
-    let baseline = std::fs::read(root.join(&canonical)).unwrap();
+    let extension = r#""future":{"precise":123456789012345678901234567890}"#;
+    let baseline = std::fs::read_to_string(root.join(&canonical)).unwrap()
+        .replacen('{', &format!("{{{extension},"), 1);
+    std::fs::write(root.join(&canonical), &baseline).unwrap();
+    let mut original = SparseHeightDocument::load_for_terrain(&root, &owner, Some(&id)).unwrap();
     let path = format!("scenes/{owner}/terrains/{}/versions/edit-first.scene_height_manifest.json", id.as_str());
-    original.set_grid_height(64,64,3.).unwrap(); original.fork_to(&path).unwrap(); original.save_dirty().unwrap();
-    assert_eq!(std::fs::read(root.join(&canonical)).unwrap(), baseline);
+    let unused = path.replace("edit-first", "edit-unused");
+    original.set_grid_height(64,64,3.).unwrap();
+    original.fork_to(&unused).unwrap();
+    original.fork_to(&path).unwrap();
+    // 连续换名仍受最初的源版本约束，外改不能被后选的空目标掩盖。
+    let external = baseline.replace("future", "edited");
+    std::fs::write(root.join(&canonical), &external).unwrap();
+    assert!(original.save_dirty().is_err());
+    assert_eq!(std::fs::read_to_string(root.join(&canonical)).unwrap(), external);
+    assert!(!root.join(&path).exists());
+    std::fs::write(root.join(&canonical), &baseline).unwrap();
+    original.save_dirty().unwrap();
+    assert!(!root.join(&unused).exists());
+    assert_eq!(std::fs::read_to_string(root.join(&canonical)).unwrap(), baseline);
+    assert!(std::fs::read_to_string(root.join(&path)).unwrap().contains(extension));
     let mut version = SparseHeightDocument::load_source(&root, &owner, Some(&id), &path).unwrap();
     version.load_tile(SparseHeightTileKey {x:0,z:0}).unwrap();
     assert!((version.sample_grid(64,64).unwrap().unwrap()-3.).abs()<0.01);

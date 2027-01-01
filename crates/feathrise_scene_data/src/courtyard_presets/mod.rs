@@ -29,6 +29,7 @@ pub const MAX_COURTYARD_TOTAL_MEMBERS: usize = 8_192; // 与单图显式摆放�
 #[serde(deny_unknown_fields)]
 pub struct CourtyardPresetCatalogAsset {
     /// 目录格式版本。
+    #[serde(deserialize_with = "crate::types::deserialize_version::<_, COURTYARD_PRESET_SCHEMA_VERSION>")]
     pub schema_version: u32,
     /// 按作者顺序展示的完整组合列表。
     pub presets: Vec<CourtyardPresetDescriptor>,

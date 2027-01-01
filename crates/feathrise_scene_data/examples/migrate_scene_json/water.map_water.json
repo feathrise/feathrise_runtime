@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "map_id": "MAP-bridge",
+  "layers": [
+    {
+      "id": "lake",
+      "label": "旧湖",
+      "mask_source_path": "maps/MAP-bridge/water/lake.r8",
+      "mask_texture_path": "maps/MAP-bridge/water/lake.ktx2",
+      "resolution": [512, 512],
+      "water_level": -2.75000,
+      "author_note": {"serial": 18446744073709551617}
+    }
+  ]
+}

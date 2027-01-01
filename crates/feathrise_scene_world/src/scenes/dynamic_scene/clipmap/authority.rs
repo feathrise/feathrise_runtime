@@ -550,7 +550,7 @@ pub(crate) fn drive_authoritative_height_pages(
             runtime.insert(key, AuthorityPage::Flat);
             continue; // 清单缺席明确表示合法世界 Y=0，不创建空白页。
         };
-        let handle = asset_server.load(manifest.tile_asset_path(key, &reference.sha256));
+        let handle = asset_server.load(std::path::PathBuf::from(manifest.tile_asset_path(key, &reference.sha256)));
         runtime.loading = Some(AuthorityLoad {
             identity: identity.clone(),
             key,

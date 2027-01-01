@@ -51,6 +51,34 @@ fn app() -> App {
 }
 
 #[test]
+fn surface_array_keeps_registered_root_and_literal_hash() {
+    use bevy::asset::io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}};
+    use std::{path::Path, time::{Duration, Instant}};
+    let mut app = App::new();
+    let files = Dir::default();
+    files.insert_asset(Path::new("surface/tiles#2.ktx2"), ARRAY_KTX2.to_vec());
+    app.register_asset_source(AssetSourceId::from("root1"), AssetSourceBuilder::new(move ||
+        Box::new(MemoryAssetReader { root: files.clone() })));
+    app.add_plugins((MinimalPlugins, AssetPlugin::default())).init_asset::<Image>()
+        .register_asset_loader(bevy::image::ImageLoader::new(CompressedImageFormats::NONE));
+    install_shape_normalization(&mut app);
+    let server = app.world().resource::<AssetServer>().clone();
+    let array = load_terrain_surface_array(&server, "root1://surface/tiles#2.ktx2".into(), true, "array");
+    let path = array.path().unwrap();
+    assert_eq!(path.source().as_str(), Some("root1"));
+    assert_eq!(path.path(), Path::new("surface/tiles#2.ktx2"));
+    assert_eq!(path.label(), None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !server.is_loaded_with_dependencies(array.id()) {
+        assert!(Instant::now() < deadline, "{:?}", server.load_state(array.id()));
+        app.update();
+        std::thread::yield_now();
+    }
+    let image = app.world().resource::<Assets<Image>>().get(&array).unwrap();
+    assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 2);
+}
+
+#[test]
 fn real_one_pixel_ktx2_arrays_are_fixed_in_the_added_frame_without_changing_content() {
     let mut app = app();
     for layers in [1, 2] {

@@ -29,6 +29,7 @@ pub const MIN_BLADE_PRESET_LODS: usize = 1;
 #[type_path = "feathrise_scene_content::vegetation_presets"]
 pub struct VegetationPresetCatalogAsset {
     /// 目录格式版本。
+    #[serde(deserialize_with = "crate::types::deserialize_version::<_, VEGETATION_PRESET_SCHEMA_VERSION>")]
     pub schema_version: u32,
     /// 按开发者声明顺序展示的全部预设。
     pub presets: Vec<VegetationPresetDescriptor>,

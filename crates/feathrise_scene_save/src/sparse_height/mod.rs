@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use feathrise_scene_data::SceneId;
 use feathrise_scene_data::authoring_io::{
-    bytes_hash, compare_content_hash, file_hash, pretty_json_hash, safe_content_path,
+    bytes_hash, compare_content_hash, edit_json_bytes, file_hash, safe_content_path,
 };
 use feathrise_scene_data::sparse_height::*;
 
-use crate::authoring_transaction::{PreparedWrite, commit_prepared_writes_checked};
+use crate::authoring_transaction::{PreparedWrite, commit_prepared_writes_checked, encode_json_bytes};
 
 /// 文档和作者会话共用的稀疏高度发布入口。同步 IO 必须在后台任务中执行。
 pub trait SparseHeightSave {
@@ -150,8 +150,20 @@ fn publish(input: SparseHeightSaveInput<'_>) -> Result<(SparseHeightManifest, St
     }
     next_manifest.mip_tiles = indexed_mips.into_values().collect();
     next_manifest.validate()?;
-    let next_hash = pretty_json_hash(&next_manifest)?; // 与 PreparedWrite::json 完全相同的完成字节。
-    writes.push(PreparedWrite::json(manifest_path.clone(), &next_manifest)); // 清单永远最后发布。
+    // 版本分支目标尚不存在。扩展取自本次实际加载的源，合并与校验使用同一份字节。
+    let (source, expected) = input.origin_guard
+        .map_or((&manifest_path, input.disk_hash), |(path, hash)| (path, hash.as_str()));
+    let bytes = if expected == "missing" {
+        encode_json_bytes(&manifest_path, &next_manifest)?
+    } else {
+        let original = std::fs::read(source)
+            .map_err(|e| format!("读取高度清单{}失败：{e}", source.display()))?;
+        compare_content_hash(expected, &bytes_hash(&original))?;
+        edit_json_bytes(source, &original, &next_manifest)?
+    };
+    // 下一轮并发校验绑定真正提交的字节，包含保留下来的扩展。
+    let next_hash = bytes_hash(&bytes);
+    writes.push(PreparedWrite::new(manifest_path.clone(), bytes));
     commit_prepared_writes_checked(writes, |_, target| {
         if let Some((path, expected)) = input.origin_guard {
             compare_content_hash(expected, &file_hash(path)?)?;

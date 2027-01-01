@@ -6,8 +6,9 @@ use super::*;
 pub(in crate::placement_glb) fn encode_nodes(
     document: &mut Value, bin: &mut Vec<u8>, asset_path: &str, records: &[ScenePlacementRecord],
     sources: &HashMap<String, usize>, marker: usize,
-) -> Result<Vec<Value>, String> {
-    if records.is_empty() { return Ok(Vec::new()); }
+) -> Result<(Vec<Value>, HashMap<usize, usize>), String> {
+    if records.is_empty() { return Ok(Default::default()); }
+    let mut light_sources = HashMap::new();
     let mut recipes = HashMap::new();
     let mut resources = BuiltinResources::default();
     let mut retained = HashMap::<String, serde_json::Map<String, Value>>::new();
@@ -90,14 +91,24 @@ pub(in crate::placement_glb) fn encode_nodes(
                 } else {
                     let old = sources.get(&record.id).and_then(|&i| document["nodes"][i]["extensions"][LIGHTS].get("light"))
                         .map(index).transpose()?;
-                    let mut definition = old.map(|i| document["extensions"][LIGHTS]["lights"][i].clone())
-                        .unwrap_or_else(|| json!({}));
-                    let fields = definition.as_object_mut().ok_or("GLB 灯光定义无效")?;
-                    for key in ["range", "spot"] { fields.remove(key); }
-                    fields.extend(json!(light).as_object().unwrap().clone());
-                    let light = match old {
-                        Some(i) if document["extensions"][LIGHTS]["lights"][i] == definition => i,
-                        _ => append_light(document, definition)?,
+                    // 仅改组名不生成新灯。改参数时保留原定义及 spot 内的扩展，追加新定义以免影响共享灯。
+                    let light = if let Some(i) = old {
+                        let source = &document["extensions"][LIGHTS]["lights"][i];
+                        let before = read_local_light(Some(source), None)?.ok_or("GLB 灯光定义无效")?;
+                        if before == *light { i } else {
+                            let mut definition = source.clone();
+                            let fields = definition.as_object_mut().ok_or("GLB 灯光定义无效")?;
+                            let next = json!(light);
+                            node_update::merge_known(fields, json!(before).as_object().unwrap(), next.as_object().unwrap())?;
+                            if next.get("spot").is_none() && fields.get("spot").is_some_and(|v| !v.is_null()) {
+                                return Err(format!("对象 {} 的 spot 扩展不能随灯光类型自动重绑", record.id));
+                            }
+                            let added = append_light(document, definition)?;
+                            light_sources.insert(added, i); // 只认当前节点的真实来源，不能凭相似属性推断。
+                            added
+                        }
+                    } else {
+                        append_light(document, json!(light))?
                     };
                     node["extensions"][LIGHTS] = json!({ "light": light });
                 }
@@ -169,7 +180,7 @@ pub(in crate::placement_glb) fn encode_nodes(
             return Err("场景 GLB 的第一个缓冲必须内嵌".into());
         }
     }
-    Ok(nodes)
+    Ok((nodes, light_sources))
 }
 
 fn append_light(document: &mut Value, definition: Value) -> Result<usize, String> {

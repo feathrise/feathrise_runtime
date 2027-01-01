@@ -3,13 +3,12 @@
 use crate::project::{ProjectContext, context};
 use bevy::prelude::*;
 use feathrise_scene_content::{
-    MAX_SCENE_STARTUP_BYTES, SCENE_CATALOG_ASSET_PATH, SCENE_SCHEMA_VERSION,
+    MAX_SCENE_STARTUP_BYTES, SCENE_CATALOG_ASSET_PATH,
     SCENE_STARTUP_FILE_NAME, SceneCatalogAsset, SceneId, SceneManifestAsset, SceneStartup,
 };
 #[cfg(feature = "validation")]
 use feathrise_scene_content::SceneCatalogEntry;
 use std::{
-    collections::BTreeSet,
     fs::File,
     io::{BufReader, Read},
     path::Path,
@@ -119,17 +118,8 @@ fn read_catalog(
         false,
     )?;
     let catalog: SceneCatalogAsset = read_json_checked(&path, check)?;
-    if catalog.schema_version != SCENE_SCHEMA_VERSION {
-        return Err("正式场景目录版本不兼容".into());
-    }
-    let mut ids = BTreeSet::new();
-    for entry in &catalog.scenes {
-        check()?;
-        entry.validate_asset_paths()?;
-        if !ids.insert(entry.id.0.as_str()) {
-            return Err(format!("重复场景ID：{}", entry.id));
-        }
-    }
+    // 目录解码已统一验证版本、路径和场景 ID。完成整表校验后再次响应取消。
+    check()?;
     Ok(catalog)
 }
 
@@ -581,10 +571,14 @@ pub(super) mod tests {
         assert_eq!(registry.revision, revision);
         assert_eq!(registry.handles(&id).unwrap().manifest, manifest);
         fs::write(&catalog_path, serde_json::to_vec(&catalog).unwrap()).unwrap();
-        assert_eq!(
-            validate_saved_startup_with_check(&fixture.0, || Ok(())).unwrap_err(),
-            *registry.last_error.as_ref().unwrap(),
-        );
+        // 热重载从内存目录报告字段错误。磁盘入口还须指向出错的文件和行列。
+        let error = validate_saved_startup_with_check(&fixture.0, || Ok(())).unwrap_err();
+        let reason = registry.last_error.as_deref().unwrap();
+        let (location, detail) = error.split_once("失败：").expect("缺少目录文件名");
+        assert!(location.ends_with("catalog.scene_catalog.json"), "{error}");
+        let (message, line) = detail.rsplit_once(" at line ").expect("缺少目录行列");
+        assert_eq!(message, reason);
+        assert!(line.starts_with("1 column "), "{error}");
     }
 
     #[test]

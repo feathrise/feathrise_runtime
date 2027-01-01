@@ -10,14 +10,9 @@ use feathrise_scene_model::planning::{
 
 pub const PLACEMENT_PLAN_RECORD_BUDGET_PER_FRAME: usize = 128; // 普通记录的校验、拷贝和句柄请求不得超过本额度。
 
-/// 使用场景资产根内的相对 GLB/GLTF 路径，并直接比较扩展名以避免复制路径。
+/// 校验与正式装配、作者预览、建筑目录共用同一份资产源及文件格式规则。
 pub fn validate_asset_path(path: &str) -> bool {
-    !path.starts_with('/')
-        && !path.contains("..")
-        && !path.contains('\\')
-        && path.rsplit_once('.').is_some_and(|(_, extension)| {
-            extension.eq_ignore_ascii_case("glb") || extension.eq_ignore_ascii_case("gltf")
-        })
+    feathrise_scene_content::gltf_source::placement_asset_path(path).is_some()
 }
 
 /// 校验单条摆放的变换和来源，不拷贝整条记录。

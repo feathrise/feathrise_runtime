@@ -101,11 +101,11 @@ pub(super) fn initialize(world: &mut World, entity: Entity, node: &ExpandedScene
             super::super::volume_stream::adopt_root_runtime(world, entity);
         }
         let server = world.resource::<AssetServer>();
-        handles.surface = object.surface_path.as_ref().map(|path| server.load(path.clone()))
+        handles.surface = object.surface_path.as_ref().map(|path| server.load(std::path::PathBuf::from(path)))
             .or_else(|| legacy.then(|| handles.surface.clone()).flatten());
-        handles.vegetation = object.vegetation_path.as_ref().map(|path| server.load(path.clone()))
+        handles.vegetation = object.vegetation_path.as_ref().map(|path| server.load(std::path::PathBuf::from(path)))
             .or_else(|| legacy.then(|| handles.vegetation.clone()).flatten());
-        handles.water = object.water_path.as_ref().map(|path| server.load(path.clone()))
+        handles.water = object.water_path.as_ref().map(|path| server.load(std::path::PathBuf::from(path)))
             .or_else(|| legacy.then(|| handles.water.clone()).flatten());
         handles.characters_path = None;
         handles.boundaries = None;

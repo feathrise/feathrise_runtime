@@ -28,6 +28,7 @@ pub const MAX_BUILDING_CONNECTION_POINTS: usize = 32; // 视口吸附会按所�
 #[serde(deny_unknown_fields)]
 pub struct BuildingPresetCatalogAsset {
     /// 不兼容格式升级必须显式提高版本并提供迁移。
+    #[serde(deserialize_with = "crate::types::deserialize_version::<_, BUILDING_PRESET_SCHEMA_VERSION>")]
     pub schema_version: u32,
     /// 按开发者声明顺序显示的全部建筑预设。
     pub presets: Vec<BuildingPresetDescriptor>,

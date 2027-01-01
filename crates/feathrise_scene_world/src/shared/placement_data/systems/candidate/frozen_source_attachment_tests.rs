@@ -37,8 +37,7 @@ fn frozen_path() -> bevy::asset::AssetPath<'static> {
     bevy::asset::AssetPath::from_path(std::path::Path::new(FROZEN_MODEL)).with_source("embedded")
 }
 
-fn source_app() -> (App, Handle<WorldAsset>, Handle<WorldAsset>) {
-    let mut app = candidate_app();
+fn install_model_loader(app: &mut App) {
     app.add_plugins(GltfPlugin::default())
         .init_resource::<SceneSourcePreviews>()
         .init_asset::<WorldAsset>().init_asset::<Image>().init_asset::<StandardMaterial>()
@@ -48,10 +47,15 @@ fn source_app() -> (App, Handle<WorldAsset>, Handle<WorldAsset>) {
         // 与正式宿主一样由 PBR 的 glTF 扩展发布 DefaultMaterial/std，而非伪造材质 Ready。
         .add_plugins(bevy::pbr::PbrPlugin { add_default_deferred_lighting_plugin: false, ..default() })
         .add_systems(Update, (cleanup_active_placement_markers, cleanup_retired_placement_plan).after(tick));
-    feathrise_scene_placement::collision::install(&mut app);
-    crate::shared::mesh_lod::install(&mut app);
+    feathrise_scene_placement::collision::install(app);
+    crate::shared::mesh_lod::install(app);
     app.finish();
     app.cleanup();
+}
+
+fn source_app() -> (App, Handle<WorldAsset>, Handle<WorldAsset>) {
+    let mut app = candidate_app();
+    install_model_loader(&mut app);
     let bytes = triangle_glb();
     let registry = app.world().resource::<EmbeddedAssetRegistry>();
     // 冻结来源同时含独立资产源和文件名内的 #，图元和材质标签都必须单独附加。
@@ -63,6 +67,43 @@ fn source_app() -> (App, Handle<WorldAsset>, Handle<WorldAsset>) {
     let old: Handle<WorldAsset> = server.load("embedded://feathrise/source-handoff-old/model.glb#Scene0");
     let frozen: Handle<WorldAsset> = server.load(frozen_path().with_label("Scene0"));
     (app, old, frozen)
+}
+
+#[test]
+fn placement_root_and_literal_hash_reach_the_same_registered_scene_mesh_and_material() {
+    use bevy::asset::io::{AssetSourceBuilder, AssetSourceId, memory::{Dir, MemoryAssetReader}};
+    use std::path::Path;
+    const FILE: &str = "models/tree#青.glb";
+    let mut app = App::new();
+    // 默认根同时存在可加载的同名文件，不能只凭“成功取到图元”判定命中来源。
+    for source in [AssetSourceId::Default, AssetSourceId::from("root1")] {
+        let files = Dir::default();
+        files.insert_asset(Path::new(FILE), triangle_glb());
+        app.register_asset_source(source, AssetSourceBuilder::new(move ||
+            Box::new(MemoryAssetReader { root: files.clone() })));
+    }
+    let mut app = init_candidate_app(app);
+    install_model_loader(&mut app);
+    let scene = SceneId("MAP-reuse".into());
+    let server = app.world().resource::<AssetServer>().clone();
+    let mut direct = record("shared-name");
+    direct.asset_target = ScenePlacementAssetTarget::Primitive { mesh: 0, primitive: 1, material: Some(0), collision: false };
+    direct.asset_path = FILE.into();
+    let default = super::super::super::placement_scene_source(&server, None, &scene, &direct);
+    direct.asset_path = format!("root1://{FILE}");
+    let selected = super::super::super::placement_scene_source(&server, None, &scene, &direct);
+    assert_ne!(default.id(), selected.id());
+    let expected = bevy::asset::AssetPath::from_path(Path::new(FILE)).with_source("root1");
+    assert_eq!(selected.path().unwrap(), &expected.clone().with_label("Scene0"));
+    advance_until(&mut app, |_| server.is_loaded_with_dependencies(default.id()) && server.is_loaded_with_dependencies(selected.id()));
+    let mut builder = SceneDirectMeshBuilder::for_record(&direct).unwrap();
+    advance_until(&mut app, |world| {
+        builder.advance_with(&server, world.resource::<Assets<Mesh>>(), |_, _, _, _, visual| {
+            assert_eq!(visual.mesh.path().unwrap(), &expected.clone().with_label("Mesh0/Primitive1"));
+            assert_eq!(visual.material.path().unwrap(), &expected.clone().with_label("Material0/std"));
+            Ok(())
+        }).unwrap() == SceneDirectMeshAdvance::Finished
+    });
 }
 
 fn begin_source(app: &mut App, source: &Handle<WorldAsset>, target: ScenePlacementAssetTarget, wait_for_scene: bool) {

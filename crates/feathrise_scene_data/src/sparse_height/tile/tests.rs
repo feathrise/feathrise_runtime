@@ -23,6 +23,23 @@ fn manifest() -> SparseHeightManifest {
 }
 
 #[test]
+fn sparse_manifest_preserves_only_the_known_readable_versions() {
+    let mut source = manifest();
+    for version in [LEGACY_TILE_VERSION, SPARSE_HEIGHT_SCHEMA_VERSION] {
+        source.schema_version = version;
+        let bytes = serde_json::to_vec(&source).unwrap();
+        let read: SparseHeightManifest = crate::authoring_io::parse_json_bytes(&bytes).unwrap();
+        assert_eq!(read, source);
+    }
+    for version in [0, LEGACY_TILE_VERSION - 1, SPARSE_HEIGHT_SCHEMA_VERSION + 1] {
+        source.schema_version = version;
+        let bytes = serde_json::to_vec(&source).unwrap();
+        assert!(crate::authoring_io::parse_json_bytes::<SparseHeightManifest>(&bytes).is_err());
+        assert!(source.validate().is_err());
+    }
+}
+
+#[test]
 fn one_budget_covers_both_indexes_and_legacy_manifests() {
     let mut m = manifest();
     for version in [LEGACY_TILE_VERSION, SPARSE_HEIGHT_SCHEMA_VERSION] {

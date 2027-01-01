@@ -153,6 +153,16 @@ fn clipmap_float_partial_save_reuses_untouched_v2_files_and_builds_mips_from_mix
     document.save_dirty().unwrap();
     assert_eq!(std::fs::read(&manifest_path).unwrap(), original_manifest, "只读打开旧图不能偷偷升级或改文件");
     document.set_grid_height(0, 0, 1000.125).unwrap();
+    // 旧版打开后若另一工具已写入新版，不能借升级覆盖它，也不能提前改变会话版本。
+    let mut future = manifest.clone();
+    future.schema_version = SPARSE_HEIGHT_SCHEMA_VERSION + 1;
+    let future_bytes = serde_json::to_vec_pretty(&future).unwrap();
+    std::fs::write(&manifest_path, &future_bytes).unwrap();
+    assert!(document.save_dirty().is_err());
+    assert_eq!(document.manifest().schema_version, 2);
+    assert!(SparseHeightDocument::load(&root, &map).is_err());
+    assert_eq!(std::fs::read(&manifest_path).unwrap(), future_bytes);
+    std::fs::write(&manifest_path, &original_manifest).unwrap();
     document.save_dirty().unwrap();
     assert_eq!(document.loaded_tile_count(), 1, "父页按需读邻居，不把未触及作者页迁入编辑会话");
     assert_eq!(document.manifest().schema_version, 3);

@@ -28,7 +28,7 @@ pub(crate) fn bind_ready_model(
         let name = placement.id().to_owned();
         match resolve_controller_player(world, root) {
             Ok(player) => {
-                let handle = world.resource::<AssetServer>().load::<ControllerAsset>(path.to_owned());
+                let handle = world.resource::<AssetServer>().load::<ControllerAsset>(std::path::PathBuf::from(path));
                 world.entity_mut(root).insert(ControllerBinding::new(handle, player));
             }
             Err(error) => {

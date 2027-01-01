@@ -5,6 +5,7 @@ use bevy::{
     prelude::*,
 };
 use feathrise_scene_core::cinematic::{ActorClip, CinematicActor, CinematicClipProvider};
+use feathrise_scene_content::gltf_source::asset_file_request;
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -62,7 +63,7 @@ impl Clips {
             // 正在实例化的身体允许稍后绑定。只读宿主已请求的 Scene0，损坏或静态模型不能永久卡住导演。
             if let Some(server) = world.get_resource::<AssetServer>()
                 && let Some(scene) = server
-                    .get_handle::<WorldAsset>(GltfAssetLabel::Scene(0).from_asset(path.clone()))
+                    .get_handle::<WorldAsset>(GltfAssetLabel::Scene(0).from_asset(asset_file_request(path.clone())))
             {
                 if let LoadState::Failed(error) = server.load_state(scene.id()) {
                     return Err(format!("角色 GLB 加载失败 {path}：{error}").into());
@@ -140,7 +141,7 @@ fn native_clip(
         let server = world
             .get_resource::<AssetServer>()
             .ok_or_else(|| FrameIssue::Error("演出宿主没有资源服务器".into()))?;
-        let asset = server.load(path.to_owned());
+        let asset = server.load(asset_file_request(path.to_owned()));
         world.entity_mut(entity).insert(ActorModel {
             path: path.to_owned(),
             gltf: asset.clone(),

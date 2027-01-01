@@ -979,4 +979,6 @@ fn asset_publication_yields_to_a_reader_and_rejects_path_escapes() {
         assert!(!valid_path(path), "{path}");
     }
     assert!(valid_path("scenes/当前图/terrain.glb"));
+    assert!(valid_path("scenes/当前#图/terrain#青.glb"));
+    assert!(!valid_path("scenes/当前#图/terrain#青.glb#Scene0"));
 }

@@ -430,7 +430,7 @@ pub(super) fn prepare_dynamic_scene_terrain(
         return;
     }
     let scene_handle =
-        asset_server.load(GltfAssetLabel::Scene(0).from_asset(manifest.terrain.glb_path.clone()));
+        asset_server.load(GltfAssetLabel::Scene(0).from_asset(std::path::PathBuf::from(&manifest.terrain.glb_path)));
     let root = commands
         .spawn((
             Name::new(format!("DynamicSceneTerrain_{scene_id}")),

@@ -217,8 +217,8 @@ pub(super) fn prepare_crater_surface(
         {
             state.pending.clear(); // 跨场景未处理技能不可落到新图。
         }
-        let indices = server.load(definition.index_source_path.clone());
-        let weights = server.load(definition.weight_source_path.clone());
+        let indices = server.load(std::path::PathBuf::from(&definition.index_source_path));
+        let weights = server.load(std::path::PathBuf::from(&definition.weight_source_path));
         state.indices = Some(indices);
         state.weights = Some(weights);
         state.identity = Some(identity);

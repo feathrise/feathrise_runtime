@@ -69,8 +69,11 @@ fn handle_failed<A: Asset>(asset_server: &AssetServer, handle: &Handle<A>) -> bo
 fn placement_scene_source(server: &AssetServer, previews: Option<&SceneSourcePreviews>, scene: &SceneId,
     record: &ScenePlacementRecord) -> Handle<bevy::world_serialization::WorldAsset> {
     if record.asset_target.is_builtin() { return Handle::default(); }
-    previews.and_then(|previews| previews.source(scene, &record.asset_path)).cloned().unwrap_or_else(||
-        server.load(GltfAssetLabel::Scene(0).from_asset(std::path::PathBuf::from(&record.asset_path))))
+    previews.and_then(|previews| previews.source(scene, &record.asset_path)).cloned().unwrap_or_else(|| {
+        let path = feathrise_scene_content::gltf_source::placement_asset_path(&record.asset_path)
+            .expect("正式请求前已由摆放规划器校验模型路径");
+        server.load(GltfAssetLabel::Scene(0).from_asset(path.into_owned()))
+    })
 }
 
 /// 为一次已经取得完整输入或确定失败的候选分配公开尝试修订。

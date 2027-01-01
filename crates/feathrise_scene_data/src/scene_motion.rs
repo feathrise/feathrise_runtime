@@ -289,7 +289,7 @@ pub struct SceneMotionPreviewSource {
 
 impl SceneMotionPreviewSource {
     pub fn from_glb(scene_id: crate::SceneId, path: &str) -> Option<Self> {
-        let path = SceneMotionAsset::glb_path(&AssetPath::try_parse(path).ok()?)?;
+        let path = SceneMotionAsset::glb_path(&AssetPath::from_path(std::path::Path::new(path)))?;
         Some(Self { scene_id, path })
     }
 }
@@ -348,8 +348,7 @@ impl SceneMotionAsset {
 }
 
 fn parse(bytes: &[u8], expected_scene: &crate::SceneId) -> Result<HashMap<String, Arc<SceneMotionTrack>>, String> {
-    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-    let document: Document = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    let document: Document = crate::authoring_io::parse_json_bytes(bytes).map_err(|error| error.to_string())?;
     if document.schema_version != 1 || document.scene_id != *expected_scene {
         return Err(format!("运动轨道版本或场景 ID 不匹配（场景 {expected_scene}）"));
     }

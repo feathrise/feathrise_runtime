@@ -57,7 +57,7 @@ impl Prepared {
     /// 全体身份先复核再修改。运行根没有当前版本时回退普通loader，不制造部分增量。
     pub(super) fn verify(&mut self, world: &World, map: &SceneId) -> Result<bool, ()> {
         if self.verified { return Ok(true); }
-        let handle = world.resource::<AssetServer>().get_handle::<ScenePlacementsAsset>(self.path.clone()).ok_or(())?;
+        let handle = world.resource::<AssetServer>().get_handle::<ScenePlacementsAsset>(bevy::asset::AssetPath::from_path(self.path.as_ref())).ok_or(())?;
         if !world.resource::<Assets<ScenePlacementsAsset>>().contains(handle.id()) { return Err(()); }
         self.handle = Some(handle);
         let end = (self.cursor + 128).min(self.updates.len());

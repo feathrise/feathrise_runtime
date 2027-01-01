@@ -213,7 +213,7 @@ pub(crate) fn resolve_puddle_mask(
                     } // 旧排队文件或坏文件不得清除最新作者图。
                 } else if saving && ticket_scene == scene_id && handoff.revision == revision {
                     // 同次保存期间清单范围或规格变化使旧比较失效。
-                    asset_server.reload(descriptor.texture_path.clone()); // 请求当前版本重新验证，避免已移走源图后保存回执永远悬挂。
+                    asset_server.reload(std::path::PathBuf::from(&descriptor.texture_path)); // 请求当前版本重新验证，避免已移走源图后保存回执永远悬挂。
                 } // 其他迟到结果直接丢弃，不影响新保存已经请求的加载。
             } // 完成保存票据消费。
         } // 未就绪立即继续，不等待后台。
