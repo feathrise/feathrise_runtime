@@ -69,9 +69,56 @@ impl ResidentScenes {
     pub fn contains(&self, map: &SceneId) -> bool {
         self.scenes.contains_key(map)
     }
+    /// 仅供明确开启的作者验收记录退出队首与实体归属，不扫描场景。
+    #[cfg(feature = "test_panel")]
+    pub fn retirement_diagnostic(&self, world: &World, map: &SceneId) -> String {
+        let token = self.scenes.get(map).map(|s| s.token);
+        let queue = self.closing.front();
+        let head = self.retired_scenes.front().or_else(|| self.scenes.get(queue?));
+        let Some(head) = head else {
+            return format!("active={:?} target={token:?} closing={queue:?} detached={}", self.active, self.retired_scenes.len());
+        };
+        let (revision, entries) = world.resource::<ResidentEntityIndex>().snapshot(head.token);
+        let tail = entries.last().copied();
+        let children = tail.and_then(|id| world.get::<Children>(id));
+        let last = children.and_then(|list| list.last()).copied();
+        let owner = last.and_then(|id| world.get::<ChildOf>(id)).map(ChildOf::parent);
+        let name = tail.and_then(|id| world.get::<Name>(id));
+        format!("active={:?} target={token:?} closing={queue:?} detached={} head={:?} asleep={} r={revision} left={} tail={tail:?} name={name:?} children={} last={last:?} parent={owner:?}",
+            self.active, self.retired_scenes.len(), head.token, head.sleeping, entries.len(), children.map_or(0, |c| c.len()))
+    }
+
+    /// 场景可能从未打开作者标签，或在关闭后才收到迟到的实体登记。
+    /// 只补交无主场景给原分帧队列。调用方仍须等 contains 变为 false 才能操作文件。
+    pub fn request_unused_retirement(&mut self, map: &SceneId) -> bool {
+        if self.transfer.is_some() || self.active.as_ref() == Some(map)
+            || self.scenes.get(map).is_some_and(|entry| entry.document_open)
+        {
+            return false;
+        }
+        if self.contains(map) && !self.closing.contains(map) {
+            self.closing.push_back(map.clone());
+        }
+        true
+    }
+
+    /// 重开只能冷载。原场景可能已销毁部分实体，按旧 token 继续退役，
+    /// 不让关闭队列里的同名请求指向新活动场景并堵住后面的关闭请求。
+    pub(super) fn detach_closing_target(&mut self, map: &SceneId) {
+        if self.active.as_ref() != Some(map)
+            && let Some(index) = self.closing.iter().position(|id| id == map)
+        {
+            self.closing.remove(index);
+            if let Some(old) = self.scenes.remove(map) {
+                self.retired_scenes.push_back(old);
+            }
+        }
+    }
+
     pub fn sleeping(&self, map: &SceneId) -> bool {
         self.scenes.get(map).is_some_and(|entry| {
             entry.world_epoch == self.world_epoch && entry.sleeping && entry.resources.is_some()
+                && !self.closing.contains(map)
         })
     }
     pub fn active_is(&self, map: &SceneId) -> bool {
@@ -210,6 +257,14 @@ impl ResidentEntityIndex {
             self.positions.get_mut(swapped).unwrap().1 = index;
         }
     }
+    /// 临时空索引仍可接收新实体，只有完整退役的旧 token 才能丢弃结构修订。
+    pub(super) fn finish_retirement(&mut self, token: ResidentSceneToken) {
+        self.scenes.remove(&token);
+        self.parked_counts.remove(&token);
+        self.cameras.remove(&token);
+        self.revisions.remove(&token);
+    }
+
     pub fn mark_parked(&mut self, entity: Entity, parked: bool) {
         let Some(&(token, _)) = self.positions.get(&entity) else {
             return;

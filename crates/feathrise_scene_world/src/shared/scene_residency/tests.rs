@@ -471,6 +471,235 @@ fn without_residency_original_scoped_scene_and_exit_contract_are_unchanged() {
 }
 
 #[test]
+fn leaving_a_scene_without_an_author_tab_releases_its_deletion_guard() {
+    // 玩法进入的场景没有作者标签，不会再有一次“关闭标签”通知来释放删除门。
+    let mut app = fixture();
+    let (a, b) = (id("SCENE-copy"), id("SCENE-source"));
+    app.world_mut().resource_mut::<ActiveDynamicScene>().select(a.clone());
+    app.world_mut().resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Active);
+    app.update();
+    let root = app.world_mut().query_filtered::<Entity, With<SceneActor>>().single(app.world()).unwrap();
+    assert!(app.world().resource::<ResidentScenes>().active_is(&a));
+    app.world_mut().resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Loading);
+    app.update();
+    assert!(app.world().get_entity(root).is_err());
+    assert_eq!(app.world().resource::<ConstructionCounts>().exited, 1);
+    let other = enter_first(&mut app, &b);
+    for _ in 0..4 { app.update(); }
+    let scenes = app.world().resource::<ResidentScenes>();
+    assert!(scenes.active_is(&b) && app.world().get_entity(other).is_ok());
+    assert!(!scenes.contains(&a), "原场景实体已退出，不能让已无文档的驻留记录永远拦截删除");
+}
+
+#[test]
+fn late_registration_after_closing_the_last_tab_can_retire_but_an_open_scene_cannot() {
+    let mut app = fixture();
+    let (copy, source) = (id("SCENE-copy"), id("SCENE-source"));
+    enter_first(&mut app, &copy);
+    close_resident_scene(app.world_mut(), copy.clone());
+    app.world_mut().resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Idle);
+    for _ in 0..8 { app.update(); }
+    assert!(!app.world().resource::<ResidentScenes>().contains(&copy));
+
+    // Idle 仍保留上次动态 ID。迟到根在原观察器里登记，根消失也不能当作删除已完成。
+    let late = app.world_mut().spawn(DespawnOnExit(ScenePhase::Active)).id();
+    assert!(app.world_mut().despawn(late));
+    assert!(app.world().resource::<ResidentScenes>().contains(&copy));
+    prepare_resident_scene(app.world_mut(), source.clone(), ScenePhase::Active);
+    assert!(!app.world_mut().resource_mut::<ResidentScenes>().request_unused_retirement(&copy));
+    app.update();
+    adopt(&mut app, &source, false);
+    {
+        let mut scenes = app.world_mut().resource_mut::<ResidentScenes>();
+        assert!(!scenes.request_unused_retirement(&source));
+        assert!(scenes.request_unused_retirement(&copy));
+        assert!(scenes.request_unused_retirement(&copy));
+        assert_eq!(scenes.closing.len(), 1);
+        assert!(scenes.contains(&copy));
+    }
+    app.update();
+    assert!(!app.world().resource::<ResidentScenes>().contains(&copy));
+    prepare(&mut app, &copy);
+    adopt(&mut app, &copy, false);
+    assert!(!app.world_mut().resource_mut::<ResidentScenes>().request_unused_retirement(&source));
+    assert!(app.world().resource::<ResidentScenes>().sleeping(&source));
+}
+
+#[test]
+fn gameplay_reentry_during_retirement_keeps_the_new_root_in_the_world() {
+    let mut app = fixture();
+    let scene = id("SCENE-reenter");
+    let old = enter_first(&mut app, &scene);
+    for _ in 0..2048 { app.world_mut().spawn(ChildOf(old)); }
+    close_resident_scene(app.world_mut(), scene.clone());
+    app.world_mut().resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Idle);
+    for _ in 0..64 {
+        app.update();
+        if *app.world().resource::<State<ScenePhase>>().get() == ScenePhase::Idle { break; }
+    }
+    assert_eq!(*app.world().resource::<State<ScenePhase>>().get(), ScenePhase::Idle);
+    assert!(app.world().get_entity(old).is_ok());
+    // 玩法入口不调用作者 prepare，走正式的 Loading → Active。
+    app.world_mut().resource_mut::<NextState<ScenePhase>>().set(ScenePhase::Loading);
+    app.update();
+    let new = enter_first(&mut app, &scene);
+    for _ in 0..16 { app.update(); }
+    assert!(app.world().get_entity(old).is_err() && app.world().get_entity(new).is_ok());
+    assert!(app.world().resource::<ResidentScenes>().closing.is_empty());
+}
+
+#[test]
+fn closing_active_copy_then_warm_return_releases_copy_for_deletion() {
+    let mut app = fixture();
+    let (a, b) = (id("SCENE-original"), id("SCENE-copy"));
+    let original = enter_first(&mut app, &a);
+    assert_eq!(prepare(&mut app, &b), ResidentScenePreparation::ColdReady);
+    adopt(&mut app, &b, false);
+    let copy = app.world_mut().query_filtered::<Entity, With<SceneActor>>().single(app.world()).unwrap();
+    let owner = *app.world().get::<ResidentSceneEntity>(copy).unwrap();
+    for _ in 0..1024 {
+        let root = app.world_mut().spawn(ChildOf(copy)).id();
+        app.world_mut().spawn(ChildOf(root));
+    }
+    close_resident_scene(app.world_mut(), b.clone());
+    assert_eq!(prepare(&mut app, &a), ResidentScenePreparation::WarmReady);
+    adopt(&mut app, &a, true);
+    for _ in 0..32 {
+        let mut scenes = app.world_mut().resource_mut::<ResidentScenes>();
+        assert!(scenes.active_is(&a));
+        if !scenes.contains(&b) { break; }
+        assert!(scenes.request_unused_retirement(&b));
+        app.update();
+    }
+    let scenes = app.world().resource::<ResidentScenes>();
+    assert!(!scenes.contains(&b), "暖回原图后副本未退出");
+    assert_eq!(app.world().resource::<ResidentEntityIndex>().snapshot(owner.0), (0, &[][..]));
+    assert!(app.world().get_entity(copy).is_err());
+    assert!(app.world().get::<SceneActor>(original).is_some() && app.world().get::<Disabled>(original).is_none());
+    assert_eq!(app.world().resource::<ConstructionCounts>().entered, 2);
+}
+
+#[test]
+fn retirement_ignores_obsolete_children_without_detaching_the_live_parent() {
+    let mut app = fixture();
+    let (a, b) = (id("SCENE-original"), id("SCENE-copy"));
+    let original = enter_first(&mut app, &a);
+    let sibling = app.world_mut().spawn(ChildOf(original)).id();
+    prepare(&mut app, &b);
+    adopt(&mut app, &b, false);
+    let copy = app.world_mut().query_filtered::<Entity, With<SceneActor>>().single(app.world()).unwrap();
+    let moved = app.world_mut().spawn(ChildOf(copy)).id();
+    app.update();
+    // 已有子节点的父级批量更新孩子时，旧父的反向列表可能仍指向已经改挂的节点。
+    app.world_mut().entity_mut(original).replace_children(&[sibling, moved]);
+    assert_eq!(app.world().get::<ChildOf>(moved).unwrap().parent(), original);
+    close_resident_scene(app.world_mut(), b.clone());
+    assert_eq!(prepare(&mut app, &a), ResidentScenePreparation::WarmReady);
+    adopt(&mut app, &a, true);
+    for _ in 0..8 { app.update(); }
+    assert!(!app.world().resource::<ResidentScenes>().contains(&b));
+    assert!(app.world().get_entity(copy).is_err());
+    assert_eq!(app.world().get::<ChildOf>(moved).unwrap().parent(), original);
+    assert_eq!(app.world().get::<ResidentSceneEntity>(moved), app.world().get::<ResidentSceneEntity>(original));
+}
+
+#[test]
+fn delayed_enrollment_does_not_reclaim_a_moved_child_for_the_closed_scene() {
+    let mut app = fixture();
+    let (a, b) = (id("SCENE-original"), id("SCENE-copy"));
+    let original = enter_first(&mut app, &a);
+    let sibling = app.world_mut().spawn(ChildOf(original)).id();
+    prepare(&mut app, &b);
+    adopt(&mut app, &b, false);
+    let branch = app.world_mut().spawn(DespawnOnExit(ScenePhase::Active)).id();
+    let moved = app.world_mut().spawn(ChildOf(branch)).id();
+    // 分帧补登记尚未读到 branch，此时把孩子挂向已经有子节点的另一张图。
+    app.world_mut().entity_mut(original).replace_children(&[sibling, moved]);
+    app.update();
+    assert_eq!(app.world().get::<ChildOf>(moved).unwrap().parent(), original);
+    assert_eq!(app.world().get::<ResidentSceneEntity>(moved), app.world().get::<ResidentSceneEntity>(original));
+}
+
+#[test]
+fn moving_a_parked_child_into_the_active_copy_cannot_block_closing_it() {
+    let mut app = fixture();
+    let (a, b) = (id("SCENE-original"), id("SCENE-copy"));
+    let original = enter_first(&mut app, &a);
+    let leaf = app.world_mut().spawn((ChildOf(original), Visibility::Visible, Camera::default())).id();
+    prepare(&mut app, &b);
+    adopt(&mut app, &b, false);
+    let copy = app.world_mut().query_filtered::<Entity, With<SceneActor>>().single(app.world()).unwrap();
+    assert!(app.world().get::<Disabled>(leaf).is_some());
+    app.world_mut().entity_mut(leaf).insert(ChildOf(copy));
+    app.update();
+    assert_eq!(app.world().get::<ResidentSceneEntity>(leaf), app.world().get::<ResidentSceneEntity>(copy));
+    assert!(app.world().get::<Disabled>(leaf).is_none());
+    assert_eq!(app.world().get::<Visibility>(leaf), Some(&Visibility::Visible));
+    assert!(app.world().get::<Camera>(leaf).unwrap().is_active);
+    close_resident_scene(app.world_mut(), b.clone());
+    assert_eq!(prepare(&mut app, &a), ResidentScenePreparation::WarmReady);
+    adopt(&mut app, &a, true);
+    for _ in 0..8 { app.update(); }
+    assert!(!app.world().resource::<ResidentScenes>().contains(&b));
+    assert!(app.world().get_entity(leaf).is_err());
+}
+
+#[test]
+fn a_dead_entry_among_the_vegetation_children_cannot_stall_retirement() {
+    let mut app = fixture();
+    let (a, b) = (id("SCENE-original"), id("SCENE-copy"));
+    let original = enter_first(&mut app, &a);
+    prepare(&mut app, &b);
+    adopt(&mut app, &b, false);
+    let chunk = app.world_mut().spawn((DespawnOnExit(ScenePhase::Active), Name::new("动态Mesh植被块"))).id();
+    let stale = app.world_mut().spawn(ChildOf(chunk)).id();
+    let survivor = app.world_mut().spawn(ChildOf(chunk)).id();
+    // 新父已经有孩子，批量更新关系后销毁被改挂的节点，让旧列表只留下过期 ID。
+    let sibling = app.world_mut().spawn(ChildOf(original)).id();
+    app.world_mut().entity_mut(original).replace_children(&[sibling, stale]);
+    app.world_mut().despawn(stale);
+    close_resident_scene(app.world_mut(), b.clone());
+    prepare(&mut app, &a);
+    adopt(&mut app, &a, true);
+    for _ in 0..8 { app.update(); }
+    assert!(!app.world().resource::<ResidentScenes>().contains(&b));
+    assert!(app.world().get_entity(chunk).is_err() && app.world().get_entity(survivor).is_err());
+    assert_eq!(app.world().get::<ChildOf>(sibling).unwrap().parent(), original);
+}
+
+#[test]
+fn reopening_a_partly_retired_scene_cannot_block_the_next_closed_scene() {
+    let mut app = fixture();
+    let (a, b) = (id("SCENE-large"), id("SCENE-copy"));
+    let old = enter_first(&mut app, &a);
+    for _ in 0..4096 { app.world_mut().spawn(ChildOf(old)); }
+    prepare(&mut app, &b);
+    adopt(&mut app, &b, false);
+    close_resident_scene(app.world_mut(), a.clone());
+    app.update();
+    assert!(app.world().resource::<ResidentScenes>().contains(&a));
+
+    // 快速重开部分退役的 A，再关闭 B。旧 A 不能留在队首阻塞 B 或作为完整场景被恢复。
+    let old_owner = *app.world().get::<ResidentSceneEntity>(old).unwrap();
+    assert_eq!(prepare(&mut app, &a), ResidentScenePreparation::ColdReady);
+    adopt(&mut app, &a, false);
+    let new = app.world_mut().query_filtered::<Entity, With<SceneActor>>().single(app.world()).unwrap();
+    let new_owner = *app.world().get::<ResidentSceneEntity>(new).unwrap();
+    assert_ne!(old_owner, new_owner);
+    let late = app.world_mut().spawn(ChildOf(old)).id();
+    assert_eq!(app.world().get::<ResidentSceneEntity>(late), Some(&old_owner));
+    close_resident_scene(app.world_mut(), b.clone());
+    for _ in 0..64 { app.update(); }
+    let scenes = app.world().resource::<ResidentScenes>();
+    assert!(!scenes.contains(&b), "后关闭的副本仍排在已重开的场景之后");
+    assert!(scenes.active_is(&a));
+    assert!(app.world().get_entity(old).is_err() && app.world().get_entity(late).is_err());
+    assert_eq!(app.world().get::<ResidentSceneEntity>(new), Some(&new_owner));
+    assert_eq!(app.world().resource::<ResidentEntityIndex>().snapshot(old_owner.0), (0, &[][..]));
+    assert_eq!(app.world().resource::<ConstructionCounts>().entered, 3);
+}
+
+#[test]
 fn large_tree_is_enrolled_and_switched_in_bounded_frames_and_closed_independently() {
     let mut app = fixture();
     let (a, b) = (id("MAP-tree-a"), id("MAP-tree-b"));

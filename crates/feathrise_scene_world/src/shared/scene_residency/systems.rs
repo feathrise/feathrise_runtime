@@ -32,6 +32,7 @@ pub fn prepare_resident_scene(world: &mut World, target: SceneId, scene: ScenePh
         {
             world.trigger(feathrise_scene_core::residency::ResidentSceneParking(token));
         }
+        scenes.detach_closing_target(&target);
         scenes.ensure(target.clone(), scene);
         let warm = scenes.sleeping(&target);
         scenes.transfer = Some(ResidentTransfer {
@@ -155,6 +156,7 @@ pub(super) fn intercept_scene_transition(world: &mut World) {
                 .is_some_and(|id| scenes.closing.contains(id));
         let target =
             entities::scene_for_scene(requested_scene, world.get_resource::<ActiveDynamicScene>())
+                .inspect(|id| scenes.detach_closing_target(id))
                 .filter(|id| {
                     scenes.sleeping(id)
                         && scenes
@@ -395,12 +397,7 @@ pub(super) fn finish_scene_transition(world: &mut World) {
                     .remove(&token)
                 {
                     for (entity, active) in cameras {
-                        if let Some(mut camera) = world.get_mut::<Camera>(entity) {
-                            // 驻留相机已初始化过，但Disabled期间可能错过resize/DPI消息。
-                            // 只在完整暖采用时撤销旧目标摘要，由正式camera_system按当前Window/Image重建投影。
-                            if active { camera.computed.target_info = None; }
-                            camera.is_active = active;
-                        }
+                        entities::restore_camera(world, entity, active);
                     }
                 } // 只有完整场景采用后才开启该图视图；原加载遮罩自行处理完成阶段。
             }
@@ -410,16 +407,21 @@ pub(super) fn finish_scene_transition(world: &mut World) {
             scenes.restored = None;
             world.resource_mut::<SceneResidencyActivity>().restored = None;
         }
-        if let Some(source) = transfer.source
-            && scenes
-                .scenes
-                .get(&source)
-                .is_some_and(|entry| !entry.document_open)
-            && !scenes.closing.contains(&source)
-        {
-            scenes.closing.push_back(source);
+        if let Some(source) = transfer.source {
+            scenes.request_unused_retirement(&source);
         }
         world.resource_mut::<SceneResidencyActivity>().switching = false;
+    } else if scenes.transfer.is_none()
+        && world.get_resource::<State<ScenePhase>>().is_some_and(|phase| *phase.get() != ScenePhase::Active)
+        && let Some(source) = scenes.active.take()
+    {
+        // 没有作者标签的普通退出走原 OnExit，不产生交接单。实体已退出也要归还活动身份，
+        // 否则既没有标签可关，删除又会一直等旧场景退出。
+        scenes.restored = None;
+        let mut activity = world.resource_mut::<SceneResidencyActivity>();
+        activity.active = None;
+        activity.restored = None;
+        scenes.request_unused_retirement(&source);
     }
     world.insert_resource(scenes);
     if let Some(token) = activated {
@@ -491,15 +493,17 @@ fn retire_entity_batch(
         let Some(entity) = entity else {
             break;
         };
-        if let Some(child) = world
-            .get::<Children>(entity)
-            .and_then(|children| children.first())
-            .copied()
-        {
-            if let Ok(mut child) = world.get_entity_mut(child) {
-                child.remove::<ChildOf>();
+        if let Some(child) = world.get::<Children>(entity).and_then(|list| list.last()).copied() {
+            if world.get::<ChildOf>(child).is_some_and(|parent| parent.parent() == entity) {
+                // 先断开真实父子关系，子节点仍由所属场景分帧回收。
+                world.entity_mut(child).remove::<ChildOf>();
+            } else {
+                // 批量改挂或子节点已销毁时，旧父可能只剩失效的反向记录。
+                // 只摘刚核实的旧表尾项，绝不能拆除新父关系或一直原地重试。
+                use bevy::ecs::relationship::RelationshipTarget;
+                world.get_mut::<Children>(entity).unwrap().collection_mut_risky().pop();
             }
-            continue; // 先摘关系，子实体继续由同一索引回收，避免根despawn递归析构。
+            continue;
         }
         if !world.despawn(entity) {
             world.resource_mut::<ResidentEntityIndex>().remove(entity);
@@ -508,9 +512,7 @@ fn retire_entity_batch(
     let mut index = world.resource_mut::<ResidentEntityIndex>();
     let complete = index.scenes.get(&token).is_none_or(Vec::is_empty);
     if complete {
-        index.scenes.remove(&token);
-        index.parked_counts.remove(&token);
-        index.cameras.remove(&token);
+        index.finish_retirement(token);
     }
     drop(index);
     if complete {

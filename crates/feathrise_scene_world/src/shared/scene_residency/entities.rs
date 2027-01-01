@@ -100,24 +100,36 @@ pub(super) fn register_additional_root<T: Component>(
 
 pub(super) fn register_owner(
     insert: On<Insert<ResidentSceneEntity>>,
-    owners: Query<&ResidentSceneEntity, Allow<Disabled>>,
+    owners: Query<(&ResidentSceneEntity, Option<&ParkedSceneEntity>), Allow<Disabled>>,
     mut index: ResMut<ResidentEntityIndex>,
-    activity: Option<Res<SceneResidencyActivity>>,
     mut commands: Commands,
 ) {
-    let Ok(owner) = owners.get(insert.entity) else {
-        return;
-    };
-    index.insert(insert.entity, owner.0);
-    let owned = insert.entity;
-    commands.queue(move |world: &mut World| super::assets::register_owned_assets(world, owned));
-    if activity
-        .as_ref()
-        .is_some_and(|state| state.enabled && (state.switching || state.active != Some(owner.0)))
-    {
-        let entity = insert.entity;
-        commands.queue(move |world: &mut World| park_entity(world, entity));
+    let entity = insert.entity;
+    let Ok((&owner, parked)) = owners.get(entity) else { return };
+    index.insert(entity, owner.0);
+    if let Some(parked) = parked {
+        // 改挂会移除旧场景的计数，实体上的暂停状态却还在。新归属必须接管同一份状态。
+        index.mark_parked(entity, true);
+        if let Some(active) = parked.camera_active {
+            index.cameras.entry(owner.0).or_default().insert(entity, active);
+        }
     }
+    commands.queue(move |world: &mut World| {
+        if world.get::<ResidentSceneEntity>(entity) != Some(&owner) { return; }
+        super::assets::register_owned_assets(world, entity);
+        let Some(state) = world.get_resource::<SceneResidencyActivity>().filter(|s| s.enabled) else { return };
+        if state.switching || state.active != Some(owner.0) {
+            park_entity(world, entity);
+        } else if world.get::<ParkedSceneEntity>(entity).is_some() {
+            // 移入已活动的场景，没有后续整图恢复可等。
+            restore_entity(world, entity);
+            if let Some(active) = world.resource_mut::<ResidentEntityIndex>().cameras
+                .get_mut(&owner.0).and_then(|cameras| cameras.remove(&entity))
+            {
+                restore_camera(world, entity, active);
+            }
+        }
+    });
 }
 
 pub(super) fn unregister_owner(
@@ -159,15 +171,17 @@ pub(super) fn enroll_existing_descendants(world: &mut World) {
             .and_then(|children| children.get(cursor.next))
             .copied();
         if let (Some(owner), Some(child)) = (owner, child) {
+            let parent = cursor.parent;
             cursor.next += 1;
             world
                 .resource_mut::<ResidentEntityIndex>()
                 .descendants
                 .push_front(cursor);
-            if world.get::<ResidentSceneEntity>(child) != Some(&owner) {
-                if let Ok(mut entity) = world.get_entity_mut(child) {
-                    entity.insert(owner);
-                }
+            // 补登记跨帧进行。旧父的反向列表不能把已改挂的节点重新归入待关闭场景。
+            if world.get::<ResidentSceneEntity>(child) != Some(&owner)
+                && world.get::<ChildOf>(child).is_some_and(|p| p.parent() == parent)
+            {
+                world.entity_mut(child).insert(owner);
             }
         }
     }
@@ -263,6 +277,14 @@ pub(super) fn restore_entity(world: &mut World, entity: Entity) {
     world
         .resource_mut::<ResidentEntityIndex>()
         .mark_parked(entity, false);
+}
+
+pub(super) fn restore_camera(world: &mut World, entity: Entity, active: bool) {
+    if let Some(mut camera) = world.get_mut::<Camera>(entity) {
+        // 暂停期间可能错过 resize/DPI，恢复后由 camera_system 按当前窗口重建投影。
+        if active { camera.computed.target_info = None; }
+        camera.is_active = active;
+    }
 }
 
 pub(super) fn resume_adopted_audio(

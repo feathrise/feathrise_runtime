@@ -14,6 +14,11 @@ pub use crate::shared::placement_data::runtime_test_support::{
     PendingPlacementActivation, pending_placement_instance, pending_placement_instance_with_epoch,
 }; // 统一测试入口；正式构建不包含可写的摆放批次门。
 
+/// 删除回归只安装正式驻留调度，交给原观察器登记并按预算释放实体。
+pub fn install_scene_residency(app: &mut App) {
+    crate::shared::scene_residency::install(app);
+}
+
 /// 工程入口和预装场景的宿主都从自己的 World 取服务，不允许夹具补装漏掉的插件。
 pub fn check_terrain_and_placement_services(world: &World) {
     use crate::{SourceGroundNode, SourceGroundSolver, SourceMeshHeight, TerrainQueryGeometry};
